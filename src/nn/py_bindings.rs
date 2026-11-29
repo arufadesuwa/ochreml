@@ -1306,18 +1306,20 @@ pub fn rope_forward(
 #[pyfunction]
 #[pyo3(signature = (q, k, v, causal = false, kv_offset = 0))]
 pub fn sdpa_forward(
+    py: Python<'_>,
     q: &PyTensor,
     k: &PyTensor,
     v: &PyTensor,
     causal: bool,
     kv_offset: usize,
 ) -> PyResult<PyTensor> {
-    let sdpa = ScaledDotProductAttention::new();
-    with_three_tensors(q, k, v, |qt, kt, vt| {
-        Ok(PyTensor::from_tensor(
-            sdpa.forward(qt, kt, vt, causal, kv_offset)?,
-        ))
-    })
+    let out = py.detach(|| -> PyResult<Tensor> {
+        let sdpa = ScaledDotProductAttention::new();
+        with_three_tensors(q, k, v, |qt, kt, vt| {
+            Ok(sdpa.forward(qt, kt, vt, causal, kv_offset)?)
+        })
+    })?;
+    Ok(PyTensor::from_tensor(out))
 }
 
 #[pyfunction]
@@ -1529,17 +1531,21 @@ impl PyRNN {
     #[pyo3(signature = (input, h0 = None))]
     pub fn forward(
         &self,
+        py: Python<'_>,
         input: &PyTensor,
         h0: Option<&PyTensor>,
     ) -> PyResult<(PyTensor, PyTensor)> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| PyValueError::new_err("RNN lock poisoned ( >_< )"))?;
-        with_tensor_and_opt(input, h0, |inp, h0_ref| {
-            let (out, hn) = guard.forward(inp, h0_ref)?;
-            Ok((PyTensor::from_tensor(out), PyTensor::from_tensor(hn)))
-        })
+        let (out, hn) = py.detach(|| -> PyResult<(Tensor, Tensor)> {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| PyValueError::new_err("RNN lock poisoned ( >_< )"))?;
+            with_tensor_and_opt(input, h0, |inp, h0_ref| {
+                let (out, hn) = guard.forward(inp, h0_ref)?;
+                Ok((out, hn))
+            })
+        })?;
+        Ok((PyTensor::from_tensor(out), PyTensor::from_tensor(hn)))
     }
 
     #[pyo3(signature = (x, target, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None))]
@@ -1617,17 +1623,21 @@ impl PyGRU {
     #[pyo3(signature = (input, h0 = None))]
     pub fn forward(
         &self,
+        py: Python<'_>,
         input: &PyTensor,
         h0: Option<&PyTensor>,
     ) -> PyResult<(PyTensor, PyTensor)> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| PyValueError::new_err("GRU lock poisoned ( >_< )"))?;
-        with_tensor_and_opt(input, h0, |inp, h0_ref| {
-            let (out, hn) = guard.forward(inp, h0_ref)?;
-            Ok((PyTensor::from_tensor(out), PyTensor::from_tensor(hn)))
-        })
+        let (out, hn) = py.detach(|| -> PyResult<(Tensor, Tensor)> {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| PyValueError::new_err("GRU lock poisoned ( >_< )"))?;
+            with_tensor_and_opt(input, h0, |inp, h0_ref| {
+                let (out, hn) = guard.forward(inp, h0_ref)?;
+                Ok((out, hn))
+            })
+        })?;
+        Ok((PyTensor::from_tensor(out), PyTensor::from_tensor(hn)))
     }
 
     #[pyo3(signature = (x, target, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None))]
@@ -1705,34 +1715,35 @@ impl PyLSTM {
     #[pyo3(signature = (input, h0 = None, c0 = None))]
     pub fn forward(
         &self,
+        py: Python<'_>,
         input: &PyTensor,
         h0: Option<&PyTensor>,
         c0: Option<&PyTensor>,
     ) -> PyResult<(PyTensor, (PyTensor, PyTensor))> {
-        let guard = self
-            .inner
-            .read()
-            .map_err(|_| PyValueError::new_err("LSTM lock poisoned ( >_< )"))?;
-        match (h0, c0) {
-            (Some(h), Some(c)) => with_three_tensors(input, h, c, |inp, ht, ct| {
-                let (out, (hn, cn)) = guard.forward(inp, Some((ht, ct)))?;
-                Ok((
-                    PyTensor::from_tensor(out),
-                    (PyTensor::from_tensor(hn), PyTensor::from_tensor(cn)),
-                ))
-            }),
-            (None, None) => {
-                let inp = input.read_guard()?;
-                let (out, (hn, cn)) = guard.forward(&inp, None)?;
-                Ok((
-                    PyTensor::from_tensor(out),
-                    (PyTensor::from_tensor(hn), PyTensor::from_tensor(cn)),
-                ))
+        let (out, (hn, cn)) = py.detach(|| -> PyResult<(Tensor, (Tensor, Tensor))> {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| PyValueError::new_err("LSTM lock poisoned ( >_< )"))?;
+            match (h0, c0) {
+                (Some(h), Some(c)) => with_three_tensors(input, h, c, |inp, ht, ct| {
+                    let (out, (hn, cn)) = guard.forward(inp, Some((ht, ct)))?;
+                    Ok((out, (hn, cn)))
+                }),
+                (None, None) => {
+                    let inp = input.read_guard()?;
+                    let (out, (hn, cn)) = guard.forward(&inp, None)?;
+                    Ok((out, (hn, cn)))
+                }
+                _ => Err(PyValueError::new_err(
+                    "LSTM forward requires both h0 and c0 when state is provided ( >_< )",
+                )),
             }
-            _ => Err(PyValueError::new_err(
-                "LSTM forward requires both h0 and c0 when state is provided ( >_< )",
-            )),
-        }
+        })?;
+        Ok((
+            PyTensor::from_tensor(out),
+            (PyTensor::from_tensor(hn), PyTensor::from_tensor(cn)),
+        ))
     }
 
     #[pyo3(signature = (x, target, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None))]

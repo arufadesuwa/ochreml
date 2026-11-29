@@ -6,7 +6,7 @@ use crate::device::DeviceType;
 use crate::error::{OchreError, OchreResult};
 use crate::nn::autograd::{AutogradTape, CustomBackward, Op};
 use crate::nn::dtype::{DType, TensorStorage};
-use crate::nn::gemm_f32::{sgemm, sgemm_serial};
+use crate::nn::gemm_f32::{PackedB, sgemm, sgemm_prepacked_b, sgemm_serial};
 use crate::nn::layers::Linear;
 use crate::nn::simd_math::simd_exp_sub_scalar_into;
 use crate::nn::tensor::{Tensor, compute_strides};
@@ -14,10 +14,10 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-// 48 is an exact multiple of SGEMM MR=6 and NR=16, and < MC=64 so tile sgemm
-// never spawns nested Rayon tasks inside head-parallel FlashAttention loops.
+// FLASH_BR = 48 is an exact multiple of AVX2 MR=6 and AVX-512 MR=12;
+// FLASH_BC = 64 is an exact multiple of AVX2 NR=16 and AVX-512 NR=32 (zero tail masking on S=256).
 const FLASH_BR: usize = 48;
-const FLASH_BC: usize = 48;
+const FLASH_BC: usize = 64;
 const DECODE_BC: usize = 64;
 
 #[derive(Default)]
@@ -652,15 +652,48 @@ pub(crate) fn flash_attention_forward_strided_into(
         sgemm
     };
 
+    // For GQA (group_size >= 2) with multi-token queries, pre-pack K and V tiles ONCE per
+    // (batch, kv_head) so all `group_size` query heads reuse PackedB without redundant packing.
+    let num_kv_tiles = kv_len.div_ceil(FLASH_BC);
+    let total_kv_heads = batch * num_kv_heads;
+    let prepacked_kv: Option<Vec<Vec<(PackedB, PackedB)>>> =
+        if group_size >= 2 && q_len > 1 && total_heads >= 2 {
+            let packed_res: OchreResult<Vec<Vec<(PackedB, PackedB)>>> = (0..total_kv_heads)
+                .into_par_iter()
+                .map(|bkv| -> OchreResult<Vec<(PackedB, PackedB)>> {
+                    let kv_base = bkv * kv_head_stride;
+                    let k_head = &k[kv_base..kv_base + kv_len * head_dim];
+                    let v_head = &v[kv_base..kv_base + kv_len * head_dim];
+                    let mut tiles = Vec::with_capacity(num_kv_tiles);
+                    let mut j_start = 0usize;
+                    while j_start < kv_len {
+                        let bc = (kv_len - j_start).min(FLASH_BC);
+                        let k_tile = &k_head[j_start * head_dim..(j_start + bc) * head_dim];
+                        let v_tile = &v_head[j_start * head_dim..(j_start + bc) * head_dim];
+                        let pk = PackedB::pack(k_tile, bc, head_dim, true)?;
+                        let pv = PackedB::pack(v_tile, head_dim, bc, false)?;
+                        tiles.push((pk, pv));
+                        j_start += FLASH_BC;
+                    }
+                    Ok(tiles)
+                })
+                .collect();
+            Some(packed_res?)
+        } else {
+            None
+        };
+
     let run_head =
         |bh: usize, out_head: &mut [f32], mut lse_head: Option<&mut [f32]>| -> OchreResult<()> {
             let b = bh / num_heads;
             let h = bh % num_heads;
             let kv_h = h / group_size;
+            let bkv = b * num_kv_heads + kv_h;
             let q_head = &q[bh * q_head_stride..(bh + 1) * q_head_stride];
-            let kv_base = (b * num_kv_heads + kv_h) * kv_head_stride;
+            let kv_base = bkv * kv_head_stride;
             let k_head = &k[kv_base..kv_base + kv_len * head_dim];
             let v_head = &v[kv_base..kv_base + kv_len * head_dim];
+            let kv_packed_tiles = prepacked_kv.as_deref().map(|all| all[bkv].as_slice());
 
             // Fast path for single-token decode (q_len == 1): zero SGEMM packing overhead,
             // 4-way unrolled dot/axpy with online softmax tiled over DECODE_BC keys.
@@ -773,6 +806,7 @@ pub(crate) fn flash_attention_forward_strided_into(
                     };
 
                     let mut j_start = 0usize;
+                    let mut tile_idx = 0usize;
                     while j_start < kv_len {
                         if causal && j_start > max_allowed_k {
                             break;
@@ -782,18 +816,33 @@ pub(crate) fn flash_attention_forward_strided_into(
                         let v_tile = &v_head[j_start * head_dim..(j_start + bc) * head_dim];
 
                         // S_tile[br x bc] = scale * Q_tile[br x D] @ K_tile[bc x D]^T
-                        tile_gemm(
-                            br,
-                            bc,
-                            head_dim,
-                            q_tile,
-                            k_tile,
-                            &mut scores[..br * bc],
-                            false,
-                            true,
-                            scale,
-                            0.0,
-                        )?;
+                        if let Some(tiles) = kv_packed_tiles {
+                            sgemm_prepacked_b(
+                                br,
+                                bc,
+                                head_dim,
+                                q_tile,
+                                &tiles[tile_idx].0,
+                                &mut scores[..br * bc],
+                                false,
+                                scale,
+                                0.0,
+                                false,
+                            )?;
+                        } else {
+                            tile_gemm(
+                                br,
+                                bc,
+                                head_dim,
+                                q_tile,
+                                k_tile,
+                                &mut scores[..br * bc],
+                                false,
+                                true,
+                                scale,
+                                0.0,
+                            )?;
+                        }
 
                         // Apply causal mask only on tiles that cross the diagonal.
                         if causal && j_start + bc > kv_offset + i_start + 1 {
@@ -847,20 +896,36 @@ pub(crate) fn flash_attention_forward_strided_into(
                         }
 
                         // O_tile[br x D] += P_tile[br x bc] @ V_tile[bc x D]
-                        tile_gemm(
-                            br,
-                            head_dim,
-                            bc,
-                            &probs[..br * bc],
-                            v_tile,
-                            &mut o_tile[..br * head_dim],
-                            false,
-                            false,
-                            1.0,
-                            1.0,
-                        )?;
+                        if let Some(tiles) = kv_packed_tiles {
+                            sgemm_prepacked_b(
+                                br,
+                                head_dim,
+                                bc,
+                                &probs[..br * bc],
+                                &tiles[tile_idx].1,
+                                &mut o_tile[..br * head_dim],
+                                false,
+                                1.0,
+                                1.0,
+                                false,
+                            )?;
+                        } else {
+                            tile_gemm(
+                                br,
+                                head_dim,
+                                bc,
+                                &probs[..br * bc],
+                                v_tile,
+                                &mut o_tile[..br * head_dim],
+                                false,
+                                false,
+                                1.0,
+                                1.0,
+                            )?;
+                        }
 
                         j_start += FLASH_BC;
+                        tile_idx += 1;
                     }
 
                     // Normalize output tile and store logsumexp L_i

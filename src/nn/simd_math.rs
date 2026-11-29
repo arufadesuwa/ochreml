@@ -1456,6 +1456,110 @@ pub fn simd_relu_inplace(x: &mut [f32]) {
     }
 }
 
+/// Vectorized out-of-place ReLU (`dst[i] = max(src[i], 0.0)`), avoiding a separate copy pass.
+pub fn simd_relu_into(src: &[f32], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    if n == 0 {
+        return;
+    }
+    let apply = |s: &[f32], d: &mut [f32]| {
+        for (dv, &sv) in d.iter_mut().zip(s.iter()) {
+            *dv = sv.max(0.0);
+        }
+    };
+    if n >= SIMD_RAYON_THRESHOLD {
+        let chunk = (n / rayon::current_num_threads().max(1))
+            .max(16_384)
+            .div_ceil(16)
+            * 16;
+        src[..n]
+            .par_chunks(chunk)
+            .zip(dst[..n].par_chunks_mut(chunk))
+            .for_each(|(sc, dc)| apply(sc, dc));
+    } else {
+        apply(&src[..n], &mut dst[..n]);
+    }
+}
+
+/// Fused elementwise add + ReLU (`sum[i] += skip[i]; out[i] = max(sum[i], 0.0)`).
+pub fn simd_add_relu_into(sum: &mut [f32], skip: &[f32], out: &mut [f32]) {
+    let n = sum.len().min(skip.len()).min(out.len());
+    if n == 0 {
+        return;
+    }
+    let apply = |su: &mut [f32], sk: &[f32], ou: &mut [f32]| {
+        for ((s, &k), o) in su.iter_mut().zip(sk.iter()).zip(ou.iter_mut()) {
+            let v = *s + k;
+            *s = v;
+            *o = v.max(0.0);
+        }
+    };
+    if n >= SIMD_RAYON_THRESHOLD {
+        let chunk = (n / rayon::current_num_threads().max(1))
+            .max(16_384)
+            .div_ceil(16)
+            * 16;
+        sum[..n]
+            .par_chunks_mut(chunk)
+            .zip(skip[..n].par_chunks(chunk))
+            .zip(out[..n].par_chunks_mut(chunk))
+            .for_each(|((su, sk), ou)| apply(su, sk, ou));
+    } else {
+        apply(&mut sum[..n], &skip[..n], &mut out[..n]);
+    }
+}
+
+/// Branchless ReLU backward (`dx[i] = (act[i] > 0.0) ? dy[i] : 0.0`).
+pub fn simd_relu_bwd_into(dy: &[f32], act: &[f32], dx: &mut [f32]) {
+    let n = dy.len().min(act.len()).min(dx.len());
+    if n == 0 {
+        return;
+    }
+    let apply = |g: &[f32], a: &[f32], d: &mut [f32]| {
+        for ((dv, &gv), &av) in d.iter_mut().zip(g.iter()).zip(a.iter()) {
+            *dv = if av > 0.0 { gv } else { 0.0 };
+        }
+    };
+    if n >= SIMD_RAYON_THRESHOLD {
+        let chunk = (n / rayon::current_num_threads().max(1))
+            .max(16_384)
+            .div_ceil(16)
+            * 16;
+        dy[..n]
+            .par_chunks(chunk)
+            .zip(act[..n].par_chunks(chunk))
+            .zip(dx[..n].par_chunks_mut(chunk))
+            .for_each(|((gc, ac), dc)| apply(gc, ac, dc));
+    } else {
+        apply(&dy[..n], &act[..n], &mut dx[..n]);
+    }
+}
+
+/// Branchless in-place ReLU backward (`d[i] = (act[i] > 0.0) ? d[i] : 0.0`).
+pub fn simd_relu_bwd_inplace(d: &mut [f32], act: &[f32]) {
+    let n = d.len().min(act.len());
+    if n == 0 {
+        return;
+    }
+    let apply = |dc: &mut [f32], ac: &[f32]| {
+        for (dv, &av) in dc.iter_mut().zip(ac.iter()) {
+            *dv = if av > 0.0 { *dv } else { 0.0 };
+        }
+    };
+    if n >= SIMD_RAYON_THRESHOLD {
+        let chunk = (n / rayon::current_num_threads().max(1))
+            .max(16_384)
+            .div_ceil(16)
+            * 16;
+        d[..n]
+            .par_chunks_mut(chunk)
+            .zip(act[..n].par_chunks(chunk))
+            .for_each(|(dc, ac)| apply(dc, ac));
+    } else {
+        apply(&mut d[..n], &act[..n]);
+    }
+}
+
 /// Vectorized Sigmoid (`out[i] = 1 / (1 + exp(-x[i]))`).
 pub fn simd_sigmoid_into(x: &[f32], out: &mut [f32]) {
     let n = x.len().min(out.len());

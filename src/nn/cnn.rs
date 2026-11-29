@@ -2286,8 +2286,39 @@ fn max_pool2d_cpu(
     let mut out = vec![0.0f32; total_out];
     let mut argmax = vec![0usize; total_out];
 
+    let is_2x2_s2_p0 = kh == 2 && kw == 2 && sh == 2 && sw == 2 && ph == 0 && pw == 0;
     let compute_plane = |bc: usize, dst_out: &mut [f32], dst_arg: &mut [usize]| {
         let base_in = bc * in_plane;
+        if is_2x2_s2_p0 {
+            for oh in 0..out_h {
+                let row0 = base_in + (oh * 2) * in_w;
+                let row1 = row0 + in_w;
+                let out_row = oh * out_w;
+                for ow in 0..out_w {
+                    let i00 = row0 + ow * 2;
+                    let i01 = i00 + 1;
+                    let i10 = row1 + ow * 2;
+                    let i11 = i10 + 1;
+                    let v00 = x[i00];
+                    let v01 = x[i01];
+                    let v10 = x[i10];
+                    let v11 = x[i11];
+                    let (mut best_val, mut best_idx) =
+                        if v01 > v00 { (v01, i01) } else { (v00, i00) };
+                    if v10 > best_val {
+                        best_val = v10;
+                        best_idx = i10;
+                    }
+                    if v11 > best_val {
+                        best_val = v11;
+                        best_idx = i11;
+                    }
+                    dst_out[out_row + ow] = best_val;
+                    dst_arg[out_row + ow] = best_idx;
+                }
+            }
+            return;
+        }
         for oh in 0..out_h {
             let ih_start = (oh * sh) as isize - ph as isize;
             for ow in 0..out_w {
@@ -3006,69 +3037,77 @@ impl BatchNorm2d {
         let gamma = self.weight.as_ref().map(|t| t.data.as_slice());
         let beta = self.bias.as_ref().map(|t| t.data.as_slice());
         let total_elems = batch * c * plane;
-        let use_par_c = total_elems >= PAR_ELEMS_THRESHOLD && c >= 2;
         let use_par_b = total_elems >= PAR_ELEMS_THRESHOLD && batch >= 2;
+        let sample_stride = c * plane;
 
         if self.training {
             let inv_m = 1.0f64 / (m as f64);
             let eps_d = self.eps as f64;
             let mom = self.momentum as f64;
 
-            let compute_ch_stats =
-                |ch: usize, old_rm: f32, old_rv: f32| -> (f32, f32, f32, f32, f32, f32) {
-                    let mut sum = 0.0f64;
-                    for b in 0..batch {
-                        let base = (b * c + ch) * plane;
-                        for &v in &x[base..base + plane] {
-                            sum += v as f64;
-                        }
-                    }
-                    let mu = sum * inv_m;
-
-                    let mut sq = 0.0f64;
-                    for b in 0..batch {
-                        let base = (b * c + ch) * plane;
-                        for &v in &x[base..base + plane] {
-                            let d = (v as f64) - mu;
-                            sq += d * d;
-                        }
-                    }
-                    let var = sq * inv_m;
-                    let istd = 1.0 / (var + eps_d).sqrt();
-                    let unbiased_var = if m > 1 { sq / ((m - 1) as f64) } else { var };
-                    let rm = ((1.0 - mom) * (old_rm as f64) + mom * mu) as f32;
-                    let rv = ((1.0 - mom) * (old_rv as f64) + mom * unbiased_var) as f32;
-                    let g = gamma.map_or(1.0f64, |gd| gd[ch] as f64);
-                    let bt = beta.map_or(0.0f64, |bd| bd[ch] as f64);
-                    let sc = (g * istd) as f32;
-                    let sh = (bt - g * mu * istd) as f32;
-                    (mu as f32, istd as f32, rm, rv, sc, sh)
-                };
-
-            if use_par_c {
-                let stats: Vec<(f32, f32, f32, f32, f32, f32)> = (0..c)
-                    .into_par_iter()
-                    .map(|ch| compute_ch_stats(ch, self.running_mean[ch], self.running_var[ch]))
-                    .collect();
-                for (ch, (mu, istd, rm, rv, sc, sh)) in stats.into_iter().enumerate() {
-                    mean[ch] = mu;
-                    inv_std[ch] = istd;
-                    self.running_mean[ch] = rm;
-                    self.running_var[ch] = rv;
-                    scale[ch] = sc;
-                    shift[ch] = sh;
-                }
-            } else {
+            // Single-pass sequential NCHW reduction (b-outer, ch-inner) with auto-vectorizable f32
+            // per-plane sums accumulated into f64: eliminates strided jumps and second full read.
+            let reduce_sample = |src_b: &[f32], sum_acc: &mut [f64], sq_acc: &mut [f64]| {
                 for ch in 0..c {
-                    let (mu, istd, rm, rv, sc, sh) =
-                        compute_ch_stats(ch, self.running_mean[ch], self.running_var[ch]);
-                    mean[ch] = mu;
-                    inv_std[ch] = istd;
-                    self.running_mean[ch] = rm;
-                    self.running_var[ch] = rv;
-                    scale[ch] = sc;
-                    shift[ch] = sh;
+                    let plane_s = &src_b[ch * plane..(ch + 1) * plane];
+                    let mut s_p = 0.0f32;
+                    let mut sq_p = 0.0f32;
+                    for &v in plane_s {
+                        s_p += v;
+                        sq_p += v * v;
+                    }
+                    sum_acc[ch] += s_p as f64;
+                    sq_acc[ch] += sq_p as f64;
                 }
+            };
+
+            let (ch_sum, ch_sq) = if use_par_b {
+                x.par_chunks_exact(sample_stride)
+                    .fold(
+                        || (vec![0.0f64; c], vec![0.0f64; c]),
+                        |(mut s_acc, mut sq_acc), src_b| {
+                            reduce_sample(src_b, &mut s_acc, &mut sq_acc);
+                            (s_acc, sq_acc)
+                        },
+                    )
+                    .reduce(
+                        || (vec![0.0f64; c], vec![0.0f64; c]),
+                        |(mut s_a, mut sq_a), (s_b, sq_b)| {
+                            for ch in 0..c {
+                                s_a[ch] += s_b[ch];
+                                sq_a[ch] += sq_b[ch];
+                            }
+                            (s_a, sq_a)
+                        },
+                    )
+            } else {
+                let mut s_acc = vec![0.0f64; c];
+                let mut sq_acc = vec![0.0f64; c];
+                for src_b in x.chunks_exact(sample_stride) {
+                    reduce_sample(src_b, &mut s_acc, &mut sq_acc);
+                }
+                (s_acc, sq_acc)
+            };
+
+            for ch in 0..c {
+                let mu = ch_sum[ch] * inv_m;
+                let var = (ch_sq[ch] * inv_m - mu * mu).max(0.0);
+                let istd = 1.0 / (var + eps_d).sqrt();
+                let unbiased_var = if m > 1 {
+                    (var * (m as f64)) / ((m - 1) as f64)
+                } else {
+                    var
+                };
+                self.running_mean[ch] =
+                    ((1.0 - mom) * (self.running_mean[ch] as f64) + mom * mu) as f32;
+                self.running_var[ch] =
+                    ((1.0 - mom) * (self.running_var[ch] as f64) + mom * unbiased_var) as f32;
+                mean[ch] = mu as f32;
+                inv_std[ch] = istd as f32;
+                let g = gamma.map_or(1.0f64, |gd| gd[ch] as f64);
+                let bt = beta.map_or(0.0f64, |bd| bd[ch] as f64);
+                scale[ch] = (g * istd) as f32;
+                shift[ch] = (bt - g * mu * istd) as f32;
             }
         } else {
             let eps_d = self.eps as f64;
@@ -3294,8 +3333,8 @@ fn batchnorm2d_backward_into(
         return;
     }
     let m = (batch * plane) as f64;
-    let use_par_c = total_elems >= PAR_ELEMS_THRESHOLD && c >= 2;
     let use_par_b = total_elems >= PAR_ELEMS_THRESHOLD && batch >= 2;
+    let sample_stride = c * plane;
 
     let need_dx = dx.is_some();
     let need_dg = dgamma.is_some();
@@ -3304,35 +3343,74 @@ fn batchnorm2d_backward_into(
 
     let ch_sums: Vec<(f64, f64)> = if need_sums {
         let need_xhat = need_dg || (need_dx && is_training);
-        let reduce_ch = |ch: usize| -> (f64, f64) {
-            let mu = mean[ch] as f64;
-            let istd = inv_std[ch] as f64;
-            let mut sum_dy = 0.0f64;
-            let mut sum_dy_xhat = 0.0f64;
-            for b in 0..batch {
-                let base = (b * c + ch) * plane;
-                let dy_slice = &dy[base..base + plane];
+        // Sequential NCHW reduction (b-outer, ch-inner) with auto-vectorizable f32 per-plane
+        // dot/sum accumulated into f64: eliminates strided jumps and per-element f64 casts.
+        let reduce_sample = |dy_b: &[f32], x_b: &[f32], s_dy: &mut [f64], s_dyx: &mut [f64]| {
+            for ch in 0..c {
+                let dy_slice = &dy_b[ch * plane..(ch + 1) * plane];
                 if need_xhat {
-                    let x_slice = &x[base..base + plane];
+                    let x_slice = &x_b[ch * plane..(ch + 1) * plane];
+                    let mut p_dy = 0.0f32;
+                    let mut p_dyx = 0.0f32;
                     for (&dyv, &xv) in dy_slice.iter().zip(x_slice.iter()) {
-                        let dy_d = dyv as f64;
-                        sum_dy += dy_d;
-                        sum_dy_xhat += dy_d * ((xv as f64) - mu) * istd;
+                        p_dy += dyv;
+                        p_dyx += dyv * xv;
                     }
+                    s_dy[ch] += p_dy as f64;
+                    s_dyx[ch] += p_dyx as f64;
                 } else {
+                    let mut p_dy = 0.0f32;
                     for &dyv in dy_slice {
-                        sum_dy += dyv as f64;
+                        p_dy += dyv;
                     }
+                    s_dy[ch] += p_dy as f64;
                 }
             }
-            (sum_dy, sum_dy_xhat)
         };
 
-        if use_par_c {
-            (0..c).into_par_iter().map(reduce_ch).collect()
+        let (sum_dy_vec, sum_dyx_vec) = if use_par_b {
+            dy.par_chunks_exact(sample_stride)
+                .zip(x.par_chunks_exact(sample_stride))
+                .fold(
+                    || (vec![0.0f64; c], vec![0.0f64; c]),
+                    |(mut s_dy, mut s_dyx), (dy_b, x_b)| {
+                        reduce_sample(dy_b, x_b, &mut s_dy, &mut s_dyx);
+                        (s_dy, s_dyx)
+                    },
+                )
+                .reduce(
+                    || (vec![0.0f64; c], vec![0.0f64; c]),
+                    |(mut a1, mut a2), (b1, b2)| {
+                        for ch in 0..c {
+                            a1[ch] += b1[ch];
+                            a2[ch] += b2[ch];
+                        }
+                        (a1, a2)
+                    },
+                )
         } else {
-            (0..c).map(reduce_ch).collect()
-        }
+            let mut s_dy = vec![0.0f64; c];
+            let mut s_dyx = vec![0.0f64; c];
+            for (dy_b, x_b) in dy
+                .chunks_exact(sample_stride)
+                .zip(x.chunks_exact(sample_stride))
+            {
+                reduce_sample(dy_b, x_b, &mut s_dy, &mut s_dyx);
+            }
+            (s_dy, s_dyx)
+        };
+
+        (0..c)
+            .map(|ch| {
+                let sdy = sum_dy_vec[ch];
+                let sdy_xhat = if need_xhat {
+                    (sum_dyx_vec[ch] - (mean[ch] as f64) * sdy) * (inv_std[ch] as f64)
+                } else {
+                    0.0
+                };
+                (sdy, sdy_xhat)
+            })
+            .collect()
     } else {
         Vec::new()
     };

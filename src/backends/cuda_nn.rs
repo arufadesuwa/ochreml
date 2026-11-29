@@ -333,6 +333,13 @@ struct NnPtxFuncs {
     gru_step_bwd_f32: CuFunction,
     lstm_step_fwd_f32: CuFunction,
     lstm_step_bwd_f32: CuFunction,
+    // Persistent full-sequence recurrence kernels (H <= 256, 1 launch for all seq_len steps)
+    rnn_seq_fwd_f32: CuFunction,
+    rnn_seq_bwd_f32: CuFunction,
+    gru_seq_fwd_f32: CuFunction,
+    gru_seq_bwd_f32: CuFunction,
+    lstm_seq_fwd_f32: CuFunction,
+    lstm_seq_bwd_f32: CuFunction,
     rope_fwd_bwd_f32: CuFunction,
     swiglu_fwd_f32: CuFunction,
     swiglu_bwd_f32: CuFunction,
@@ -346,11 +353,17 @@ struct NnPtxFuncs {
     bhsd_to_bshd_f32: CuFunction,
 }
 
+const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 128;
+const VRAM_WEIGHT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SEQ_PERSISTENT_MAX_H: usize = 256;
+
 struct CudaNnCtxState {
     handle: CublasHandle,
     cublas_destroy: FnCublasDestroy,
     workspace: CudaNnWorkspace,
     vram_pool: Arc<Mutex<VramPool>>,
+    weight_cache: HashMap<(usize, u64, u64), CudaDeviceBuf>,
+    weight_cache_bytes: usize,
     ptx: Option<NnPtxFuncs>,
 }
 
@@ -4359,6 +4372,1242 @@ LSB_DONE:
     ret;
 }
 
+// ============================================================================
+// Persistent Full-Sequence Recurrence Kernels (H <= 256, 1 launch per unit)
+// gridDim.x = batch, blockDim.x = h
+// ============================================================================
+
+.visible .entry ochre_rnn_seq_fwd_f32(
+    .param .u64 p_x_proj,
+    .param .u64 p_w_hh,
+    .param .u64 p_bias,
+    .param .u64 p_h0,
+    .param .u64 p_all_h,
+    .param .u64 p_hn,
+    .param .u64 p_layer_out,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir,
+    .param .u32 p_nonlin,
+    .param .u32 p_has_bias,
+    .param .u32 p_save_cache
+)
+{
+    .shared .f32 smem_rqf[256];
+    .reg .pred %p<7>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<22>;
+    .reg .f32 %f<16>;
+
+    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r2, %tid.x;           // j
+    cvt.u64.u32 %rd1, %r1;         // b
+    cvt.u64.u32 %rd2, %r2;         // j
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+    setp.ge.u64 %p1, %rd2, %rd5;
+    @%p1 bra RQF_DONE;
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh
+    mul.lo.u64 %rd7, %rd1, %rd5;
+    add.u64 %rd7, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd8, %rd7, 2;         // idx * 4
+
+    // Load h0 into smem_rqf[j]
+    mov.f32 %f1, 0f00000000;
+    ld.param.u64 %rd9, [p_h0];
+    setp.eq.u64 %p2, %rd9, 0;
+    @%p2 bra RQF_H0_SET;
+    add.u64 %rd9, %rd9, %rd8;
+    ld.global.f32 %f1, [%rd9];
+RQF_H0_SET:
+    mov.u64 %rd10, smem_rqf;
+    shl.b64 %rd11, %rd2, 2;
+    add.u64 %rd12, %rd10, %rd11;
+    st.shared.f32 [%rd12], %f1;
+
+    ld.param.u32 %r3, [p_save_cache];
+    setp.eq.u32 %p3, %r3, 0;
+    @%p3 bra RQF_NO_H0_SAVE;
+    ld.param.u64 %rd9, [p_all_h];
+    add.u64 %rd9, %rd9, %rd8;
+    st.global.f32 [%rd9], %f1;
+RQF_NO_H0_SAVE:
+    bar.sync 0;
+
+    // Preload bias[j]
+    mov.f32 %f2, 0f00000000;
+    ld.param.u32 %r4, [p_has_bias];
+    setp.eq.u32 %p4, %r4, 0;
+    @%p4 bra RQF_BIAS_DONE;
+    ld.param.u64 %rd9, [p_bias];
+    add.u64 %rd9, %rd9, %rd11;
+    ld.global.f32 %f2, [%rd9];
+RQF_BIAS_DONE:
+
+    // Base pointer for row j of w_hh: &w_hh[j * h]
+    ld.param.u64 %rd13, [p_w_hh];
+    mul.lo.u64 %rd14, %rd2, %rd5;
+    shl.b64 %rd14, %rd14, 2;
+    add.u64 %rd13, %rd13, %rd14;
+
+    ld.param.u32 %r5, [p_dir];
+    mov.u64 %rd15, 0;              // step = 0
+RQF_STEP:
+    setp.ge.u64 %p1, %rd15, %rd4;
+    @%p1 bra RQF_FINISH;
+
+    // t = dir == 0 ? step : (seq_len - 1 - step)
+    setp.eq.u32 %p5, %r5, 0;
+    sub.u64 %rd16, %rd4, 1;
+    sub.u64 %rd16, %rd16, %rd15;
+    selp.u64 %rd16, %rd15, %rd16, %p5;
+
+    // Dot product: sum_k smem_rqf[k] * w_hh[j * h + k]
+    mov.f32 %f3, 0f00000000;
+    mov.u64 %rd17, 0;
+RQF_DOT:
+    setp.ge.u64 %p6, %rd17, %rd5;
+    @%p6 bra RQF_DOT_END;
+    shl.b64 %rd18, %rd17, 2;
+    add.u64 %rd19, %rd10, %rd18;
+    ld.shared.f32 %f4, [%rd19];
+    add.u64 %rd20, %rd13, %rd18;
+    ld.global.f32 %f5, [%rd20];
+    fma.rn.f32 %f3, %f4, %f5, %f3;
+    add.u64 %rd17, %rd17, 1;
+    bra RQF_DOT;
+RQF_DOT_END:
+
+    // bt = b * seq_len + t
+    mul.lo.u64 %rd17, %rd1, %rd4;
+    add.u64 %rd17, %rd17, %rd16;
+    mul.lo.u64 %rd18, %rd17, %rd5;
+    add.u64 %rd18, %rd18, %rd2;
+    shl.b64 %rd18, %rd18, 2;
+    ld.param.u64 %rd19, [p_x_proj];
+    add.u64 %rd19, %rd19, %rd18;
+    ld.global.f32 %f6, [%rd19];
+    add.f32 %f3, %f3, %f6;
+    add.f32 %f3, %f3, %f2;
+
+    ld.param.u32 %r4, [p_nonlin];
+    setp.ne.u32 %p6, %r4, 0;
+    @%p6 bra RQF_RELU;
+
+    add.f32 %f7, %f3, %f3;
+    mov.f32 %f8, 0fC2200000;
+    mov.f32 %f9, 0f42200000;
+    max.f32 %f7, %f7, %f8;
+    min.f32 %f7, %f7, %f9;
+    mov.f32 %f10, 0f3FB8AA3B;
+    mul.f32 %f7, %f7, %f10;
+    ex2.approx.f32 %f11, %f7;
+    mov.f32 %f12, 0f3F800000;
+    sub.f32 %f13, %f11, %f12;
+    add.f32 %f14, %f11, %f12;
+    div.rn.f32 %f1, %f13, %f14;
+    bra RQF_STORE;
+
+RQF_RELU:
+    mov.f32 %f7, 0f00000000;
+    max.f32 %f1, %f3, %f7;
+
+RQF_STORE:
+    ld.param.u64 %rd18, [p_out_dim];
+    ld.param.u64 %rd19, [p_dir_off];
+    mul.lo.u64 %rd20, %rd17, %rd18;
+    add.u64 %rd20, %rd20, %rd19;
+    add.u64 %rd20, %rd20, %rd2;
+    shl.b64 %rd20, %rd20, 2;
+    ld.param.u64 %rd21, [p_layer_out];
+    add.u64 %rd21, %rd21, %rd20;
+    st.global.f32 [%rd21], %f1;
+
+    @%p3 bra RQF_NEXT;
+    add.u64 %rd18, %rd15, 1;
+    mul.lo.u64 %rd18, %rd18, %rd6;
+    add.u64 %rd18, %rd18, %rd7;
+    shl.b64 %rd18, %rd18, 2;
+    ld.param.u64 %rd19, [p_all_h];
+    add.u64 %rd19, %rd19, %rd18;
+    st.global.f32 [%rd19], %f1;
+
+RQF_NEXT:
+    bar.sync 0;
+    st.shared.f32 [%rd12], %f1;
+    bar.sync 0;
+    add.u64 %rd15, %rd15, 1;
+    bra RQF_STEP;
+
+RQF_FINISH:
+    ld.param.u64 %rd9, [p_hn];
+    setp.eq.u64 %p2, %rd9, 0;
+    @%p2 bra RQF_DONE;
+    add.u64 %rd9, %rd9, %rd8;
+    st.global.f32 [%rd9], %f1;
+RQF_DONE:
+    ret;
+}
+
+.visible .entry ochre_rnn_seq_bwd_f32(
+    .param .u64 p_d_out,
+    .param .u64 p_w_hh,
+    .param .u64 p_all_h,
+    .param .u64 p_dgh_steps,
+    .param .u64 p_dgi_all,
+    .param .u64 p_dh_next_io,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir,
+    .param .u32 p_nonlin
+)
+{
+    .shared .f32 smem_rqb[256];
+    .reg .pred %p<6>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<22>;
+    .reg .f32 %f<10>;
+
+    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r2, %tid.x;           // j
+    cvt.u64.u32 %rd1, %r1;
+    cvt.u64.u32 %rd2, %r2;
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+    setp.ge.u64 %p1, %rd2, %rd5;
+    @%p1 bra RQB_DONE;
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh
+    mul.lo.u64 %rd7, %rd1, %rd5;
+    add.u64 %rd7, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd8, %rd7, 2;
+    mov.u64 %rd10, smem_rqb;
+    shl.b64 %rd11, %rd2, 2;
+    add.u64 %rd12, %rd10, %rd11;
+
+    // Load initial dh_next into %f1
+    mov.f32 %f1, 0f00000000;
+    ld.param.u64 %rd9, [p_dh_next_io];
+    setp.eq.u64 %p2, %rd9, 0;
+    @%p2 bra RQB_INIT_DONE;
+    add.u64 %rd9, %rd9, %rd8;
+    ld.global.f32 %f1, [%rd9];
+RQB_INIT_DONE:
+
+    ld.param.u64 %rd13, [p_w_hh];
+    add.u64 %rd13, %rd13, %rd11;   // &w_hh[0 * h + j]
+    shl.b64 %rd14, %rd5, 2;        // row stride = h * 4 bytes
+    ld.param.u32 %r3, [p_dir];
+    ld.param.u32 %r4, [p_nonlin];
+
+    mov.u64 %rd15, %rd4;           // rem = seq_len
+RQB_STEP:
+    setp.eq.u64 %p1, %rd15, 0;
+    @%p1 bra RQB_FINISH;
+    sub.u64 %rd15, %rd15, 1;       // step = seq_len - 1 .. 0
+
+    setp.eq.u32 %p3, %r3, 0;
+    sub.u64 %rd16, %rd4, 1;
+    sub.u64 %rd16, %rd16, %rd15;
+    selp.u64 %rd16, %rd15, %rd16, %p3; // t
+
+    // d_out[(b * seq_len + t) * out_dim + dir_off + j]
+    mul.lo.u64 %rd17, %rd1, %rd4;
+    add.u64 %rd17, %rd17, %rd16;   // bt
+    ld.param.u64 %rd18, [p_out_dim];
+    ld.param.u64 %rd19, [p_dir_off];
+    mul.lo.u64 %rd20, %rd17, %rd18;
+    add.u64 %rd20, %rd20, %rd19;
+    add.u64 %rd20, %rd20, %rd2;
+    shl.b64 %rd20, %rd20, 2;
+    ld.param.u64 %rd21, [p_d_out];
+    add.u64 %rd21, %rd21, %rd20;
+    ld.global.f32 %f2, [%rd21];
+    add.f32 %f2, %f2, %f1;         // dh
+
+    // y = all_h[(step + 1) * bh + idx]
+    add.u64 %rd18, %rd15, 1;
+    mul.lo.u64 %rd18, %rd18, %rd6;
+    add.u64 %rd18, %rd18, %rd7;
+    shl.b64 %rd18, %rd18, 2;
+    ld.param.u64 %rd19, [p_all_h];
+    add.u64 %rd19, %rd19, %rd18;
+    ld.global.f32 %f3, [%rd19];
+
+    setp.ne.u32 %p4, %r4, 0;
+    @%p4 bra RQB_RELU;
+    mov.f32 %f4, 0f3F800000;
+    mul.f32 %f5, %f3, %f3;
+    sub.f32 %f5, %f4, %f5;
+    mul.f32 %f6, %f2, %f5;         // da
+    bra RQB_STORE;
+RQB_RELU:
+    mov.f32 %f4, 0f00000000;
+    setp.gt.f32 %p5, %f3, %f4;
+    selp.f32 %f6, %f2, %f4, %p5;
+
+RQB_STORE:
+    // dgh_steps[step * bh + idx] = da
+    mul.lo.u64 %rd18, %rd15, %rd6;
+    add.u64 %rd18, %rd18, %rd7;
+    shl.b64 %rd18, %rd18, 2;
+    ld.param.u64 %rd19, [p_dgh_steps];
+    add.u64 %rd19, %rd19, %rd18;
+    st.global.f32 [%rd19], %f6;
+
+    // dgi_all[bt * h + j] = da
+    mul.lo.u64 %rd18, %rd17, %rd5;
+    add.u64 %rd18, %rd18, %rd2;
+    shl.b64 %rd18, %rd18, 2;
+    ld.param.u64 %rd19, [p_dgi_all];
+    add.u64 %rd19, %rd19, %rd18;
+    st.global.f32 [%rd19], %f6;
+
+    st.shared.f32 [%rd12], %f6;
+    bar.sync 0;
+
+    // Coalesced dh_next = sum_g smem_rqb[g] * w_hh[g * h + j]
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd18, 0;
+    mov.u64 %rd19, %rd13;
+RQB_DOT:
+    setp.ge.u64 %p5, %rd18, %rd5;
+    @%p5 bra RQB_DOT_END;
+    shl.b64 %rd20, %rd18, 2;
+    add.u64 %rd21, %rd10, %rd20;
+    ld.shared.f32 %f7, [%rd21];
+    ld.global.f32 %f8, [%rd19];
+    fma.rn.f32 %f1, %f7, %f8, %f1;
+    add.u64 %rd19, %rd19, %rd14;
+    add.u64 %rd18, %rd18, 1;
+    bra RQB_DOT;
+RQB_DOT_END:
+    bar.sync 0;
+    bra RQB_STEP;
+
+RQB_FINISH:
+    @%p2 bra RQB_DONE;
+    st.global.f32 [%rd9], %f1;
+RQB_DONE:
+    ret;
+}
+
+.visible .entry ochre_gru_seq_fwd_f32(
+    .param .u64 p_gi_all,
+    .param .u64 p_w_hh,
+    .param .u64 p_biases,
+    .param .u64 p_h0,
+    .param .u64 p_all_h,
+    .param .u64 p_hn,
+    .param .u64 p_layer_out,
+    .param .u64 p_r_all,
+    .param .u64 p_z_all,
+    .param .u64 p_n_all,
+    .param .u64 p_ghn_all,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir,
+    .param .u32 p_save_cache
+)
+{
+    .shared .f32 smem_gqf[256];
+    .reg .pred %p<6>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<26>;
+    .reg .f32 %f<32>;
+
+    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r2, %tid.x;           // j
+    cvt.u64.u32 %rd1, %r1;
+    cvt.u64.u32 %rd2, %r2;
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+    setp.ge.u64 %p1, %rd2, %rd5;
+    @%p1 bra GQF_DONE;
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh
+    mul.lo.u64 %rd7, %rd1, %rd5;
+    add.u64 %rd7, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd8, %rd7, 2;         // idx * 4
+    shl.b64 %rd9, %rd5, 2;         // h_bytes = h * 4
+
+    mov.f32 %f1, 0f00000000;
+    ld.param.u64 %rd10, [p_h0];
+    setp.eq.u64 %p2, %rd10, 0;
+    @%p2 bra GQF_H0_SET;
+    add.u64 %rd10, %rd10, %rd8;
+    ld.global.f32 %f1, [%rd10];
+GQF_H0_SET:
+    mov.u64 %rd11, smem_gqf;
+    shl.b64 %rd12, %rd2, 2;
+    add.u64 %rd13, %rd11, %rd12;
+    st.shared.f32 [%rd13], %f1;
+
+    ld.param.u32 %r3, [p_save_cache];
+    setp.eq.u32 %p3, %r3, 0;
+    @%p3 bra GQF_NO_H0_SAVE;
+    ld.param.u64 %rd10, [p_all_h];
+    add.u64 %rd10, %rd10, %rd8;
+    st.global.f32 [%rd10], %f1;
+GQF_NO_H0_SAVE:
+    bar.sync 0;
+
+    // Preload packed biases [br_sum, bz_sum, bi_n, bh_n]
+    ld.param.u64 %rd14, [p_biases];
+    add.u64 %rd14, %rd14, %rd12;
+    ld.global.f32 %f2, [%rd14];    // br_sum
+    add.u64 %rd14, %rd14, %rd9;
+    ld.global.f32 %f3, [%rd14];    // bz_sum
+    add.u64 %rd14, %rd14, %rd9;
+    ld.global.f32 %f4, [%rd14];    // bi_n
+    add.u64 %rd14, %rd14, %rd9;
+    ld.global.f32 %f5, [%rd14];    // bh_n
+
+    // Row base pointers in w_hh [3h, h] for gates r, z, n
+    ld.param.u64 %rd15, [p_w_hh];
+    mul.lo.u64 %rd16, %rd2, %rd5;
+    shl.b64 %rd16, %rd16, 2;
+    add.u64 %rd15, %rd15, %rd16;   // &w_hh[j * h]
+    mul.lo.u64 %rd17, %rd5, %rd9;  // h * h * 4 bytes
+    add.u64 %rd18, %rd15, %rd17;   // &w_hh[(h + j) * h]
+    add.u64 %rd19, %rd18, %rd17;   // &w_hh[(2h + j) * h]
+
+    mov.f32 %f20, 0fC2A00000;      // -80.0
+    mov.f32 %f21, 0f42A00000;      // +80.0
+    mov.f32 %f22, 0fC2200000;      // -40.0
+    mov.f32 %f23, 0f42200000;      // +40.0
+    mov.f32 %f24, 0f3FB8AA3B;      // log2(e)
+    mov.f32 %f25, 0f3F800000;      // 1.0
+
+    ld.param.u32 %r4, [p_dir];
+    mov.u64 %rd20, 0;              // step
+GQF_STEP:
+    setp.ge.u64 %p1, %rd20, %rd4;
+    @%p1 bra GQF_FINISH;
+
+    setp.eq.u32 %p4, %r4, 0;
+    sub.u64 %rd21, %rd4, 1;
+    sub.u64 %rd21, %rd21, %rd20;
+    selp.u64 %rd21, %rd20, %rd21, %p4; // t
+
+    // Single pass over k = 0..h for 3 gates
+    mov.f32 %f6, 0f00000000;       // gh_r
+    mov.f32 %f7, 0f00000000;       // gh_z
+    mov.f32 %f8, 0f00000000;       // gh_n
+    mov.u64 %rd22, 0;
+GQF_DOT:
+    setp.ge.u64 %p5, %rd22, %rd5;
+    @%p5 bra GQF_DOT_END;
+    shl.b64 %rd23, %rd22, 2;
+    add.u64 %rd24, %rd11, %rd23;
+    ld.shared.f32 %f9, [%rd24];
+    add.u64 %rd25, %rd15, %rd23;
+    ld.global.f32 %f10, [%rd25];
+    fma.rn.f32 %f6, %f9, %f10, %f6;
+    add.u64 %rd25, %rd18, %rd23;
+    ld.global.f32 %f10, [%rd25];
+    fma.rn.f32 %f7, %f9, %f10, %f7;
+    add.u64 %rd25, %rd19, %rd23;
+    ld.global.f32 %f10, [%rd25];
+    fma.rn.f32 %f8, %f9, %f10, %f8;
+    add.u64 %rd22, %rd22, 1;
+    bra GQF_DOT;
+GQF_DOT_END:
+
+    // bt = b * seq_len + t, gi_all[bt * 3h + j]
+    mul.lo.u64 %rd22, %rd1, %rd4;
+    add.u64 %rd22, %rd22, %rd21;   // bt
+    mul.lo.u64 %rd23, %rd5, 3;
+    mul.lo.u64 %rd23, %rd22, %rd23;
+    add.u64 %rd23, %rd23, %rd2;
+    shl.b64 %rd23, %rd23, 2;
+    ld.param.u64 %rd24, [p_gi_all];
+    add.u64 %rd24, %rd24, %rd23;
+
+    // r = sigmoid(gi_r + gh_r + br_sum)
+    ld.global.f32 %f11, [%rd24];
+    add.f32 %f11, %f11, %f6;
+    add.f32 %f11, %f11, %f2;
+    neg.f32 %f11, %f11;
+    max.f32 %f11, %f11, %f20;
+    min.f32 %f11, %f11, %f21;
+    mul.f32 %f11, %f11, %f24;
+    ex2.approx.f32 %f11, %f11;
+    add.f32 %f11, %f25, %f11;
+    div.rn.f32 %f26, %f25, %f11;   // r
+
+    // z = sigmoid(gi_z + gh_z + bz_sum)
+    add.u64 %rd24, %rd24, %rd9;
+    ld.global.f32 %f11, [%rd24];
+    add.f32 %f11, %f11, %f7;
+    add.f32 %f11, %f11, %f3;
+    neg.f32 %f11, %f11;
+    max.f32 %f11, %f11, %f20;
+    min.f32 %f11, %f11, %f21;
+    mul.f32 %f11, %f11, %f24;
+    ex2.approx.f32 %f11, %f11;
+    add.f32 %f11, %f25, %f11;
+    div.rn.f32 %f27, %f25, %f11;   // z
+
+    // ghn = gh_n + bh_n; n = tanh(gi_n + bi_n + r * ghn)
+    add.u64 %rd24, %rd24, %rd9;
+    ld.global.f32 %f11, [%rd24];
+    add.f32 %f28, %f8, %f5;        // ghn
+    add.f32 %f11, %f11, %f4;
+    fma.rn.f32 %f11, %f26, %f28, %f11;
+    add.f32 %f12, %f11, %f11;
+    max.f32 %f12, %f12, %f22;
+    min.f32 %f12, %f12, %f23;
+    mul.f32 %f12, %f12, %f24;
+    ex2.approx.f32 %f12, %f12;
+    sub.f32 %f13, %f12, %f25;
+    add.f32 %f14, %f12, %f25;
+    div.rn.f32 %f29, %f13, %f14;   // n
+
+    // h_cur = (1 - z) * n + z * h_prev (%f1)
+    sub.f32 %f15, %f25, %f27;
+    mul.f32 %f30, %f15, %f29;
+    fma.rn.f32 %f1, %f27, %f1, %f30;
+
+    // Write layer_out[bt * out_dim + dir_off + j]
+    ld.param.u64 %rd23, [p_out_dim];
+    ld.param.u64 %rd24, [p_dir_off];
+    mul.lo.u64 %rd25, %rd22, %rd23;
+    add.u64 %rd25, %rd25, %rd24;
+    add.u64 %rd25, %rd25, %rd2;
+    shl.b64 %rd25, %rd25, 2;
+    ld.param.u64 %rd24, [p_layer_out];
+    add.u64 %rd24, %rd24, %rd25;
+    st.global.f32 [%rd24], %f1;
+
+    @%p3 bra GQF_NEXT;
+    mul.lo.u64 %rd23, %rd20, %rd6;
+    add.u64 %rd23, %rd23, %rd7;
+    shl.b64 %rd23, %rd23, 2;       // step * bh + idx (bytes)
+    ld.param.u64 %rd24, [p_r_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f26;
+    ld.param.u64 %rd24, [p_z_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f27;
+    ld.param.u64 %rd24, [p_n_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f29;
+    ld.param.u64 %rd24, [p_ghn_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f28;
+
+    shl.b64 %rd25, %rd6, 2;
+    add.u64 %rd23, %rd23, %rd25;   // (step + 1) * bh + idx (bytes)
+    ld.param.u64 %rd24, [p_all_h];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f1;
+
+GQF_NEXT:
+    bar.sync 0;
+    st.shared.f32 [%rd13], %f1;
+    bar.sync 0;
+    add.u64 %rd20, %rd20, 1;
+    bra GQF_STEP;
+
+GQF_FINISH:
+    ld.param.u64 %rd10, [p_hn];
+    setp.eq.u64 %p2, %rd10, 0;
+    @%p2 bra GQF_DONE;
+    add.u64 %rd10, %rd10, %rd8;
+    st.global.f32 [%rd10], %f1;
+GQF_DONE:
+    ret;
+}
+
+.visible .entry ochre_gru_seq_bwd_f32(
+    .param .u64 p_d_out,
+    .param .u64 p_w_hh,
+    .param .u64 p_all_h,
+    .param .u64 p_r_all,
+    .param .u64 p_z_all,
+    .param .u64 p_n_all,
+    .param .u64 p_ghn_all,
+    .param .u64 p_dgi_all,
+    .param .u64 p_dgh_steps,
+    .param .u64 p_dh_next_io,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir
+)
+{
+    .shared .f32 smem_gqb[768];
+    .reg .pred %p<5>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<25>;
+    .reg .f32 %f<22>;
+
+    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r2, %tid.x;           // j
+    cvt.u64.u32 %rd1, %r1;
+    cvt.u64.u32 %rd2, %r2;
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+    setp.ge.u64 %p1, %rd2, %rd5;
+    @%p1 bra GQB_DONE;
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh
+    mul.lo.u64 %rd7, %rd1, %rd5;
+    add.u64 %rd7, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd8, %rd7, 2;
+    shl.b64 %rd9, %rd5, 2;         // h_bytes
+    mul.lo.u64 %rd10, %rd5, 3;     // h3 = 3 * h
+    mov.u64 %rd11, smem_gqb;
+    shl.b64 %rd12, %rd2, 2;
+    add.u64 %rd13, %rd11, %rd12;   // &smem[j]
+
+    mov.f32 %f1, 0f00000000;       // dh_next
+    ld.param.u64 %rd14, [p_dh_next_io];
+    setp.eq.u64 %p2, %rd14, 0;
+    @%p2 bra GQB_INIT_DONE;
+    add.u64 %rd14, %rd14, %rd8;
+    ld.global.f32 %f1, [%rd14];
+GQB_INIT_DONE:
+
+    ld.param.u64 %rd15, [p_w_hh];
+    add.u64 %rd15, %rd15, %rd12;   // &w_hh[0 * h + j]
+    ld.param.u32 %r3, [p_dir];
+    mov.f32 %f8, 0f3F800000;       // 1.0
+
+    mov.u64 %rd16, %rd4;
+GQB_STEP:
+    setp.eq.u64 %p1, %rd16, 0;
+    @%p1 bra GQB_FINISH;
+    sub.u64 %rd16, %rd16, 1;       // step
+
+    setp.eq.u32 %p3, %r3, 0;
+    sub.u64 %rd17, %rd4, 1;
+    sub.u64 %rd17, %rd17, %rd16;
+    selp.u64 %rd17, %rd16, %rd17, %p3; // t
+
+    // bt = b * seq_len + t
+    mul.lo.u64 %rd18, %rd1, %rd4;
+    add.u64 %rd18, %rd18, %rd17;
+    ld.param.u64 %rd19, [p_out_dim];
+    ld.param.u64 %rd20, [p_dir_off];
+    mul.lo.u64 %rd21, %rd18, %rd19;
+    add.u64 %rd21, %rd21, %rd20;
+    add.u64 %rd21, %rd21, %rd2;
+    shl.b64 %rd21, %rd21, 2;
+    ld.param.u64 %rd22, [p_d_out];
+    add.u64 %rd22, %rd22, %rd21;
+    ld.global.f32 %f2, [%rd22];
+    add.f32 %f2, %f2, %f1;         // dh
+
+    // off_bytes = (step * bh + idx) * 4
+    mul.lo.u64 %rd19, %rd16, %rd6;
+    add.u64 %rd19, %rd19, %rd7;
+    shl.b64 %rd19, %rd19, 2;
+
+    ld.param.u64 %rd20, [p_all_h];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f3, [%rd20];    // hp
+    ld.param.u64 %rd20, [p_r_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f4, [%rd20];    // r
+    ld.param.u64 %rd20, [p_z_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f5, [%rd20];    // z
+    ld.param.u64 %rd20, [p_n_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f6, [%rd20];    // n
+    ld.param.u64 %rd20, [p_ghn_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f7, [%rd20];    // ghn
+
+    sub.f32 %f9, %f8, %f5;         // 1 - z
+    mul.f32 %f10, %f2, %f9;        // dn
+    sub.f32 %f11, %f3, %f6;
+    mul.f32 %f11, %f2, %f11;       // dz
+    mul.f32 %f12, %f6, %f6;
+    sub.f32 %f12, %f8, %f12;
+    mul.f32 %f13, %f10, %f12;      // da_n
+    mul.f32 %f14, %f13, %f7;       // dr
+    mul.f32 %f15, %f11, %f5;
+    mul.f32 %f15, %f15, %f9;       // da_z
+    sub.f32 %f16, %f8, %f4;
+    mul.f32 %f16, %f4, %f16;
+    mul.f32 %f16, %f14, %f16;      // da_r
+    mul.f32 %f17, %f13, %f4;       // da_n * r
+    mul.f32 %f1, %f2, %f5;         // dh_next seed = dh * z
+
+    // Store dgi_all[bt * 3h + (0,h,2h) + j]
+    mul.lo.u64 %rd20, %rd18, %rd10;
+    add.u64 %rd20, %rd20, %rd2;
+    shl.b64 %rd20, %rd20, 2;
+    ld.param.u64 %rd21, [p_dgi_all];
+    add.u64 %rd21, %rd21, %rd20;
+    st.global.f32 [%rd21], %f16;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f15;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f13;
+
+    // Store dgh_steps[(step * batch + b) * 3h + (0,h,2h) + j]
+    mul.lo.u64 %rd20, %rd16, %rd3;
+    add.u64 %rd20, %rd20, %rd1;
+    mul.lo.u64 %rd20, %rd20, %rd10;
+    add.u64 %rd20, %rd20, %rd2;
+    shl.b64 %rd20, %rd20, 2;
+    ld.param.u64 %rd21, [p_dgh_steps];
+    add.u64 %rd21, %rd21, %rd20;
+    st.global.f32 [%rd21], %f16;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f15;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f17;
+
+    // Store [da_r, da_z, da_n * r] into smem_gqb
+    st.shared.f32 [%rd13], %f16;
+    add.u64 %rd22, %rd13, %rd9;
+    st.shared.f32 [%rd22], %f15;
+    add.u64 %rd22, %rd22, %rd9;
+    st.shared.f32 [%rd22], %f17;
+    bar.sync 0;
+
+    // Coalesced dh_next += sum(g=0..3h-1) smem_gqb[g] * w_hh[g * h + j]
+    mov.u64 %rd22, 0;
+    mov.u64 %rd23, %rd15;
+GQB_DOT:
+    setp.ge.u64 %p4, %rd22, %rd10;
+    @%p4 bra GQB_DOT_END;
+    shl.b64 %rd24, %rd22, 2;
+    add.u64 %rd24, %rd11, %rd24;
+    ld.shared.f32 %f19, [%rd24];
+    ld.global.f32 %f20, [%rd23];
+    fma.rn.f32 %f1, %f19, %f20, %f1;
+    add.u64 %rd23, %rd23, %rd9;
+    add.u64 %rd22, %rd22, 1;
+    bra GQB_DOT;
+GQB_DOT_END:
+    bar.sync 0;
+    bra GQB_STEP;
+
+GQB_FINISH:
+    @%p2 bra GQB_DONE;
+    st.global.f32 [%rd14], %f1;
+GQB_DONE:
+    ret;
+}
+
+.visible .entry ochre_lstm_seq_fwd_f32(
+    .param .u64 p_gi_all,
+    .param .u64 p_w_hh,
+    .param .u64 p_b_total,
+    .param .u64 p_h0,
+    .param .u64 p_c0,
+    .param .u64 p_all_h,
+    .param .u64 p_all_c,
+    .param .u64 p_hn,
+    .param .u64 p_cn,
+    .param .u64 p_layer_out,
+    .param .u64 p_i_all,
+    .param .u64 p_f_all,
+    .param .u64 p_g_all,
+    .param .u64 p_o_all,
+    .param .u64 p_tc_all,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir,
+    .param .u32 p_save_cache
+)
+{
+    .shared .f32 smem_lqf[256];
+    .reg .pred %p<6>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<28>;
+    .reg .f32 %f<34>;
+
+    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r2, %tid.x;           // j
+    cvt.u64.u32 %rd1, %r1;
+    cvt.u64.u32 %rd2, %r2;
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+    setp.ge.u64 %p1, %rd2, %rd5;
+    @%p1 bra LQF_DONE;
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh
+    mul.lo.u64 %rd7, %rd1, %rd5;
+    add.u64 %rd7, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd8, %rd7, 2;         // idx * 4
+    shl.b64 %rd9, %rd5, 2;         // h_bytes = h * 4
+
+    mov.f32 %f1, 0f00000000;       // h_cur
+    ld.param.u64 %rd10, [p_h0];
+    setp.eq.u64 %p2, %rd10, 0;
+    @%p2 bra LQF_H0_SET;
+    add.u64 %rd10, %rd10, %rd8;
+    ld.global.f32 %f1, [%rd10];
+LQF_H0_SET:
+    mov.f32 %f2, 0f00000000;       // c_cur (kept in register!)
+    ld.param.u64 %rd10, [p_c0];
+    setp.eq.u64 %p2, %rd10, 0;
+    @%p2 bra LQF_C0_SET;
+    add.u64 %rd10, %rd10, %rd8;
+    ld.global.f32 %f2, [%rd10];
+LQF_C0_SET:
+    mov.u64 %rd11, smem_lqf;
+    shl.b64 %rd12, %rd2, 2;
+    add.u64 %rd13, %rd11, %rd12;
+    st.shared.f32 [%rd13], %f1;
+
+    ld.param.u32 %r3, [p_save_cache];
+    setp.eq.u32 %p3, %r3, 0;
+    @%p3 bra LQF_NO_INIT_SAVE;
+    ld.param.u64 %rd10, [p_all_h];
+    add.u64 %rd10, %rd10, %rd8;
+    st.global.f32 [%rd10], %f1;
+    ld.param.u64 %rd10, [p_all_c];
+    add.u64 %rd10, %rd10, %rd8;
+    st.global.f32 [%rd10], %f2;
+LQF_NO_INIT_SAVE:
+    bar.sync 0;
+
+    // Preload biases [bi, bf, bg, bo]
+    ld.param.u64 %rd14, [p_b_total];
+    add.u64 %rd14, %rd14, %rd12;
+    ld.global.f32 %f3, [%rd14];    // bi
+    add.u64 %rd14, %rd14, %rd9;
+    ld.global.f32 %f4, [%rd14];    // bf
+    add.u64 %rd14, %rd14, %rd9;
+    ld.global.f32 %f5, [%rd14];    // bg
+    add.u64 %rd14, %rd14, %rd9;
+    ld.global.f32 %f6, [%rd14];    // bo
+
+    // Row base pointers in w_hh [4h, h]
+    ld.param.u64 %rd15, [p_w_hh];
+    mul.lo.u64 %rd16, %rd2, %rd5;
+    shl.b64 %rd16, %rd16, 2;
+    add.u64 %rd15, %rd15, %rd16;   // &w_hh[j * h]
+    mul.lo.u64 %rd17, %rd5, %rd9;  // h * h * 4 bytes
+    add.u64 %rd18, %rd15, %rd17;   // &w_hh[(h + j) * h]
+    add.u64 %rd19, %rd18, %rd17;   // &w_hh[(2h + j) * h]
+    add.u64 %rd20, %rd19, %rd17;   // &w_hh[(3h + j) * h]
+
+    mov.f32 %f20, 0fC2A00000;      // -80.0
+    mov.f32 %f21, 0f42A00000;      // +80.0
+    mov.f32 %f22, 0fC2200000;      // -40.0
+    mov.f32 %f23, 0f42200000;      // +40.0
+    mov.f32 %f24, 0f3FB8AA3B;      // log2(e)
+    mov.f32 %f25, 0f3F800000;      // 1.0
+
+    ld.param.u32 %r4, [p_dir];
+    mov.u64 %rd21, 0;              // step
+LQF_STEP:
+    setp.ge.u64 %p1, %rd21, %rd4;
+    @%p1 bra LQF_FINISH;
+
+    setp.eq.u32 %p4, %r4, 0;
+    sub.u64 %rd22, %rd4, 1;
+    sub.u64 %rd22, %rd22, %rd21;
+    selp.u64 %rd22, %rd21, %rd22, %p4; // t
+
+    // Single pass over k = 0..h for 4 gates
+    mov.f32 %f7, 0f00000000;       // gh_i
+    mov.f32 %f8, 0f00000000;       // gh_f
+    mov.f32 %f9, 0f00000000;       // gh_g
+    mov.f32 %f10, 0f00000000;      // gh_o
+    mov.u64 %rd23, 0;
+LQF_DOT:
+    setp.ge.u64 %p5, %rd23, %rd5;
+    @%p5 bra LQF_DOT_END;
+    shl.b64 %rd24, %rd23, 2;
+    add.u64 %rd25, %rd11, %rd24;
+    ld.shared.f32 %f11, [%rd25];
+    add.u64 %rd26, %rd15, %rd24;
+    ld.global.f32 %f12, [%rd26];
+    fma.rn.f32 %f7, %f11, %f12, %f7;
+    add.u64 %rd26, %rd18, %rd24;
+    ld.global.f32 %f12, [%rd26];
+    fma.rn.f32 %f8, %f11, %f12, %f8;
+    add.u64 %rd26, %rd19, %rd24;
+    ld.global.f32 %f12, [%rd26];
+    fma.rn.f32 %f9, %f11, %f12, %f9;
+    add.u64 %rd26, %rd20, %rd24;
+    ld.global.f32 %f12, [%rd26];
+    fma.rn.f32 %f10, %f11, %f12, %f10;
+    add.u64 %rd23, %rd23, 1;
+    bra LQF_DOT;
+LQF_DOT_END:
+
+    // bt = b * seq_len + t, gi_all[bt * 4h + j]
+    mul.lo.u64 %rd23, %rd1, %rd4;
+    add.u64 %rd23, %rd23, %rd22;   // bt
+    shl.b64 %rd24, %rd5, 2;        // 4h elements
+    mul.lo.u64 %rd24, %rd23, %rd24;
+    add.u64 %rd24, %rd24, %rd2;
+    shl.b64 %rd24, %rd24, 2;
+    ld.param.u64 %rd25, [p_gi_all];
+    add.u64 %rd25, %rd25, %rd24;
+
+    // i = sigmoid(gi_i + gh_i + bi)
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f7;
+    add.f32 %f13, %f13, %f3;
+    neg.f32 %f13, %f13;
+    max.f32 %f13, %f13, %f20;
+    min.f32 %f13, %f13, %f21;
+    mul.f32 %f13, %f13, %f24;
+    ex2.approx.f32 %f13, %f13;
+    add.f32 %f13, %f25, %f13;
+    div.rn.f32 %f26, %f25, %f13;   // iv
+
+    // f = sigmoid(gi_f + gh_f + bf)
+    add.u64 %rd25, %rd25, %rd9;
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f8;
+    add.f32 %f13, %f13, %f4;
+    neg.f32 %f13, %f13;
+    max.f32 %f13, %f13, %f20;
+    min.f32 %f13, %f13, %f21;
+    mul.f32 %f13, %f13, %f24;
+    ex2.approx.f32 %f13, %f13;
+    add.f32 %f13, %f25, %f13;
+    div.rn.f32 %f27, %f25, %f13;   // fv
+
+    // g = tanh(gi_g + gh_g + bg)
+    add.u64 %rd25, %rd25, %rd9;
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f9;
+    add.f32 %f13, %f13, %f5;
+    add.f32 %f14, %f13, %f13;
+    max.f32 %f14, %f14, %f22;
+    min.f32 %f14, %f14, %f23;
+    mul.f32 %f14, %f14, %f24;
+    ex2.approx.f32 %f14, %f14;
+    sub.f32 %f15, %f14, %f25;
+    add.f32 %f16, %f14, %f25;
+    div.rn.f32 %f28, %f15, %f16;   // gv
+
+    // o = sigmoid(gi_o + gh_o + bo)
+    add.u64 %rd25, %rd25, %rd9;
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f10;
+    add.f32 %f13, %f13, %f6;
+    neg.f32 %f13, %f13;
+    max.f32 %f13, %f13, %f20;
+    min.f32 %f13, %f13, %f21;
+    mul.f32 %f13, %f13, %f24;
+    ex2.approx.f32 %f13, %f13;
+    add.f32 %f13, %f25, %f13;
+    div.rn.f32 %f29, %f25, %f13;   // ov
+
+    // c_new = fv * c_prev + iv * gv; tc = tanh(c_new); h_new = ov * tc
+    mul.f32 %f2, %f27, %f2;
+    fma.rn.f32 %f2, %f26, %f28, %f2;
+    add.f32 %f14, %f2, %f2;
+    max.f32 %f14, %f14, %f22;
+    min.f32 %f14, %f14, %f23;
+    mul.f32 %f14, %f14, %f24;
+    ex2.approx.f32 %f14, %f14;
+    sub.f32 %f15, %f14, %f25;
+    add.f32 %f16, %f14, %f25;
+    div.rn.f32 %f30, %f15, %f16;   // tc
+    mul.f32 %f1, %f29, %f30;       // h_new
+
+    // Write layer_out[bt * out_dim + dir_off + j]
+    ld.param.u64 %rd24, [p_out_dim];
+    ld.param.u64 %rd25, [p_dir_off];
+    mul.lo.u64 %rd26, %rd23, %rd24;
+    add.u64 %rd26, %rd26, %rd25;
+    add.u64 %rd26, %rd26, %rd2;
+    shl.b64 %rd26, %rd26, 2;
+    ld.param.u64 %rd27, [p_layer_out];
+    add.u64 %rd27, %rd27, %rd26;
+    st.global.f32 [%rd27], %f1;
+
+    @%p3 bra LQF_NEXT;
+    mul.lo.u64 %rd24, %rd21, %rd6;
+    add.u64 %rd24, %rd24, %rd7;
+    shl.b64 %rd24, %rd24, 2;       // step * bh + idx (bytes)
+    ld.param.u64 %rd25, [p_i_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f26;
+    ld.param.u64 %rd25, [p_f_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f27;
+    ld.param.u64 %rd25, [p_g_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f28;
+    ld.param.u64 %rd25, [p_o_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f29;
+    ld.param.u64 %rd25, [p_tc_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f30;
+
+    shl.b64 %rd26, %rd6, 2;
+    add.u64 %rd24, %rd24, %rd26;   // (step + 1) * bh + idx (bytes)
+    ld.param.u64 %rd25, [p_all_h];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f1;
+    ld.param.u64 %rd25, [p_all_c];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f2;
+
+LQF_NEXT:
+    bar.sync 0;
+    st.shared.f32 [%rd13], %f1;
+    bar.sync 0;
+    add.u64 %rd21, %rd21, 1;
+    bra LQF_STEP;
+
+LQF_FINISH:
+    ld.param.u64 %rd10, [p_hn];
+    setp.eq.u64 %p2, %rd10, 0;
+    @%p2 bra LQF_CN;
+    add.u64 %rd10, %rd10, %rd8;
+    st.global.f32 [%rd10], %f1;
+LQF_CN:
+    ld.param.u64 %rd10, [p_cn];
+    setp.eq.u64 %p2, %rd10, 0;
+    @%p2 bra LQF_DONE;
+    add.u64 %rd10, %rd10, %rd8;
+    st.global.f32 [%rd10], %f2;
+LQF_DONE:
+    ret;
+}
+
+.visible .entry ochre_lstm_seq_bwd_f32(
+    .param .u64 p_d_out,
+    .param .u64 p_w_hh,
+    .param .u64 p_all_c,
+    .param .u64 p_i_all,
+    .param .u64 p_f_all,
+    .param .u64 p_g_all,
+    .param .u64 p_o_all,
+    .param .u64 p_tc_all,
+    .param .u64 p_dg_all,
+    .param .u64 p_dg_steps,
+    .param .u64 p_dh_next_io,
+    .param .u64 p_dc_next_io,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir
+)
+{
+    .shared .f32 smem_lqb[1024];
+    .reg .pred %p<6>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<26>;
+    .reg .f32 %f<22>;
+
+    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r2, %tid.x;           // j
+    cvt.u64.u32 %rd1, %r1;
+    cvt.u64.u32 %rd2, %r2;
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+    setp.ge.u64 %p1, %rd2, %rd5;
+    @%p1 bra LQB_DONE;
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh
+    mul.lo.u64 %rd7, %rd1, %rd5;
+    add.u64 %rd7, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd8, %rd7, 2;
+    shl.b64 %rd9, %rd5, 2;         // h_bytes
+    shl.b64 %rd10, %rd5, 2;        // h4 = 4 * h elements
+    mov.u64 %rd11, smem_lqb;
+    shl.b64 %rd12, %rd2, 2;
+    add.u64 %rd13, %rd11, %rd12;   // &smem[j]
+
+    mov.f32 %f1, 0f00000000;       // dh_next
+    ld.param.u64 %rd14, [p_dh_next_io];
+    setp.eq.u64 %p2, %rd14, 0;
+    @%p2 bra LQB_DH_DONE;
+    add.u64 %rd14, %rd14, %rd8;
+    ld.global.f32 %f1, [%rd14];
+LQB_DH_DONE:
+    mov.f32 %f3, 0f00000000;       // dc_next
+    ld.param.u64 %rd25, [p_dc_next_io];
+    setp.eq.u64 %p5, %rd25, 0;
+    @%p5 bra LQB_DC_DONE;
+    add.u64 %rd25, %rd25, %rd8;
+    ld.global.f32 %f3, [%rd25];
+LQB_DC_DONE:
+
+    ld.param.u64 %rd15, [p_w_hh];
+    add.u64 %rd15, %rd15, %rd12;   // &w_hh[0 * h + j]
+    ld.param.u32 %r3, [p_dir];
+    mov.f32 %f10, 0f3F800000;      // 1.0
+
+    mov.u64 %rd16, %rd4;
+LQB_STEP:
+    setp.eq.u64 %p1, %rd16, 0;
+    @%p1 bra LQB_FINISH;
+    sub.u64 %rd16, %rd16, 1;       // step
+
+    setp.eq.u32 %p3, %r3, 0;
+    sub.u64 %rd17, %rd4, 1;
+    sub.u64 %rd17, %rd17, %rd16;
+    selp.u64 %rd17, %rd16, %rd17, %p3; // t
+
+    // bt = b * seq_len + t
+    mul.lo.u64 %rd18, %rd1, %rd4;
+    add.u64 %rd18, %rd18, %rd17;
+    ld.param.u64 %rd19, [p_out_dim];
+    ld.param.u64 %rd20, [p_dir_off];
+    mul.lo.u64 %rd21, %rd18, %rd19;
+    add.u64 %rd21, %rd21, %rd20;
+    add.u64 %rd21, %rd21, %rd2;
+    shl.b64 %rd21, %rd21, 2;
+    ld.param.u64 %rd22, [p_d_out];
+    add.u64 %rd22, %rd22, %rd21;
+    ld.global.f32 %f2, [%rd22];
+    add.f32 %f2, %f2, %f1;         // dh
+
+    // off_bytes = (step * bh + idx) * 4
+    mul.lo.u64 %rd19, %rd16, %rd6;
+    add.u64 %rd19, %rd19, %rd7;
+    shl.b64 %rd19, %rd19, 2;
+
+    ld.param.u64 %rd20, [p_all_c];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f4, [%rd20];    // cp
+    ld.param.u64 %rd20, [p_i_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f5, [%rd20];    // iv
+    ld.param.u64 %rd20, [p_f_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f6, [%rd20];    // fv
+    ld.param.u64 %rd20, [p_g_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f7, [%rd20];    // gv
+    ld.param.u64 %rd20, [p_o_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f8, [%rd20];    // ov
+    ld.param.u64 %rd20, [p_tc_all];
+    add.u64 %rd20, %rd20, %rd19;
+    ld.global.f32 %f9, [%rd20];    // tc
+
+    mul.f32 %f11, %f2, %f9;        // do_v
+    mul.f32 %f12, %f9, %f9;
+    sub.f32 %f12, %f10, %f12;
+    mul.f32 %f12, %f8, %f12;
+    fma.rn.f32 %f13, %f2, %f12, %f3; // dc
+
+    sub.f32 %f14, %f10, %f5;
+    mul.f32 %f14, %f5, %f14;
+    mul.f32 %f14, %f7, %f14;
+    mul.f32 %f14, %f13, %f14;      // da_i
+
+    sub.f32 %f15, %f10, %f6;
+    mul.f32 %f15, %f6, %f15;
+    mul.f32 %f15, %f4, %f15;
+    mul.f32 %f15, %f13, %f15;      // da_f
+
+    mul.f32 %f16, %f7, %f7;
+    sub.f32 %f16, %f10, %f16;
+    mul.f32 %f16, %f5, %f16;
+    mul.f32 %f16, %f13, %f16;      // da_g
+
+    sub.f32 %f17, %f10, %f8;
+    mul.f32 %f17, %f8, %f17;
+    mul.f32 %f17, %f11, %f17;      // da_o
+
+    // Update dc_next in register
+    mul.f32 %f3, %f13, %f6;
+
+    // Store dg_all[bt * 4h + (0,h,2h,3h) + j]
+    mul.lo.u64 %rd20, %rd18, %rd10;
+    add.u64 %rd20, %rd20, %rd2;
+    shl.b64 %rd20, %rd20, 2;
+    ld.param.u64 %rd21, [p_dg_all];
+    add.u64 %rd21, %rd21, %rd20;
+    st.global.f32 [%rd21], %f14;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f15;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f16;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f17;
+
+    // Store dg_steps[(step * batch + b) * 4h + (0,h,2h,3h) + j]
+    mul.lo.u64 %rd20, %rd16, %rd3;
+    add.u64 %rd20, %rd20, %rd1;
+    mul.lo.u64 %rd20, %rd20, %rd10;
+    add.u64 %rd20, %rd20, %rd2;
+    shl.b64 %rd20, %rd20, 2;
+    ld.param.u64 %rd21, [p_dg_steps];
+    add.u64 %rd21, %rd21, %rd20;
+    st.global.f32 [%rd21], %f14;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f15;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f16;
+    add.u64 %rd21, %rd21, %rd9;
+    st.global.f32 [%rd21], %f17;
+
+    // Store [da_i, da_f, da_g, da_o] into smem_lqb
+    st.shared.f32 [%rd13], %f14;
+    add.u64 %rd22, %rd13, %rd9;
+    st.shared.f32 [%rd22], %f15;
+    add.u64 %rd22, %rd22, %rd9;
+    st.shared.f32 [%rd22], %f16;
+    add.u64 %rd22, %rd22, %rd9;
+    st.shared.f32 [%rd22], %f17;
+    bar.sync 0;
+
+    // Coalesced dh_next = sum(g=0..4h-1) smem_lqb[g] * w_hh[g * h + j]
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd22, 0;
+    mov.u64 %rd23, %rd15;
+LQB_DOT:
+    setp.ge.u64 %p4, %rd22, %rd10;
+    @%p4 bra LQB_DOT_END;
+    shl.b64 %rd24, %rd22, 2;
+    add.u64 %rd24, %rd11, %rd24;
+    ld.shared.f32 %f19, [%rd24];
+    ld.global.f32 %f20, [%rd23];
+    fma.rn.f32 %f1, %f19, %f20, %f1;
+    add.u64 %rd23, %rd23, %rd9;
+    add.u64 %rd22, %rd22, 1;
+    bra LQB_DOT;
+LQB_DOT_END:
+    bar.sync 0;
+    bra LQB_STEP;
+
+LQB_FINISH:
+    @%p2 bra LQB_WR_DC;
+    st.global.f32 [%rd14], %f1;
+LQB_WR_DC:
+    @%p5 bra LQB_DONE;
+    st.global.f32 [%rd25], %f3;
+LQB_DONE:
+    ret;
+}
+
 .visible .entry ochre_rope_fwd_bwd_f32(
     .param .u64 p_data,
     .param .u64 p_cos,
@@ -6009,6 +7258,12 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         gru_step_bwd_f32: get_fn("ochre_gru_step_bwd_f32")?,
         lstm_step_fwd_f32: get_fn("ochre_lstm_step_fwd_f32")?,
         lstm_step_bwd_f32: get_fn("ochre_lstm_step_bwd_f32")?,
+        rnn_seq_fwd_f32: get_fn("ochre_rnn_seq_fwd_f32")?,
+        rnn_seq_bwd_f32: get_fn("ochre_rnn_seq_bwd_f32")?,
+        gru_seq_fwd_f32: get_fn("ochre_gru_seq_fwd_f32")?,
+        gru_seq_bwd_f32: get_fn("ochre_gru_seq_bwd_f32")?,
+        lstm_seq_fwd_f32: get_fn("ochre_lstm_seq_fwd_f32")?,
+        lstm_seq_bwd_f32: get_fn("ochre_lstm_seq_bwd_f32")?,
         rope_fwd_bwd_f32: get_fn("ochre_rope_fwd_bwd_f32")?,
         swiglu_fwd_f32: get_fn("ochre_swiglu_fwd_f32")?,
         swiglu_bwd_f32: get_fn("ochre_swiglu_bwd_f32")?,
@@ -6054,6 +7309,8 @@ fn get_nn_ctx_mutex(
             cublas_destroy: rt.cublas_destroy,
             workspace: CudaNnWorkspace::new(driver, cu_ctx),
             vram_pool: Arc::new(Mutex::new(VramPool::new(driver, cu_ctx))),
+            weight_cache: HashMap::new(),
+            weight_cache_bytes: 0,
             ptx,
         };
         e.insert(Box::new(Mutex::new(state)));
@@ -7405,6 +8662,31 @@ impl<'a> CudaVramSession<'a> {
         let buf = self.alloc_f32(src.len())?;
         htod_f32(self.driver, buf.ptr(), src)?;
         Ok(buf)
+    }
+
+    /// Uploads a read-only `f32` parameter slice to VRAM with content-addressed caching.
+    /// Returns a `CuDevicePtr` valid for the lifetime of this session lock, eliminating
+    /// redundant `cuMemcpyHtoD` transfers for unchanged weights/BN stats across inference calls.
+    pub fn upload_cached_f32(&mut self, src: &[f32]) -> OchreResult<CuDevicePtr> {
+        if src.is_empty() {
+            return Ok(0);
+        }
+        let key = hash_f32_slice(src);
+        if let Some(buf) = self.state.weight_cache.get(&key) {
+            return Ok(buf.ptr());
+        }
+        let bytes = src.len().saturating_mul(4);
+        if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
+            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+        {
+            self.state.weight_cache.clear();
+            self.state.weight_cache_bytes = 0;
+        }
+        let buf = self.upload_f32(src)?;
+        let ptr = buf.ptr();
+        self.state.weight_cache.insert(key, buf);
+        self.state.weight_cache_bytes = self.state.weight_cache_bytes.saturating_add(bytes);
+        Ok(ptr)
     }
 
     /// Allocates and uploads a `u64` slice to VRAM.
@@ -9579,6 +10861,335 @@ impl<'a> CudaVramSession<'a> {
         ];
         launch_1d_async(self.rt, func, batch * h, 256, &mut params)
     }
+
+    /// Persistent full-sequence Elman RNN forward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rnn_seq_fwd_dev(
+        &self,
+        mut d_x_proj: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_bias: CuDevicePtr,
+        mut d_h0: CuDevicePtr,
+        mut d_all_h: CuDevicePtr,
+        mut d_hn: CuDevicePtr,
+        mut d_layer_out: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+        is_relu: bool,
+        has_bias: bool,
+        save_cache: bool,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.rnn_seq_fwd_f32;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut nonlin_u32 = u32::from(is_relu);
+        let mut hb_u32 = u32::from(has_bias);
+        let mut sc_u32 = u32::from(save_cache);
+        let mut params: [*mut c_void; 16] = [
+            (&mut d_x_proj as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_bias as *mut CuDevicePtr).cast(),
+            (&mut d_h0 as *mut CuDevicePtr).cast(),
+            (&mut d_all_h as *mut CuDevicePtr).cast(),
+            (&mut d_hn as *mut CuDevicePtr).cast(),
+            (&mut d_layer_out as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+            (&mut nonlin_u32 as *mut u32).cast(),
+            (&mut hb_u32 as *mut u32).cast(),
+            (&mut sc_u32 as *mut u32).cast(),
+        ];
+        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+    }
+
+    /// Persistent full-sequence Elman RNN backward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rnn_seq_bwd_dev(
+        &self,
+        mut d_out: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_all_h: CuDevicePtr,
+        mut d_dgh_steps: CuDevicePtr,
+        mut d_dgi_all: CuDevicePtr,
+        mut d_dh_next_io: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+        is_relu: bool,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.rnn_seq_bwd_f32;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut nonlin_u32 = u32::from(is_relu);
+        let mut params: [*mut c_void; 13] = [
+            (&mut d_out as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_all_h as *mut CuDevicePtr).cast(),
+            (&mut d_dgh_steps as *mut CuDevicePtr).cast(),
+            (&mut d_dgi_all as *mut CuDevicePtr).cast(),
+            (&mut d_dh_next_io as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+            (&mut nonlin_u32 as *mut u32).cast(),
+        ];
+        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+    }
+
+    /// Persistent full-sequence GRU forward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gru_seq_fwd_dev(
+        &self,
+        mut d_gi_all: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_biases: CuDevicePtr,
+        mut d_h0: CuDevicePtr,
+        mut d_all_h: CuDevicePtr,
+        mut d_hn: CuDevicePtr,
+        mut d_layer_out: CuDevicePtr,
+        mut d_r_all: CuDevicePtr,
+        mut d_z_all: CuDevicePtr,
+        mut d_n_all: CuDevicePtr,
+        mut d_ghn_all: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+        save_cache: bool,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.gru_seq_fwd_f32;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut sc_u32 = u32::from(save_cache);
+        let mut params: [*mut c_void; 18] = [
+            (&mut d_gi_all as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_biases as *mut CuDevicePtr).cast(),
+            (&mut d_h0 as *mut CuDevicePtr).cast(),
+            (&mut d_all_h as *mut CuDevicePtr).cast(),
+            (&mut d_hn as *mut CuDevicePtr).cast(),
+            (&mut d_layer_out as *mut CuDevicePtr).cast(),
+            (&mut d_r_all as *mut CuDevicePtr).cast(),
+            (&mut d_z_all as *mut CuDevicePtr).cast(),
+            (&mut d_n_all as *mut CuDevicePtr).cast(),
+            (&mut d_ghn_all as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+            (&mut sc_u32 as *mut u32).cast(),
+        ];
+        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+    }
+
+    /// Persistent full-sequence GRU backward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gru_seq_bwd_dev(
+        &self,
+        mut d_out: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_all_h: CuDevicePtr,
+        mut d_r_all: CuDevicePtr,
+        mut d_z_all: CuDevicePtr,
+        mut d_n_all: CuDevicePtr,
+        mut d_ghn_all: CuDevicePtr,
+        mut d_dgi_all: CuDevicePtr,
+        mut d_dgh_steps: CuDevicePtr,
+        mut d_dh_next_io: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.gru_seq_bwd_f32;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut params: [*mut c_void; 16] = [
+            (&mut d_out as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_all_h as *mut CuDevicePtr).cast(),
+            (&mut d_r_all as *mut CuDevicePtr).cast(),
+            (&mut d_z_all as *mut CuDevicePtr).cast(),
+            (&mut d_n_all as *mut CuDevicePtr).cast(),
+            (&mut d_ghn_all as *mut CuDevicePtr).cast(),
+            (&mut d_dgi_all as *mut CuDevicePtr).cast(),
+            (&mut d_dgh_steps as *mut CuDevicePtr).cast(),
+            (&mut d_dh_next_io as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+        ];
+        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+    }
+
+    /// Persistent full-sequence LSTM forward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lstm_seq_fwd_dev(
+        &self,
+        mut d_gi_all: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_b_total: CuDevicePtr,
+        mut d_h0: CuDevicePtr,
+        mut d_c0: CuDevicePtr,
+        mut d_all_h: CuDevicePtr,
+        mut d_all_c: CuDevicePtr,
+        mut d_hn: CuDevicePtr,
+        mut d_cn: CuDevicePtr,
+        mut d_layer_out: CuDevicePtr,
+        mut d_i_all: CuDevicePtr,
+        mut d_f_all: CuDevicePtr,
+        mut d_g_all: CuDevicePtr,
+        mut d_o_all: CuDevicePtr,
+        mut d_tc_all: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+        save_cache: bool,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.lstm_seq_fwd_f32;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut sc_u32 = u32::from(save_cache);
+        let mut params: [*mut c_void; 22] = [
+            (&mut d_gi_all as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_b_total as *mut CuDevicePtr).cast(),
+            (&mut d_h0 as *mut CuDevicePtr).cast(),
+            (&mut d_c0 as *mut CuDevicePtr).cast(),
+            (&mut d_all_h as *mut CuDevicePtr).cast(),
+            (&mut d_all_c as *mut CuDevicePtr).cast(),
+            (&mut d_hn as *mut CuDevicePtr).cast(),
+            (&mut d_cn as *mut CuDevicePtr).cast(),
+            (&mut d_layer_out as *mut CuDevicePtr).cast(),
+            (&mut d_i_all as *mut CuDevicePtr).cast(),
+            (&mut d_f_all as *mut CuDevicePtr).cast(),
+            (&mut d_g_all as *mut CuDevicePtr).cast(),
+            (&mut d_o_all as *mut CuDevicePtr).cast(),
+            (&mut d_tc_all as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+            (&mut sc_u32 as *mut u32).cast(),
+        ];
+        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+    }
+
+    /// Persistent full-sequence LSTM backward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lstm_seq_bwd_dev(
+        &self,
+        mut d_out: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_all_c: CuDevicePtr,
+        mut d_i_all: CuDevicePtr,
+        mut d_f_all: CuDevicePtr,
+        mut d_g_all: CuDevicePtr,
+        mut d_o_all: CuDevicePtr,
+        mut d_tc_all: CuDevicePtr,
+        mut d_dg_all: CuDevicePtr,
+        mut d_dg_steps: CuDevicePtr,
+        mut d_dh_next_io: CuDevicePtr,
+        mut d_dc_next_io: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.lstm_seq_bwd_f32;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut params: [*mut c_void; 18] = [
+            (&mut d_out as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_all_c as *mut CuDevicePtr).cast(),
+            (&mut d_i_all as *mut CuDevicePtr).cast(),
+            (&mut d_f_all as *mut CuDevicePtr).cast(),
+            (&mut d_g_all as *mut CuDevicePtr).cast(),
+            (&mut d_o_all as *mut CuDevicePtr).cast(),
+            (&mut d_tc_all as *mut CuDevicePtr).cast(),
+            (&mut d_dg_all as *mut CuDevicePtr).cast(),
+            (&mut d_dg_steps as *mut CuDevicePtr).cast(),
+            (&mut d_dh_next_io as *mut CuDevicePtr).cast(),
+            (&mut d_dc_next_io as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+        ];
+        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+    }
+}
+
+/// Fast dual-64-bit content hash over an `f32` slice for VRAM weight caching.
+#[inline]
+fn hash_f32_slice(src: &[f32]) -> (usize, u64, u64) {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x9e3779b97f4a7c15;
+    for &v in src {
+        let bits = v.to_bits() as u64;
+        h1 ^= bits;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_add(bits.wrapping_mul(0xbf58476d1ce4e5b9));
+        h2 = h2.rotate_left(27).wrapping_mul(0x94d049bb133111eb);
+    }
+    (src.len(), h1, h2)
 }
 
 // ============================================================================
@@ -9973,9 +11584,12 @@ pub fn cuda_rnn_forward(
             ));
         }
 
-        let mut d_w_ih = Vec::with_capacity(units);
-        let mut d_w_hh = Vec::with_capacity(units);
-        let mut d_b_total = Vec::with_capacity(units);
+        let mut d_w_ih_owned = Vec::with_capacity(if save_cache { units } else { 0 });
+        let mut d_w_hh_owned = Vec::with_capacity(if save_cache { units } else { 0 });
+        let mut d_w_ih_ptrs = Vec::with_capacity(units);
+        let mut d_w_hh_ptrs = Vec::with_capacity(units);
+        let mut d_b_total_ptrs = Vec::with_capacity(units);
+        let mut d_b_total_owned = Vec::with_capacity(if save_cache { units } else { 0 });
         let mut has_bias_any = Vec::with_capacity(units);
         let mut has_bias_ih = Vec::with_capacity(units);
         let mut has_bias_hh = Vec::with_capacity(units);
@@ -9985,8 +11599,17 @@ pub fn cuda_rnn_forward(
         for u in 0..units {
             w_ih_lens.push(weight_ih[u].len());
             w_hh_lens.push(weight_hh[u].len());
-            d_w_ih.push(sess.upload_f32(weight_ih[u])?);
-            d_w_hh.push(sess.upload_f32(weight_hh[u])?);
+            if save_cache {
+                let bw_ih = sess.upload_f32(weight_ih[u])?;
+                let bw_hh = sess.upload_f32(weight_hh[u])?;
+                d_w_ih_ptrs.push(bw_ih.ptr());
+                d_w_hh_ptrs.push(bw_hh.ptr());
+                d_w_ih_owned.push(bw_ih);
+                d_w_hh_owned.push(bw_hh);
+            } else {
+                d_w_ih_ptrs.push(sess.upload_cached_f32(weight_ih[u])?);
+                d_w_hh_ptrs.push(sess.upload_cached_f32(weight_hh[u])?);
+            }
             has_bias_ih.push(bias_ih[u].is_some());
             has_bias_hh.push(bias_hh[u].is_some());
             let hb = bias_ih[u].is_some() || bias_hh[u].is_some();
@@ -10002,8 +11625,15 @@ pub fn cuda_rnn_forward(
                     *d += s;
                 }
             }
-            d_b_total.push(sess.upload_f32(&bt)?);
+            if save_cache {
+                let bb = sess.upload_f32(&bt)?;
+                d_b_total_ptrs.push(bb.ptr());
+                d_b_total_owned.push(bb);
+            } else {
+                d_b_total_ptrs.push(sess.upload_cached_f32(&bt)?);
+            }
         }
+        let _ = &d_b_total_owned;
 
         let d_h0 = match h0 {
             Some(hi) => Some(sess.upload_f32(hi)?),
@@ -10012,15 +11642,20 @@ pub fn cuda_rnn_forward(
         let mut d_cur_input = sess.upload_f32(x)?;
         let d_hn = sess.alloc_f32(units * bh)?;
         let d_x_proj = sess.alloc_f32(batch * seq_len * h)?;
-        let d_h_proj = sess.alloc_f32(bh)?;
-
-        // Ping-pong buffers for eval mode (!save_cache)
-        let d_ping = if !save_cache {
+        let use_persistent = h > 0 && h <= SEQ_PERSISTENT_MAX_H;
+        let d_h_proj = if !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
         };
-        let d_pong = if !save_cache {
+
+        // Ping-pong buffers for eval mode (!save_cache) when falling back to step kernels
+        let d_ping = if !save_cache && !use_persistent {
+            Some(sess.alloc_f32(bh)?)
+        } else {
+            None
+        };
+        let d_pong = if !save_cache && !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
@@ -10041,7 +11676,7 @@ pub fn cuda_rnn_forward(
                     h,
                     in_dim,
                     d_cur_input.ptr(),
-                    d_w_ih[u].ptr(),
+                    d_w_ih_ptrs[u],
                     d_x_proj.ptr(),
                     false,
                     true,
@@ -10050,7 +11685,51 @@ pub fn cuda_rnn_forward(
                     dtype,
                 )?;
 
-                if save_cache {
+                if use_persistent {
+                    let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    if save_cache {
+                        let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
+                        sess.rnn_seq_fwd_dev(
+                            d_x_proj.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_b_total_ptrs[u],
+                            h0_ptr,
+                            d_all_h.ptr(),
+                            d_hn.ptr_offset_f32(u * bh),
+                            d_layer_out.ptr(),
+                            batch,
+                            seq_len,
+                            h,
+                            out_dim,
+                            dir * h,
+                            dir,
+                            is_relu,
+                            has_bias_any[u],
+                            true,
+                        )?;
+                        d_unit_all_h.push(d_all_h);
+                    } else {
+                        sess.rnn_seq_fwd_dev(
+                            d_x_proj.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_b_total_ptrs[u],
+                            h0_ptr,
+                            0,
+                            d_hn.ptr_offset_f32(u * bh),
+                            d_layer_out.ptr(),
+                            batch,
+                            seq_len,
+                            h,
+                            out_dim,
+                            dir * h,
+                            dir,
+                            is_relu,
+                            has_bias_any[u],
+                            false,
+                        )?;
+                    }
+                } else if save_cache {
+                    let d_h_proj_ptr = d_h_proj.as_ref().map_or(0, CudaDeviceBuf::ptr);
                     let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
                     if let Some(ref h0_buf) = d_h0 {
                         sess.copy_f32(h0_buf.ptr_offset_f32(u * bh), d_all_h.ptr(), bh)?;
@@ -10067,8 +11746,8 @@ pub fn cuda_rnn_forward(
                             h,
                             h,
                             p_prev,
-                            d_w_hh[u].ptr(),
-                            d_h_proj.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_h_proj_ptr,
                             false,
                             true,
                             1.0,
@@ -10077,8 +11756,8 @@ pub fn cuda_rnn_forward(
                         )?;
                         sess.rnn_step_fwd_dev(
                             d_x_proj.ptr(),
-                            d_h_proj.ptr(),
-                            d_b_total[u].ptr(),
+                            d_h_proj_ptr,
+                            d_b_total_ptrs[u],
                             p_cur,
                             d_layer_out.ptr(),
                             batch,
@@ -10098,6 +11777,7 @@ pub fn cuda_rnn_forward(
                     )?;
                     d_unit_all_h.push(d_all_h);
                 } else {
+                    let d_h_proj_ptr = d_h_proj.as_ref().map_or(0, CudaDeviceBuf::ptr);
                     let (mut p_prev, mut p_cur) = match (&d_ping, &d_pong) {
                         (Some(a), Some(b)) => (a.ptr(), b.ptr()),
                         _ => unreachable!(),
@@ -10114,8 +11794,8 @@ pub fn cuda_rnn_forward(
                             h,
                             h,
                             p_prev,
-                            d_w_hh[u].ptr(),
-                            d_h_proj.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_h_proj_ptr,
                             false,
                             true,
                             1.0,
@@ -10124,8 +11804,8 @@ pub fn cuda_rnn_forward(
                         )?;
                         sess.rnn_step_fwd_dev(
                             d_x_proj.ptr(),
-                            d_h_proj.ptr(),
-                            d_b_total[u].ptr(),
+                            d_h_proj_ptr,
+                            d_b_total_ptrs[u],
                             p_cur,
                             d_layer_out.ptr(),
                             batch,
@@ -10168,8 +11848,8 @@ pub fn cuda_rnn_forward(
                 has_bias_hh,
                 w_ih_lens,
                 w_hh_lens,
-                d_weight_ih: d_w_ih,
-                d_weight_hh: d_w_hh,
+                d_weight_ih: d_w_ih_owned,
+                d_weight_hh: d_w_hh_owned,
                 d_layer_inputs,
                 d_unit_all_h,
             })
@@ -10391,9 +12071,12 @@ pub fn cuda_gru_forward(
             ));
         }
 
-        let mut d_w_ih = Vec::with_capacity(units);
-        let mut d_w_hh = Vec::with_capacity(units);
-        let mut d_biases = Vec::with_capacity(units);
+        let mut d_w_ih_owned = Vec::with_capacity(if save_cache { units } else { 0 });
+        let mut d_w_hh_owned = Vec::with_capacity(if save_cache { units } else { 0 });
+        let mut d_w_ih_ptrs = Vec::with_capacity(units);
+        let mut d_w_hh_ptrs = Vec::with_capacity(units);
+        let mut d_biases_ptrs = Vec::with_capacity(units);
+        let mut d_biases_owned = Vec::with_capacity(if save_cache { units } else { 0 });
         let mut has_bias_ih = Vec::with_capacity(units);
         let mut has_bias_hh = Vec::with_capacity(units);
         let mut w_ih_lens = Vec::with_capacity(units);
@@ -10402,8 +12085,17 @@ pub fn cuda_gru_forward(
         for u in 0..units {
             w_ih_lens.push(weight_ih[u].len());
             w_hh_lens.push(weight_hh[u].len());
-            d_w_ih.push(sess.upload_f32(weight_ih[u])?);
-            d_w_hh.push(sess.upload_f32(weight_hh[u])?);
+            if save_cache {
+                let bw_ih = sess.upload_f32(weight_ih[u])?;
+                let bw_hh = sess.upload_f32(weight_hh[u])?;
+                d_w_ih_ptrs.push(bw_ih.ptr());
+                d_w_hh_ptrs.push(bw_hh.ptr());
+                d_w_ih_owned.push(bw_ih);
+                d_w_hh_owned.push(bw_hh);
+            } else {
+                d_w_ih_ptrs.push(sess.upload_cached_f32(weight_ih[u])?);
+                d_w_hh_ptrs.push(sess.upload_cached_f32(weight_hh[u])?);
+            }
             has_bias_ih.push(bias_ih[u].is_some());
             has_bias_hh.push(bias_hh[u].is_some());
             // Pack [br_sum (H) | bz_sum (H) | bi_n (H) | bh_n (H)]
@@ -10422,8 +12114,15 @@ pub fn cuda_gru_forward(
                     packed[3 * h + j] = v[2 * h + j];
                 }
             }
-            d_biases.push(sess.upload_f32(&packed)?);
+            if save_cache {
+                let bb = sess.upload_f32(&packed)?;
+                d_biases_ptrs.push(bb.ptr());
+                d_biases_owned.push(bb);
+            } else {
+                d_biases_ptrs.push(sess.upload_cached_f32(&packed)?);
+            }
         }
+        let _ = &d_biases_owned;
 
         let d_h0 = match h0 {
             Some(hi) => Some(sess.upload_f32(hi)?),
@@ -10432,14 +12131,19 @@ pub fn cuda_gru_forward(
         let mut d_cur_input = sess.upload_f32(x)?;
         let d_hn = sess.alloc_f32(units * bh)?;
         let d_gi_all = sess.alloc_f32(batch * seq_len * h3)?;
-        let d_gh = sess.alloc_f32(batch * h3)?;
+        let use_persistent = h > 0 && h <= SEQ_PERSISTENT_MAX_H;
+        let d_gh = if !use_persistent {
+            Some(sess.alloc_f32(batch * h3)?)
+        } else {
+            None
+        };
 
-        let d_ping = if !save_cache {
+        let d_ping = if !save_cache && !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
         };
-        let d_pong = if !save_cache {
+        let d_pong = if !save_cache && !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
@@ -10464,7 +12168,7 @@ pub fn cuda_gru_forward(
                     h3,
                     in_dim,
                     d_cur_input.ptr(),
-                    d_w_ih[u].ptr(),
+                    d_w_ih_ptrs[u],
                     d_gi_all.ptr(),
                     false,
                     true,
@@ -10473,7 +12177,63 @@ pub fn cuda_gru_forward(
                     dtype,
                 )?;
 
-                if save_cache {
+                if use_persistent {
+                    let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    if save_cache {
+                        let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
+                        let d_r = sess.alloc_f32(seq_len * bh)?;
+                        let d_z = sess.alloc_f32(seq_len * bh)?;
+                        let d_n = sess.alloc_f32(seq_len * bh)?;
+                        let d_ghn = sess.alloc_f32(seq_len * bh)?;
+                        sess.gru_seq_fwd_dev(
+                            d_gi_all.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_biases_ptrs[u],
+                            h0_ptr,
+                            d_all_h.ptr(),
+                            d_hn.ptr_offset_f32(u * bh),
+                            d_layer_out.ptr(),
+                            d_r.ptr(),
+                            d_z.ptr(),
+                            d_n.ptr(),
+                            d_ghn.ptr(),
+                            batch,
+                            seq_len,
+                            h,
+                            out_dim,
+                            dir * h,
+                            dir,
+                            true,
+                        )?;
+                        d_unit_all_h.push(d_all_h);
+                        d_unit_r.push(d_r);
+                        d_unit_z.push(d_z);
+                        d_unit_n.push(d_n);
+                        d_unit_ghn.push(d_ghn);
+                    } else {
+                        sess.gru_seq_fwd_dev(
+                            d_gi_all.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_biases_ptrs[u],
+                            h0_ptr,
+                            0,
+                            d_hn.ptr_offset_f32(u * bh),
+                            d_layer_out.ptr(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            batch,
+                            seq_len,
+                            h,
+                            out_dim,
+                            dir * h,
+                            dir,
+                            false,
+                        )?;
+                    }
+                } else if save_cache {
+                    let d_gh_ptr = d_gh.as_ref().map_or(0, CudaDeviceBuf::ptr);
                     let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
                     let d_r = sess.alloc_f32(seq_len * bh)?;
                     let d_z = sess.alloc_f32(seq_len * bh)?;
@@ -10495,8 +12255,8 @@ pub fn cuda_gru_forward(
                             h3,
                             h,
                             p_prev,
-                            d_w_hh[u].ptr(),
-                            d_gh.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_gh_ptr,
                             false,
                             true,
                             1.0,
@@ -10505,8 +12265,8 @@ pub fn cuda_gru_forward(
                         )?;
                         sess.gru_step_fwd_dev(
                             d_gi_all.ptr(),
-                            d_gh.ptr(),
-                            d_biases[u].ptr(),
+                            d_gh_ptr,
+                            d_biases_ptrs[u],
                             p_prev,
                             p_cur,
                             d_layer_out.ptr(),
@@ -10535,6 +12295,7 @@ pub fn cuda_gru_forward(
                     d_unit_n.push(d_n);
                     d_unit_ghn.push(d_ghn);
                 } else {
+                    let d_gh_ptr = d_gh.as_ref().map_or(0, CudaDeviceBuf::ptr);
                     let (mut p_prev, mut p_cur) = match (&d_ping, &d_pong) {
                         (Some(a), Some(b)) => (a.ptr(), b.ptr()),
                         _ => unreachable!(),
@@ -10551,8 +12312,8 @@ pub fn cuda_gru_forward(
                             h3,
                             h,
                             p_prev,
-                            d_w_hh[u].ptr(),
-                            d_gh.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_gh_ptr,
                             false,
                             true,
                             1.0,
@@ -10561,8 +12322,8 @@ pub fn cuda_gru_forward(
                         )?;
                         sess.gru_step_fwd_dev(
                             d_gi_all.ptr(),
-                            d_gh.ptr(),
-                            d_biases[u].ptr(),
+                            d_gh_ptr,
+                            d_biases_ptrs[u],
                             p_prev,
                             p_cur,
                             d_layer_out.ptr(),
@@ -10608,8 +12369,8 @@ pub fn cuda_gru_forward(
                 has_bias_hh,
                 w_ih_lens,
                 w_hh_lens,
-                d_weight_ih: d_w_ih,
-                d_weight_hh: d_w_hh,
+                d_weight_ih: d_w_ih_owned,
+                d_weight_hh: d_w_hh_owned,
                 d_layer_inputs,
                 d_unit_all_h,
                 d_unit_r,
@@ -10850,9 +12611,12 @@ pub fn cuda_lstm_forward(
             ));
         }
 
-        let mut d_w_ih = Vec::with_capacity(units);
-        let mut d_w_hh = Vec::with_capacity(units);
-        let mut d_b_total = Vec::with_capacity(units);
+        let mut d_w_ih_owned = Vec::with_capacity(if save_cache { units } else { 0 });
+        let mut d_w_hh_owned = Vec::with_capacity(if save_cache { units } else { 0 });
+        let mut d_w_ih_ptrs = Vec::with_capacity(units);
+        let mut d_w_hh_ptrs = Vec::with_capacity(units);
+        let mut d_b_total_ptrs = Vec::with_capacity(units);
+        let mut d_b_total_owned = Vec::with_capacity(if save_cache { units } else { 0 });
         let mut has_bias_ih = Vec::with_capacity(units);
         let mut has_bias_hh = Vec::with_capacity(units);
         let mut w_ih_lens = Vec::with_capacity(units);
@@ -10861,8 +12625,17 @@ pub fn cuda_lstm_forward(
         for u in 0..units {
             w_ih_lens.push(weight_ih[u].len());
             w_hh_lens.push(weight_hh[u].len());
-            d_w_ih.push(sess.upload_f32(weight_ih[u])?);
-            d_w_hh.push(sess.upload_f32(weight_hh[u])?);
+            if save_cache {
+                let bw_ih = sess.upload_f32(weight_ih[u])?;
+                let bw_hh = sess.upload_f32(weight_hh[u])?;
+                d_w_ih_ptrs.push(bw_ih.ptr());
+                d_w_hh_ptrs.push(bw_hh.ptr());
+                d_w_ih_owned.push(bw_ih);
+                d_w_hh_owned.push(bw_hh);
+            } else {
+                d_w_ih_ptrs.push(sess.upload_cached_f32(weight_ih[u])?);
+                d_w_hh_ptrs.push(sess.upload_cached_f32(weight_hh[u])?);
+            }
             has_bias_ih.push(bias_ih[u].is_some());
             has_bias_hh.push(bias_hh[u].is_some());
             let mut bt = vec![0.0f32; h4];
@@ -10876,8 +12649,15 @@ pub fn cuda_lstm_forward(
                     *d += s;
                 }
             }
-            d_b_total.push(sess.upload_f32(&bt)?);
+            if save_cache {
+                let bb = sess.upload_f32(&bt)?;
+                d_b_total_ptrs.push(bb.ptr());
+                d_b_total_owned.push(bb);
+            } else {
+                d_b_total_ptrs.push(sess.upload_cached_f32(&bt)?);
+            }
         }
+        let _ = &d_b_total_owned;
 
         let d_h0 = match h0 {
             Some(hi) => Some(sess.upload_f32(hi)?),
@@ -10891,24 +12671,29 @@ pub fn cuda_lstm_forward(
         let d_hn = sess.alloc_f32(units * bh)?;
         let d_cn = sess.alloc_f32(units * bh)?;
         let d_gi_all = sess.alloc_f32(batch * seq_len * h4)?;
-        let d_gh = sess.alloc_f32(batch * h4)?;
+        let use_persistent = h > 0 && h <= SEQ_PERSISTENT_MAX_H;
+        let d_gh = if !use_persistent {
+            Some(sess.alloc_f32(batch * h4)?)
+        } else {
+            None
+        };
 
-        let d_h_ping = if !save_cache {
+        let d_h_ping = if !save_cache && !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
         };
-        let d_h_pong = if !save_cache {
+        let d_h_pong = if !save_cache && !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
         };
-        let d_c_ping = if !save_cache {
+        let d_c_ping = if !save_cache && !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
         };
-        let d_c_pong = if !save_cache {
+        let d_c_pong = if !save_cache && !use_persistent {
             Some(sess.alloc_f32(bh)?)
         } else {
             None
@@ -10935,7 +12720,7 @@ pub fn cuda_lstm_forward(
                     h4,
                     in_dim,
                     d_cur_input.ptr(),
-                    d_w_ih[u].ptr(),
+                    d_w_ih_ptrs[u],
                     d_gi_all.ptr(),
                     false,
                     true,
@@ -10944,7 +12729,76 @@ pub fn cuda_lstm_forward(
                     dtype,
                 )?;
 
-                if save_cache {
+                if use_persistent {
+                    let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    let c0_ptr = d_c0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    if save_cache {
+                        let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
+                        let d_all_c = sess.alloc_f32((seq_len + 1) * bh)?;
+                        let d_i = sess.alloc_f32(seq_len * bh)?;
+                        let d_f = sess.alloc_f32(seq_len * bh)?;
+                        let d_g = sess.alloc_f32(seq_len * bh)?;
+                        let d_o = sess.alloc_f32(seq_len * bh)?;
+                        let d_tc = sess.alloc_f32(seq_len * bh)?;
+                        sess.lstm_seq_fwd_dev(
+                            d_gi_all.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_b_total_ptrs[u],
+                            h0_ptr,
+                            c0_ptr,
+                            d_all_h.ptr(),
+                            d_all_c.ptr(),
+                            d_hn.ptr_offset_f32(u * bh),
+                            d_cn.ptr_offset_f32(u * bh),
+                            d_layer_out.ptr(),
+                            d_i.ptr(),
+                            d_f.ptr(),
+                            d_g.ptr(),
+                            d_o.ptr(),
+                            d_tc.ptr(),
+                            batch,
+                            seq_len,
+                            h,
+                            out_dim,
+                            dir * h,
+                            dir,
+                            true,
+                        )?;
+                        d_unit_all_h.push(d_all_h);
+                        d_unit_all_c.push(d_all_c);
+                        d_unit_i.push(d_i);
+                        d_unit_f.push(d_f);
+                        d_unit_g.push(d_g);
+                        d_unit_o.push(d_o);
+                        d_unit_tc.push(d_tc);
+                    } else {
+                        sess.lstm_seq_fwd_dev(
+                            d_gi_all.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_b_total_ptrs[u],
+                            h0_ptr,
+                            c0_ptr,
+                            0,
+                            0,
+                            d_hn.ptr_offset_f32(u * bh),
+                            d_cn.ptr_offset_f32(u * bh),
+                            d_layer_out.ptr(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            batch,
+                            seq_len,
+                            h,
+                            out_dim,
+                            dir * h,
+                            dir,
+                            false,
+                        )?;
+                    }
+                } else if save_cache {
+                    let d_gh_ptr = d_gh.as_ref().map_or(0, CudaDeviceBuf::ptr);
                     let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
                     let d_all_c = sess.alloc_f32((seq_len + 1) * bh)?;
                     let d_i = sess.alloc_f32(seq_len * bh)?;
@@ -10975,8 +12829,8 @@ pub fn cuda_lstm_forward(
                             h4,
                             h,
                             p_hp,
-                            d_w_hh[u].ptr(),
-                            d_gh.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_gh_ptr,
                             false,
                             true,
                             1.0,
@@ -10985,8 +12839,8 @@ pub fn cuda_lstm_forward(
                         )?;
                         sess.lstm_step_fwd_dev(
                             d_gi_all.ptr(),
-                            d_gh.ptr(),
-                            d_b_total[u].ptr(),
+                            d_gh_ptr,
+                            d_b_total_ptrs[u],
                             p_cp,
                             p_hc,
                             p_cc,
@@ -11024,6 +12878,7 @@ pub fn cuda_lstm_forward(
                     d_unit_o.push(d_o);
                     d_unit_tc.push(d_tc);
                 } else {
+                    let d_gh_ptr = d_gh.as_ref().map_or(0, CudaDeviceBuf::ptr);
                     let (mut p_hp, mut p_hc) = match (&d_h_ping, &d_h_pong) {
                         (Some(a), Some(b)) => (a.ptr(), b.ptr()),
                         _ => unreachable!(),
@@ -11050,8 +12905,8 @@ pub fn cuda_lstm_forward(
                             h4,
                             h,
                             p_hp,
-                            d_w_hh[u].ptr(),
-                            d_gh.ptr(),
+                            d_w_hh_ptrs[u],
+                            d_gh_ptr,
                             false,
                             true,
                             1.0,
@@ -11060,8 +12915,8 @@ pub fn cuda_lstm_forward(
                         )?;
                         sess.lstm_step_fwd_dev(
                             d_gi_all.ptr(),
-                            d_gh.ptr(),
-                            d_b_total[u].ptr(),
+                            d_gh_ptr,
+                            d_b_total_ptrs[u],
                             p_cp,
                             p_hc,
                             p_cc,
@@ -11113,8 +12968,8 @@ pub fn cuda_lstm_forward(
                 has_bias_hh,
                 w_ih_lens,
                 w_hh_lens,
-                d_weight_ih: d_w_ih,
-                d_weight_hh: d_w_hh,
+                d_weight_ih: d_w_ih_owned,
+                d_weight_hh: d_w_hh_owned,
                 d_layer_inputs,
                 d_unit_all_h,
                 d_unit_all_c,
@@ -11562,6 +13417,81 @@ fn seq_train_unit_fwd_dev(
         dtype,
     )?;
 
+    if h > 0 && h <= SEQ_PERSISTENT_MAX_H {
+        let h0_ptr = d_h0.map_or(0, |b| b.ptr_offset_f32(u * bh));
+        let c0_ptr = d_c0.map_or(0, |b| b.ptr_offset_f32(u * bh));
+        match kind {
+            SeqCellKind::Rnn { is_relu } => sess.rnn_seq_fwd_dev(
+                d_gi_all,
+                d_w_hh,
+                unit.d_b_packed.ptr(),
+                h0_ptr,
+                unit.d_all_h.ptr(),
+                0,
+                d_layer_out,
+                batch,
+                seq_len,
+                h,
+                out_dim,
+                dir * h,
+                dir,
+                is_relu,
+                unit.has_bias_any,
+                true,
+            )?,
+            SeqCellKind::Gru => sess.gru_seq_fwd_dev(
+                d_gi_all,
+                d_w_hh,
+                unit.d_b_packed.ptr(),
+                h0_ptr,
+                unit.d_all_h.ptr(),
+                0,
+                d_layer_out,
+                unit.gate_bufs[0].ptr(),
+                unit.gate_bufs[1].ptr(),
+                unit.gate_bufs[2].ptr(),
+                unit.gate_bufs[3].ptr(),
+                batch,
+                seq_len,
+                h,
+                out_dim,
+                dir * h,
+                dir,
+                true,
+            )?,
+            SeqCellKind::Lstm => {
+                let all_c = unit.d_all_c.as_ref().ok_or_else(|| {
+                    OchreError::DeviceError("Missing LSTM cell state buffer ( >_< )".to_string())
+                })?;
+                sess.lstm_seq_fwd_dev(
+                    d_gi_all,
+                    d_w_hh,
+                    unit.d_b_packed.ptr(),
+                    h0_ptr,
+                    c0_ptr,
+                    unit.d_all_h.ptr(),
+                    all_c.ptr(),
+                    0,
+                    0,
+                    d_layer_out,
+                    unit.gate_bufs[0].ptr(),
+                    unit.gate_bufs[1].ptr(),
+                    unit.gate_bufs[2].ptr(),
+                    unit.gate_bufs[3].ptr(),
+                    unit.gate_bufs[4].ptr(),
+                    batch,
+                    seq_len,
+                    h,
+                    out_dim,
+                    dir * h,
+                    dir,
+                    true,
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
     if let Some(h0_buf) = d_h0 {
         sess.copy_f32(h0_buf.ptr_offset_f32(u * bh), unit.d_all_h.ptr(), bh)?;
     } else {
@@ -11676,87 +13606,152 @@ fn seq_train_unit_bwd_dev(
     let d_w_ih = d_params[unit.w_ih_idx].ptr();
     let d_w_hh = d_params[unit.w_hh_idx].ptr();
 
-    sess.fill_f32(d_dh_next, 0.0, bh)?;
-    if let Some(dc_next) = d_dc_next {
-        sess.fill_f32(dc_next, 0.0, bh)?;
-    }
-
-    for step in (0..seq_len).rev() {
-        let t = if dir == 0 { step } else { seq_len - 1 - step };
-        let p_dgh = d_dgh_steps + ((step * b_gates * 4) as u64);
+    if h > 0 && h <= SEQ_PERSISTENT_MAX_H {
         match kind {
-            SeqCellKind::Rnn { is_relu } => {
-                sess.rnn_step_bwd_dev(
-                    d_cur_out,
-                    d_dh_next,
-                    unit.d_all_h.ptr_offset_f32((step + 1) * bh),
-                    p_dgh,
-                    d_dgi_all,
-                    batch,
-                    seq_len,
-                    h,
-                    out_dim,
-                    t,
-                    dir * h,
-                    is_relu,
-                )?;
-                sess.sgemm_dev(
-                    batch, h, h, p_dgh, d_w_hh, d_dh_next, false, false, 1.0, 0.0, dtype,
-                )?;
-            }
-            SeqCellKind::Gru => {
-                let off = step * bh;
-                sess.gru_step_bwd_dev(
-                    d_cur_out,
-                    d_dh_next,
-                    unit.d_all_h.ptr_offset_f32(off),
-                    unit.gate_bufs[0].ptr_offset_f32(off),
-                    unit.gate_bufs[1].ptr_offset_f32(off),
-                    unit.gate_bufs[2].ptr_offset_f32(off),
-                    unit.gate_bufs[3].ptr_offset_f32(off),
-                    d_dgi_all,
-                    p_dgh,
-                    batch,
-                    seq_len,
-                    h,
-                    out_dim,
-                    t,
-                    dir * h,
-                )?;
-                sess.sgemm_dev(
-                    batch, h, gates, p_dgh, d_w_hh, d_dh_next, false, false, 1.0, 1.0, dtype,
-                )?;
-            }
+            SeqCellKind::Rnn { is_relu } => sess.rnn_seq_bwd_dev(
+                d_cur_out,
+                d_w_hh,
+                unit.d_all_h.ptr(),
+                d_dgh_steps,
+                d_dgi_all,
+                0,
+                batch,
+                seq_len,
+                h,
+                out_dim,
+                dir * h,
+                dir,
+                is_relu,
+            )?,
+            SeqCellKind::Gru => sess.gru_seq_bwd_dev(
+                d_cur_out,
+                d_w_hh,
+                unit.d_all_h.ptr(),
+                unit.gate_bufs[0].ptr(),
+                unit.gate_bufs[1].ptr(),
+                unit.gate_bufs[2].ptr(),
+                unit.gate_bufs[3].ptr(),
+                d_dgi_all,
+                d_dgh_steps,
+                0,
+                batch,
+                seq_len,
+                h,
+                out_dim,
+                dir * h,
+                dir,
+            )?,
             SeqCellKind::Lstm => {
-                let off = step * bh;
                 let all_c = unit.d_all_c.as_ref().ok_or_else(|| {
                     OchreError::DeviceError("Missing LSTM cell state buffer ( >_< )".to_string())
                 })?;
-                let dc_next = d_dc_next.ok_or_else(|| {
-                    OchreError::DeviceError("Missing LSTM dc_next buffer ( >_< )".to_string())
-                })?;
-                sess.lstm_step_bwd_dev(
+                sess.lstm_seq_bwd_dev(
                     d_cur_out,
-                    d_dh_next,
-                    dc_next,
-                    all_c.ptr_offset_f32(off),
-                    unit.gate_bufs[0].ptr_offset_f32(off),
-                    unit.gate_bufs[1].ptr_offset_f32(off),
-                    unit.gate_bufs[2].ptr_offset_f32(off),
-                    unit.gate_bufs[3].ptr_offset_f32(off),
-                    unit.gate_bufs[4].ptr_offset_f32(off),
+                    d_w_hh,
+                    all_c.ptr(),
+                    unit.gate_bufs[0].ptr(),
+                    unit.gate_bufs[1].ptr(),
+                    unit.gate_bufs[2].ptr(),
+                    unit.gate_bufs[3].ptr(),
+                    unit.gate_bufs[4].ptr(),
                     d_dgi_all,
-                    p_dgh,
+                    d_dgh_steps,
+                    0,
+                    0,
                     batch,
                     seq_len,
                     h,
                     out_dim,
-                    t,
                     dir * h,
+                    dir,
                 )?;
-                sess.sgemm_dev(
-                    batch, h, gates, p_dgh, d_w_hh, d_dh_next, false, false, 1.0, 0.0, dtype,
-                )?;
+            }
+        }
+    } else {
+        sess.fill_f32(d_dh_next, 0.0, bh)?;
+        if let Some(dc_next) = d_dc_next {
+            sess.fill_f32(dc_next, 0.0, bh)?;
+        }
+
+        for step in (0..seq_len).rev() {
+            let t = if dir == 0 { step } else { seq_len - 1 - step };
+            let p_dgh = d_dgh_steps + ((step * b_gates * 4) as u64);
+            match kind {
+                SeqCellKind::Rnn { is_relu } => {
+                    sess.rnn_step_bwd_dev(
+                        d_cur_out,
+                        d_dh_next,
+                        unit.d_all_h.ptr_offset_f32((step + 1) * bh),
+                        p_dgh,
+                        d_dgi_all,
+                        batch,
+                        seq_len,
+                        h,
+                        out_dim,
+                        t,
+                        dir * h,
+                        is_relu,
+                    )?;
+                    sess.sgemm_dev(
+                        batch, h, h, p_dgh, d_w_hh, d_dh_next, false, false, 1.0, 0.0, dtype,
+                    )?;
+                }
+                SeqCellKind::Gru => {
+                    let off = step * bh;
+                    sess.gru_step_bwd_dev(
+                        d_cur_out,
+                        d_dh_next,
+                        unit.d_all_h.ptr_offset_f32(off),
+                        unit.gate_bufs[0].ptr_offset_f32(off),
+                        unit.gate_bufs[1].ptr_offset_f32(off),
+                        unit.gate_bufs[2].ptr_offset_f32(off),
+                        unit.gate_bufs[3].ptr_offset_f32(off),
+                        d_dgi_all,
+                        p_dgh,
+                        batch,
+                        seq_len,
+                        h,
+                        out_dim,
+                        t,
+                        dir * h,
+                    )?;
+                    sess.sgemm_dev(
+                        batch, h, gates, p_dgh, d_w_hh, d_dh_next, false, false, 1.0, 1.0, dtype,
+                    )?;
+                }
+                SeqCellKind::Lstm => {
+                    let off = step * bh;
+                    let all_c = unit.d_all_c.as_ref().ok_or_else(|| {
+                        OchreError::DeviceError(
+                            "Missing LSTM cell state buffer ( >_< )".to_string(),
+                        )
+                    })?;
+                    let dc_next = d_dc_next.ok_or_else(|| {
+                        OchreError::DeviceError("Missing LSTM dc_next buffer ( >_< )".to_string())
+                    })?;
+                    sess.lstm_step_bwd_dev(
+                        d_cur_out,
+                        d_dh_next,
+                        dc_next,
+                        all_c.ptr_offset_f32(off),
+                        unit.gate_bufs[0].ptr_offset_f32(off),
+                        unit.gate_bufs[1].ptr_offset_f32(off),
+                        unit.gate_bufs[2].ptr_offset_f32(off),
+                        unit.gate_bufs[3].ptr_offset_f32(off),
+                        unit.gate_bufs[4].ptr_offset_f32(off),
+                        d_dgi_all,
+                        p_dgh,
+                        batch,
+                        seq_len,
+                        h,
+                        out_dim,
+                        t,
+                        dir * h,
+                    )?;
+                    sess.sgemm_dev(
+                        batch, h, gates, p_dgh, d_w_hh, d_dh_next, false, false, 1.0, 0.0, dtype,
+                    )?;
+                }
             }
         }
     }
@@ -11962,7 +13957,7 @@ fn cuda_seq_train_steps_inner(
         let d_output = sess.alloc_f32(rows * out_dim)?;
         let d_doutput = sess.alloc_f32(rows * out_dim)?;
         let d_sq = sess.alloc_f32(rows * out_dim)?;
-        let d_step_loss = sess.alloc_zeros_f32(1)?;
+        let d_step_losses = sess.alloc_zeros_f32(steps)?;
         let d_norm_sq = sess.alloc_zeros_f32(1)?;
 
         let d_gi_all = sess.alloc_f32(rows * gates)?;
@@ -11986,10 +13981,7 @@ fn cuda_seq_train_steps_inner(
             None
         };
 
-        let mut loss_history = Vec::with_capacity(steps);
-        let mut host_step_loss = [0.0f32; 1];
-
-        // 3. Run all training steps 100% resident in VRAM (downloading 1 scalar loss per step).
+        // 3. Run all training steps 100% asynchronously in VRAM (zero per-step host sync stalls).
         for step in 0..steps {
             for unit in &unit_states {
                 pack_seq_unit_bias_dev(
@@ -12039,13 +14031,12 @@ fn cuda_seq_train_steps_inner(
                 }
             }
 
-            sess.fill_f32(d_step_loss.ptr(), 0.0, 1)?;
             sess.mse_grad_dev_f32(
                 d_output.ptr(),
                 d_target.ptr(),
                 d_doutput.ptr(),
                 d_sq.ptr(),
-                d_step_loss.ptr(),
+                d_step_losses.ptr_offset_f32(step),
                 rows,
                 out_dim,
             )?;
@@ -12128,9 +14119,14 @@ fn cuda_seq_train_steps_inner(
                     step + 1,
                 )?;
             }
+        }
 
-            sess.dtoh_f32(&mut host_step_loss, &d_step_loss)?;
-            loss_history.push(host_step_loss[0] / (rows as f32));
+        // Download all step losses in a single transfer after the async training loop.
+        let mut loss_history = vec![0.0f32; steps];
+        sess.dtoh_f32(&mut loss_history, &d_step_losses)?;
+        let inv_rows = 1.0f32 / (rows as f32);
+        for v in &mut loss_history {
+            *v *= inv_rows;
         }
 
         // 4. Download updated weights/biases back to host slices ONCE at the end.
@@ -12371,6 +14367,12 @@ mod tests {
             "ochre_gru_step_bwd_f32",
             "ochre_lstm_step_fwd_f32",
             "ochre_lstm_step_bwd_f32",
+            "ochre_rnn_seq_fwd_f32",
+            "ochre_rnn_seq_bwd_f32",
+            "ochre_gru_seq_fwd_f32",
+            "ochre_gru_seq_bwd_f32",
+            "ochre_lstm_seq_fwd_f32",
+            "ochre_lstm_seq_bwd_f32",
             "ochre_rope_fwd_bwd_f32",
             "ochre_swiglu_fwd_f32",
             "ochre_swiglu_bwd_f32",

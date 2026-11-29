@@ -806,7 +806,15 @@ impl RNN {
             seq_len,
             true,
         )?;
-        rnn_backward_core(&self.cfg, self.nonlinearity, &wref, &cache, d_output, d_hn)
+        rnn_backward_core(
+            &self.cfg,
+            self.nonlinearity,
+            &wref,
+            &cache,
+            d_output,
+            d_hn,
+            true,
+        )
     }
 
     /// Autograd-compatible forward pass returning `(output, h_n)`.
@@ -969,7 +977,15 @@ impl RNN {
                 let d_output = &d_joint[..out_len];
                 let d_hn = &d_joint[out_len..out_len + hn_len];
                 let wref_bwd = snap_bwd.as_ref();
-                let grad_out = rnn_backward_core(&cfg, nonlin, &wref_bwd, &cache, d_output, d_hn)?;
+                let grad_out = rnn_backward_core(
+                    &cfg,
+                    nonlin,
+                    &wref_bwd,
+                    &cache,
+                    d_output,
+                    d_hn,
+                    x_id.is_some(),
+                )?;
                 let mut res = Vec::new();
                 if let Some(id) = x_id {
                     res.push((id, grad_out.d_input));
@@ -1250,6 +1266,7 @@ fn rnn_forward_core(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rnn_backward_core(
     cfg: &SeqCoreConfig,
     nonlin: RnnNonlinearity,
@@ -1257,6 +1274,7 @@ fn rnn_backward_core(
     cache: &RnnCache,
     d_output: &[f32],
     d_hn: &[f32],
+    compute_d_input: bool,
 ) -> OchreResult<SeqGradOutput> {
     let dirs = if cfg.bidirectional { 2 } else { 1 };
     let units = cfg.num_layers * dirs;
@@ -1286,12 +1304,18 @@ fn rnn_backward_core(
         .map(|o| o.map(|b| vec![0.0f32; b.len()]))
         .collect();
     let mut d_h0 = vec![0.0f32; units * bh];
-    let mut d_cur_out = d_output.to_vec();
+    let mut d_cur_out_owned: Option<Vec<f32>> = None;
 
     for layer in (0..cfg.num_layers).rev() {
         let in_dim = if layer == 0 { cfg.input_size } else { h * dirs };
         let out_dim = h * dirs;
-        let mut d_layer_in = vec![0.0f32; batch * seq_len * in_dim];
+        let need_layer_in = layer > 0 || compute_d_input;
+        let mut d_layer_in = if need_layer_in {
+            vec![0.0f32; batch * seq_len * in_dim]
+        } else {
+            Vec::new()
+        };
+        let d_cur_out: &[f32] = d_cur_out_owned.as_deref().unwrap_or(d_output);
         let x_layer = &cache.layer_inputs[layer];
 
         for dir in 0..dirs {
@@ -1400,25 +1424,27 @@ fn rnn_backward_core(
                 1.0,
                 &cfg.device,
             )?;
-            gemm_dispatch(
-                batch * seq_len,
-                in_dim,
-                h,
-                &da_all,
-                weights.weight_ih[u],
-                &mut d_layer_in,
-                false,
-                false,
-                1.0,
-                &cfg.device,
-            )?;
+            if need_layer_in {
+                gemm_dispatch(
+                    batch * seq_len,
+                    in_dim,
+                    h,
+                    &da_all,
+                    weights.weight_ih[u],
+                    &mut d_layer_in,
+                    false,
+                    false,
+                    1.0,
+                    &cfg.device,
+                )?;
+            }
         }
 
-        d_cur_out = d_layer_in;
+        d_cur_out_owned = Some(d_layer_in);
     }
 
     Ok(SeqGradOutput {
-        d_input: d_cur_out,
+        d_input: d_cur_out_owned.unwrap_or_default(),
         d_h0,
         d_c0: None,
         d_weight_ih,
@@ -1616,7 +1642,7 @@ impl GRU {
         }
 
         let (_, _, cache) = gru_forward_core(&self.cfg, &wref, x, h0, batch, seq_len, true)?;
-        gru_backward_core(&self.cfg, &wref, &cache, d_output, d_hn)
+        gru_backward_core(&self.cfg, &wref, &cache, d_output, d_hn, true)
     }
 
     /// Autograd-compatible forward pass returning `(output, h_n)`.
@@ -1776,7 +1802,8 @@ impl GRU {
                 let d_output = &d_joint[..out_len];
                 let d_hn = &d_joint[out_len..out_len + hn_len];
                 let wref_bwd = snap_bwd.as_ref();
-                let grad_out = gru_backward_core(&cfg, &wref_bwd, &cache, d_output, d_hn)?;
+                let grad_out =
+                    gru_backward_core(&cfg, &wref_bwd, &cache, d_output, d_hn, x_id.is_some())?;
                 let mut res = Vec::new();
                 if let Some(id) = x_id {
                     res.push((id, grad_out.d_input));
@@ -2129,6 +2156,7 @@ fn gru_backward_core(
     cache: &GruCache,
     d_output: &[f32],
     d_hn: &[f32],
+    compute_d_input: bool,
 ) -> OchreResult<SeqGradOutput> {
     let dirs = if cfg.bidirectional { 2 } else { 1 };
     let units = cfg.num_layers * dirs;
@@ -2160,12 +2188,18 @@ fn gru_backward_core(
         .map(|o| o.map(|b| vec![0.0f32; b.len()]))
         .collect();
     let mut d_h0 = vec![0.0f32; units * bh];
-    let mut d_cur_out = d_output.to_vec();
+    let mut d_cur_out_owned: Option<Vec<f32>> = None;
 
     for layer in (0..cfg.num_layers).rev() {
         let in_dim = if layer == 0 { cfg.input_size } else { h * dirs };
         let out_dim = h * dirs;
-        let mut d_layer_in = vec![0.0f32; batch * seq_len * in_dim];
+        let need_layer_in = layer > 0 || compute_d_input;
+        let mut d_layer_in = if need_layer_in {
+            vec![0.0f32; batch * seq_len * in_dim]
+        } else {
+            Vec::new()
+        };
+        let d_cur_out: &[f32] = d_cur_out_owned.as_deref().unwrap_or(d_output);
         let x_layer = &cache.layer_inputs[layer];
 
         for dir in 0..dirs {
@@ -2279,25 +2313,27 @@ fn gru_backward_core(
                 1.0,
                 &cfg.device,
             )?;
-            gemm_dispatch(
-                batch * seq_len,
-                in_dim,
-                h3,
-                &dgi_all,
-                weights.weight_ih[u],
-                &mut d_layer_in,
-                false,
-                false,
-                1.0,
-                &cfg.device,
-            )?;
+            if need_layer_in {
+                gemm_dispatch(
+                    batch * seq_len,
+                    in_dim,
+                    h3,
+                    &dgi_all,
+                    weights.weight_ih[u],
+                    &mut d_layer_in,
+                    false,
+                    false,
+                    1.0,
+                    &cfg.device,
+                )?;
+            }
         }
 
-        d_cur_out = d_layer_in;
+        d_cur_out_owned = Some(d_layer_in);
     }
 
     Ok(SeqGradOutput {
-        d_input: d_cur_out,
+        d_input: d_cur_out_owned.unwrap_or_default(),
         d_h0,
         d_c0: None,
         d_weight_ih,
@@ -2503,7 +2539,7 @@ impl LSTM {
 
         let (_, _, _, cache) =
             lstm_forward_core(&self.cfg, &wref, x, h0, c0, batch, seq_len, true)?;
-        lstm_backward_core(&self.cfg, &wref, &cache, d_output, d_hn, d_cn)
+        lstm_backward_core(&self.cfg, &wref, &cache, d_output, d_hn, d_cn, true)
     }
 
     /// Autograd-compatible forward pass returning `(output, (h_n, c_n))`.
@@ -2694,7 +2730,15 @@ impl LSTM {
                 let d_hn = &d_joint[out_len..out_len + hn_len];
                 let d_cn = &d_joint[out_len + hn_len..out_len + hn_len + cn_len];
                 let wref_bwd = snap_bwd.as_ref();
-                let grad_out = lstm_backward_core(&cfg, &wref_bwd, &cache, d_output, d_hn, d_cn)?;
+                let grad_out = lstm_backward_core(
+                    &cfg,
+                    &wref_bwd,
+                    &cache,
+                    d_output,
+                    d_hn,
+                    d_cn,
+                    x_id.is_some(),
+                )?;
                 let mut res = Vec::new();
                 if let Some(id) = x_id {
                     res.push((id, grad_out.d_input));
@@ -3079,6 +3123,7 @@ fn lstm_forward_core(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lstm_backward_core(
     cfg: &SeqCoreConfig,
     weights: &WeightsRef<'_>,
@@ -3086,6 +3131,7 @@ fn lstm_backward_core(
     d_output: &[f32],
     d_hn: &[f32],
     d_cn: &[f32],
+    compute_d_input: bool,
 ) -> OchreResult<SeqGradOutput> {
     let dirs = if cfg.bidirectional { 2 } else { 1 };
     let units = cfg.num_layers * dirs;
@@ -3118,12 +3164,18 @@ fn lstm_backward_core(
         .collect();
     let mut d_h0 = vec![0.0f32; units * bh];
     let mut d_c0 = vec![0.0f32; units * bh];
-    let mut d_cur_out = d_output.to_vec();
+    let mut d_cur_out_owned: Option<Vec<f32>> = None;
 
     for layer in (0..cfg.num_layers).rev() {
         let in_dim = if layer == 0 { cfg.input_size } else { h * dirs };
         let out_dim = h * dirs;
-        let mut d_layer_in = vec![0.0f32; batch * seq_len * in_dim];
+        let need_layer_in = layer > 0 || compute_d_input;
+        let mut d_layer_in = if need_layer_in {
+            vec![0.0f32; batch * seq_len * in_dim]
+        } else {
+            Vec::new()
+        };
+        let d_cur_out: &[f32] = d_cur_out_owned.as_deref().unwrap_or(d_output);
         let x_layer = &cache.layer_inputs[layer];
 
         for dir in 0..dirs {
@@ -3249,25 +3301,27 @@ fn lstm_backward_core(
                 1.0,
                 &cfg.device,
             )?;
-            gemm_dispatch(
-                batch * seq_len,
-                in_dim,
-                h4,
-                &dgates_all,
-                weights.weight_ih[u],
-                &mut d_layer_in,
-                false,
-                false,
-                1.0,
-                &cfg.device,
-            )?;
+            if need_layer_in {
+                gemm_dispatch(
+                    batch * seq_len,
+                    in_dim,
+                    h4,
+                    &dgates_all,
+                    weights.weight_ih[u],
+                    &mut d_layer_in,
+                    false,
+                    false,
+                    1.0,
+                    &cfg.device,
+                )?;
+            }
         }
 
-        d_cur_out = d_layer_in;
+        d_cur_out_owned = Some(d_layer_in);
     }
 
     Ok(SeqGradOutput {
-        d_input: d_cur_out,
+        d_input: d_cur_out_owned.unwrap_or_default(),
         d_h0,
         d_c0: Some(d_c0),
         d_weight_ih,
@@ -3483,21 +3537,21 @@ fn seq_train_steps_common(
                     let (out, _, cache) =
                         rnn_forward_core(cfg, nonlin, &wref, x, None, batch, seq_len, true)?;
                     let loss = mse.forward_into(&out, target, &mut d_out)?;
-                    let g = rnn_backward_core(cfg, nonlin, &wref, &cache, &d_out, &d_hn)?;
+                    let g = rnn_backward_core(cfg, nonlin, &wref, &cache, &d_out, &d_hn, false)?;
                     (loss, g)
                 }
                 SeqTrainKind::Gru => {
                     let (out, _, cache) =
                         gru_forward_core(cfg, &wref, x, None, batch, seq_len, true)?;
                     let loss = mse.forward_into(&out, target, &mut d_out)?;
-                    let g = gru_backward_core(cfg, &wref, &cache, &d_out, &d_hn)?;
+                    let g = gru_backward_core(cfg, &wref, &cache, &d_out, &d_hn, false)?;
                     (loss, g)
                 }
                 SeqTrainKind::Lstm => {
                     let (out, _, _, cache) =
                         lstm_forward_core(cfg, &wref, x, None, None, batch, seq_len, true)?;
                     let loss = mse.forward_into(&out, target, &mut d_out)?;
-                    let g = lstm_backward_core(cfg, &wref, &cache, &d_out, &d_hn, &d_cn)?;
+                    let g = lstm_backward_core(cfg, &wref, &cache, &d_out, &d_hn, &d_cn, false)?;
                     (loss, g)
                 }
             }

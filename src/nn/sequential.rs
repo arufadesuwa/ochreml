@@ -21,7 +21,8 @@ use crate::nn::losses::{MSELoss, Reduction};
 use crate::nn::norm::{LayerNorm, RMSNorm};
 use crate::nn::optim::{Adam, AdamW, SGD, clip_grad_norm_};
 use crate::nn::simd_math::{
-    EpilogueAct, simd_exp_sub_max_sum, simd_gelu_bwd_into, simd_gelu_fwd_into, simd_relu_inplace,
+    EpilogueAct, simd_add_relu_into, simd_exp_sub_max_sum, simd_gelu_bwd_into, simd_gelu_fwd_into,
+    simd_relu_bwd_inplace, simd_relu_bwd_into, simd_relu_inplace, simd_relu_into,
     simd_sigmoid_into, simd_silu_bwd_into, simd_silu_fwd_into, simd_tanh_into,
 };
 use crate::nn::tensor::{FastRng, Tensor};
@@ -1839,8 +1840,7 @@ fn forward_layer_raw(
                     .forward_raw(&scratch.c1_out, bs, out_h, out_w, &mut scratch.b1_out)?;
             scratch.b1_mean = m1;
             scratch.b1_inv = i1;
-            scratch.r1_out.copy_from_slice(&scratch.b1_out);
-            simd_relu_inplace(&mut scratch.r1_out);
+            simd_relu_into(&scratch.b1_out, &mut scratch.r1_out);
             rb.conv2
                 .forward_raw(&scratch.r1_out, bs, out_h, out_w, &mut scratch.c2_out)?;
             let (m2, i2) =
@@ -1857,17 +1857,10 @@ fn forward_layer_raw(
                     ds_bn.forward_raw(&scratch.ds_c_out, bs, out_h, out_w, &mut scratch.d_tmp1)?;
                 scratch.ds_b_mean = md;
                 scratch.ds_b_inv = id;
-                for (s, &idv) in scratch.sum_out.iter_mut().zip(scratch.d_tmp1.iter()) {
-                    *s += idv;
-                }
+                simd_add_relu_into(&mut scratch.sum_out, &scratch.d_tmp1, out_slice);
             } else {
-                for (s, &idv) in scratch.sum_out.iter_mut().zip(in_slice.iter()) {
-                    *s += idv;
-                }
+                simd_add_relu_into(&mut scratch.sum_out, in_slice, out_slice);
             }
-
-            out_slice.copy_from_slice(&scratch.sum_out);
-            simd_relu_inplace(out_slice);
             Ok(())
         }
     }
@@ -2048,14 +2041,7 @@ fn backward_layer_raw(
             scratch.d_tmp1.resize(mid_len, 0.0);
             scratch.d_tmp2.resize(mid_len, 0.0);
 
-            for ((dst, &g), &s) in scratch
-                .d_sum
-                .iter_mut()
-                .zip(dy_slice.iter())
-                .zip(scratch.sum_out.iter())
-            {
-                *dst = if s > 0.0 { g } else { 0.0 };
-            }
+            simd_relu_bwd_into(dy_slice, &scratch.sum_out, &mut scratch.d_sum);
 
             // Parameter layout matches ResidualBlock::parameters_mut:
             // conv1(w[,b]), bn1([w,b]), conv2(w[,b]), bn2([w,b]), downsample?(ds_conv(w[,b]), ds_bn([w,b]))
@@ -2134,11 +2120,7 @@ fn backward_layer_raw(
             }
 
             // relu1 backward in-place into d_tmp2
-            for (d, &b1v) in scratch.d_tmp2.iter_mut().zip(scratch.b1_out.iter()) {
-                if b1v <= 0.0 {
-                    *d = 0.0;
-                }
-            }
+            simd_relu_bwd_inplace(&mut scratch.d_tmp2, &scratch.b1_out);
 
             // bn1 backward: d_tmp2 -> d_tmp1
             {
@@ -4200,19 +4182,53 @@ impl Sequential {
         let dtype = self.dtype;
 
         cuda_nn::with_vram_session(gpu_id, |sess| {
-            // Upload weights & BN running stats ONCE
-            let mut d_params: Vec<CudaDeviceBuf> = Vec::with_capacity(plan.param_ranges.len());
+            // Upload weights & BN running stats via content-addressed VRAM cache (zero re-upload on hits)
+            let mut d_params: Vec<u64> = Vec::with_capacity(plan.param_ranges.len());
             let mut layer_param_offsets: Vec<usize> = Vec::with_capacity(self.layers.len());
             let mut p_cursor = 0usize;
             for layer in &self.layers {
                 layer_param_offsets.push(p_cursor);
                 for p_slice in layer_param_slices(layer) {
-                    d_params.push(sess.upload_f32(p_slice)?);
+                    d_params.push(sess.upload_cached_f32(p_slice)?);
                     p_cursor += 1;
                 }
             }
 
-            let mut aux_states: Vec<CudaLayerAux> = Vec::with_capacity(self.layers.len());
+            struct CudaEvalRbState {
+                bn1_rm: u64,
+                bn1_rv: u64,
+                bn2_rm: u64,
+                bn2_rv: u64,
+                ds_bn: Option<(u64, u64)>,
+                c1_out: CudaDeviceBuf,
+                b1_out: CudaDeviceBuf,
+                r1_out: CudaDeviceBuf,
+                c2_out: CudaDeviceBuf,
+                sum_out: CudaDeviceBuf,
+                ds_c_out: Option<CudaDeviceBuf>,
+                d_tmp1: CudaDeviceBuf,
+            }
+
+            enum CudaEvalAux {
+                None,
+                LayerNorm {
+                    mean: CudaDeviceBuf,
+                    rstd: CudaDeviceBuf,
+                },
+                RMSNorm {
+                    rstd: CudaDeviceBuf,
+                },
+                MaxPool2d {
+                    argmax: CudaDeviceBuf,
+                },
+                BatchNorm2d {
+                    rm: u64,
+                    rv: u64,
+                },
+                ResidualBlock(Box<CudaEvalRbState>),
+            }
+
+            let mut aux_states: Vec<CudaEvalAux> = Vec::with_capacity(self.layers.len());
             for (li, layer) in self.layers.iter().enumerate() {
                 let in_st = if li == 0 {
                     plan.in_state
@@ -4223,35 +4239,31 @@ impl Sequential {
                 let aux = match layer {
                     SequentialLayer::LayerNorm(ln) => {
                         let max_rows = (max_bs * in_st.elems()) / ln.normalized_shape;
-                        CudaLayerAux::LayerNorm {
+                        CudaEvalAux::LayerNorm {
                             mean: sess.alloc_f32(max_rows)?,
                             rstd: sess.alloc_f32(max_rows)?,
                         }
                     }
                     SequentialLayer::RMSNorm(rn) => {
                         let max_rows = (max_bs * in_st.elems()) / rn.normalized_shape;
-                        CudaLayerAux::RMSNorm {
+                        CudaEvalAux::RMSNorm {
                             rstd: sess.alloc_f32(max_rows)?,
                         }
                     }
-                    SequentialLayer::MaxPool2d(_) => CudaLayerAux::MaxPool2d {
+                    SequentialLayer::MaxPool2d(_) => CudaEvalAux::MaxPool2d {
                         argmax: sess.alloc_u64(max_bs * out_st.elems())?,
                     },
-                    SequentialLayer::BatchNorm2d(bn) => CudaLayerAux::BatchNorm2d(CudaBnState {
-                        rm: sess.upload_f32(&bn.running_mean)?,
-                        rv: sess.upload_f32(&bn.running_var)?,
-                        smean: sess.alloc_f32(1)?,
-                        sinv: sess.alloc_f32(1)?,
-                    }),
+                    SequentialLayer::BatchNorm2d(bn) => CudaEvalAux::BatchNorm2d {
+                        rm: sess.upload_cached_f32(&bn.running_mean)?,
+                        rv: sess.upload_cached_f32(&bn.running_var)?,
+                    },
                     SequentialLayer::ResidualBlock(rb) => {
                         let mid_len = max_bs * out_st.elems();
                         let ds_bn = match &rb.downsample {
-                            Some((_, bn)) => Some(CudaBnState {
-                                rm: sess.upload_f32(&bn.running_mean)?,
-                                rv: sess.upload_f32(&bn.running_var)?,
-                                smean: sess.alloc_f32(1)?,
-                                sinv: sess.alloc_f32(1)?,
-                            }),
+                            Some((_, bn)) => Some((
+                                sess.upload_cached_f32(&bn.running_mean)?,
+                                sess.upload_cached_f32(&bn.running_var)?,
+                            )),
                             None => None,
                         };
                         let ds_c_out = if rb.downsample.is_some() {
@@ -4259,19 +4271,11 @@ impl Sequential {
                         } else {
                             None
                         };
-                        CudaLayerAux::ResidualBlock(Box::new(CudaRbState {
-                            bn1: CudaBnState {
-                                rm: sess.upload_f32(&rb.bn1.running_mean)?,
-                                rv: sess.upload_f32(&rb.bn1.running_var)?,
-                                smean: sess.alloc_f32(1)?,
-                                sinv: sess.alloc_f32(1)?,
-                            },
-                            bn2: CudaBnState {
-                                rm: sess.upload_f32(&rb.bn2.running_mean)?,
-                                rv: sess.upload_f32(&rb.bn2.running_var)?,
-                                smean: sess.alloc_f32(1)?,
-                                sinv: sess.alloc_f32(1)?,
-                            },
+                        CudaEvalAux::ResidualBlock(Box::new(CudaEvalRbState {
+                            bn1_rm: sess.upload_cached_f32(&rb.bn1.running_mean)?,
+                            bn1_rv: sess.upload_cached_f32(&rb.bn1.running_var)?,
+                            bn2_rm: sess.upload_cached_f32(&rb.bn2.running_mean)?,
+                            bn2_rv: sess.upload_cached_f32(&rb.bn2.running_var)?,
                             ds_bn,
                             c1_out: sess.alloc_f32(mid_len)?,
                             b1_out: sess.alloc_f32(mid_len)?,
@@ -4279,13 +4283,10 @@ impl Sequential {
                             c2_out: sess.alloc_f32(mid_len)?,
                             sum_out: sess.alloc_f32(mid_len)?,
                             ds_c_out,
-                            d_sum: sess.alloc_f32(1)?,
                             d_tmp1: sess.alloc_f32(mid_len)?,
-                            d_tmp2: sess.alloc_f32(1)?,
-                            dx_skip: None,
                         }))
                     }
-                    _ => CudaLayerAux::None,
+                    _ => CudaEvalAux::None,
                 };
                 aux_states.push(aux);
             }
@@ -4330,7 +4331,7 @@ impl Sequential {
                                 lin.out_features,
                                 lin.in_features,
                                 d_in,
-                                d_params[po].ptr(),
+                                d_params[po],
                                 d_out,
                                 false,
                                 true,
@@ -4341,7 +4342,7 @@ impl Sequential {
                             if lin.bias.is_some() {
                                 sess.add_bias_row_f32(
                                     d_out,
-                                    d_params[po + 1].ptr(),
+                                    d_params[po + 1],
                                     bs,
                                     lin.out_features,
                                 )?;
@@ -4362,12 +4363,12 @@ impl Sequential {
                         SequentialLayer::LayerNorm(ln) => {
                             let rows = (bs * in_st.elems()) / ln.normalized_shape;
                             let (g_ptr, b_ptr) = match (ln.gamma.is_some(), ln.beta.is_some()) {
-                                (true, true) => (d_params[po].ptr(), d_params[po + 1].ptr()),
-                                (true, false) => (d_params[po].ptr(), 0),
-                                (false, true) => (0, d_params[po].ptr()),
+                                (true, true) => (d_params[po], d_params[po + 1]),
+                                (true, false) => (d_params[po], 0),
+                                (false, true) => (0, d_params[po]),
                                 (false, false) => (0, 0),
                             };
-                            if let CudaLayerAux::LayerNorm { mean, rstd } = &aux_states[li] {
+                            if let CudaEvalAux::LayerNorm { mean, rstd } = &aux_states[li] {
                                 sess.layernorm_fwd_dev_f32(
                                     d_in,
                                     g_ptr,
@@ -4385,10 +4386,10 @@ impl Sequential {
                         }
                         SequentialLayer::RMSNorm(rn) => {
                             let rows = (bs * in_st.elems()) / rn.normalized_shape;
-                            if let CudaLayerAux::RMSNorm { rstd } = &aux_states[li] {
+                            if let CudaEvalAux::RMSNorm { rstd } = &aux_states[li] {
                                 sess.rmsnorm_fwd_dev_f32(
                                     d_in,
-                                    d_params[po].ptr(),
+                                    d_params[po],
                                     d_out,
                                     rstd.ptr(),
                                     rows,
@@ -4400,7 +4401,7 @@ impl Sequential {
                         SequentialLayer::Conv2d(c) => {
                             let (_, h, w) = in_st.require_nchw("Conv2d")?;
                             let bias_ptr = if c.bias.is_some() {
-                                Some(d_params[po + 1].ptr())
+                                Some(d_params[po + 1])
                             } else {
                                 None
                             };
@@ -4408,7 +4409,7 @@ impl Sequential {
                                 sess,
                                 c,
                                 d_in,
-                                d_params[po].ptr(),
+                                d_params[po],
                                 bias_ptr,
                                 d_out,
                                 d_col.ptr(),
@@ -4422,17 +4423,17 @@ impl Sequential {
                         SequentialLayer::BatchNorm2d(bn) => {
                             let (_, h, w) = in_st.require_nchw("BatchNorm2d")?;
                             let (g_ptr, b_ptr) = if bn.affine {
-                                (d_params[po].ptr(), d_params[po + 1].ptr())
+                                (d_params[po], d_params[po + 1])
                             } else {
                                 (0, 0)
                             };
-                            if let CudaLayerAux::BatchNorm2d(bns) = &aux_states[li] {
+                            if let CudaEvalAux::BatchNorm2d { rm, rv } = &aux_states[li] {
                                 sess.batchnorm2d_fwd_eval_dev_f32(
                                     d_in,
                                     g_ptr,
                                     b_ptr,
-                                    bns.rm.ptr(),
-                                    bns.rv.ptr(),
+                                    *rm,
+                                    *rv,
                                     d_out,
                                     bs,
                                     bn.num_features,
@@ -4445,7 +4446,7 @@ impl Sequential {
                         SequentialLayer::MaxPool2d(pool) => {
                             let (c, h, w) = in_st.require_nchw("MaxPool2d")?;
                             let (_, oh, ow) = out_st.require_nchw("MaxPool2d")?;
-                            if let CudaLayerAux::MaxPool2d { argmax } = &aux_states[li] {
+                            if let CudaEvalAux::MaxPool2d { argmax } = &aux_states[li] {
                                 sess.maxpool2d_fwd_dev_f32(
                                     d_in,
                                     d_out,
@@ -4474,33 +4475,47 @@ impl Sequential {
                             let (_, out_h, out_w) = out_st.require_nchw("ResidualBlock")?;
                             let mid_len = bs * rb.out_channels * out_h * out_w;
                             let plane = out_h * out_w;
-                            if let CudaLayerAux::ResidualBlock(rbs) = &aux_states[li] {
+                            if let CudaEvalAux::ResidualBlock(rbs) = &aux_states[li] {
+                                let CudaEvalRbState {
+                                    bn1_rm,
+                                    bn1_rv,
+                                    bn2_rm,
+                                    bn2_rv,
+                                    ds_bn,
+                                    c1_out,
+                                    b1_out,
+                                    r1_out,
+                                    c2_out,
+                                    sum_out,
+                                    ds_c_out,
+                                    d_tmp1,
+                                } = rbs.as_ref();
                                 let mut pi = po;
-                                let c1_w = d_params[pi].ptr();
+                                let c1_w = d_params[pi];
                                 pi += 1;
                                 let c1_b = if rb.conv1.bias.is_some() {
                                     pi += 1;
-                                    Some(d_params[pi - 1].ptr())
+                                    Some(d_params[pi - 1])
                                 } else {
                                     None
                                 };
                                 let (bn1_g, bn1_b) = if rb.bn1.affine {
                                     pi += 2;
-                                    (d_params[pi - 2].ptr(), d_params[pi - 1].ptr())
+                                    (d_params[pi - 2], d_params[pi - 1])
                                 } else {
                                     (0, 0)
                                 };
-                                let c2_w = d_params[pi].ptr();
+                                let c2_w = d_params[pi];
                                 pi += 1;
                                 let c2_b = if rb.conv2.bias.is_some() {
                                     pi += 1;
-                                    Some(d_params[pi - 1].ptr())
+                                    Some(d_params[pi - 1])
                                 } else {
                                     None
                                 };
                                 let (bn2_g, bn2_b) = if rb.bn2.affine {
                                     pi += 2;
-                                    (d_params[pi - 2].ptr(), d_params[pi - 1].ptr())
+                                    (d_params[pi - 2], d_params[pi - 1])
                                 } else {
                                     (0, 0)
                                 };
@@ -4511,7 +4526,7 @@ impl Sequential {
                                     d_in,
                                     c1_w,
                                     c1_b,
-                                    rbs.c1_out.ptr(),
+                                    c1_out.ptr(),
                                     d_col.ptr(),
                                     d_ymat.ptr(),
                                     bs,
@@ -4520,26 +4535,26 @@ impl Sequential {
                                     dtype,
                                 )?;
                                 sess.batchnorm2d_fwd_eval_dev_f32(
-                                    rbs.c1_out.ptr(),
+                                    c1_out.ptr(),
                                     bn1_g,
                                     bn1_b,
-                                    rbs.bn1.rm.ptr(),
-                                    rbs.bn1.rv.ptr(),
-                                    rbs.b1_out.ptr(),
+                                    *bn1_rm,
+                                    *bn1_rv,
+                                    b1_out.ptr(),
                                     bs,
                                     rb.bn1.num_features,
                                     plane,
                                     rb.bn1.eps,
                                     rb.bn1.affine,
                                 )?;
-                                sess.act_fwd_f32(rbs.b1_out.ptr(), rbs.r1_out.ptr(), mid_len, 0)?;
+                                sess.act_fwd_f32(b1_out.ptr(), r1_out.ptr(), mid_len, 0)?;
                                 cuda_conv2d_fwd_dev(
                                     sess,
                                     &rb.conv2,
-                                    rbs.r1_out.ptr(),
+                                    r1_out.ptr(),
                                     c2_w,
                                     c2_b,
-                                    rbs.c2_out.ptr(),
+                                    c2_out.ptr(),
                                     d_col.ptr(),
                                     d_ymat.ptr(),
                                     bs,
@@ -4548,31 +4563,34 @@ impl Sequential {
                                     dtype,
                                 )?;
                                 sess.batchnorm2d_fwd_eval_dev_f32(
-                                    rbs.c2_out.ptr(),
+                                    c2_out.ptr(),
                                     bn2_g,
                                     bn2_b,
-                                    rbs.bn2.rm.ptr(),
-                                    rbs.bn2.rv.ptr(),
-                                    rbs.sum_out.ptr(),
+                                    *bn2_rm,
+                                    *bn2_rv,
+                                    sum_out.ptr(),
                                     bs,
                                     rb.bn2.num_features,
                                     plane,
                                     rb.bn2.eps,
                                     rb.bn2.affine,
                                 )?;
-                                if let (Some((ds_c, ds_bn)), Some(ds_bns), Some(ds_c_buf)) =
-                                    (&rb.downsample, &rbs.ds_bn, &rbs.ds_c_out)
+                                if let (
+                                    Some((ds_c, ds_bn_layer)),
+                                    Some((ds_rm, ds_rv)),
+                                    Some(ds_c_buf),
+                                ) = (&rb.downsample, ds_bn, ds_c_out)
                                 {
-                                    let dsc_w = d_params[pi].ptr();
+                                    let dsc_w = d_params[pi];
                                     pi += 1;
                                     let dsc_b = if ds_c.bias.is_some() {
                                         pi += 1;
-                                        Some(d_params[pi - 1].ptr())
+                                        Some(d_params[pi - 1])
                                     } else {
                                         None
                                     };
-                                    let (dsbn_g, dsbn_b) = if ds_bn.affine {
-                                        (d_params[pi].ptr(), d_params[pi + 1].ptr())
+                                    let (dsbn_g, dsbn_b) = if ds_bn_layer.affine {
+                                        (d_params[pi], d_params[pi + 1])
                                     } else {
                                         (0, 0)
                                     };
@@ -4594,24 +4612,20 @@ impl Sequential {
                                         ds_c_buf.ptr(),
                                         dsbn_g,
                                         dsbn_b,
-                                        ds_bns.rm.ptr(),
-                                        ds_bns.rv.ptr(),
-                                        rbs.d_tmp1.ptr(),
+                                        *ds_rm,
+                                        *ds_rv,
+                                        d_tmp1.ptr(),
                                         bs,
-                                        ds_bn.num_features,
+                                        ds_bn_layer.num_features,
                                         plane,
-                                        ds_bn.eps,
-                                        ds_bn.affine,
+                                        ds_bn_layer.eps,
+                                        ds_bn_layer.affine,
                                     )?;
-                                    sess.add_inplace_dev_f32(
-                                        rbs.sum_out.ptr(),
-                                        rbs.d_tmp1.ptr(),
-                                        mid_len,
-                                    )?;
+                                    sess.add_inplace_dev_f32(sum_out.ptr(), d_tmp1.ptr(), mid_len)?;
                                 } else {
-                                    sess.add_inplace_dev_f32(rbs.sum_out.ptr(), d_in, mid_len)?;
+                                    sess.add_inplace_dev_f32(sum_out.ptr(), d_in, mid_len)?;
                                 }
-                                sess.act_fwd_f32(rbs.sum_out.ptr(), d_out, mid_len, 0)?;
+                                sess.act_fwd_f32(sum_out.ptr(), d_out, mid_len, 0)?;
                             }
                         }
                         _ => {}
