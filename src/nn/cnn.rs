@@ -1303,59 +1303,55 @@ fn conv2d_backward_cpu_into(
 
     let sample_in_stride = in_c * in_plane;
     if use_par_batch {
-        let (dw_sum, db_sum) = if let Some(dx_buf) = dx {
+        let n_threads = rayon::current_num_threads().max(1);
+        let chunk_samples = batch.div_ceil(n_threads).max(1);
+        let partials: Vec<(Vec<f32>, Vec<f32>)> = if let Some(dx_buf) = dx {
             dx_buf
-                .par_chunks_mut(sample_in_stride)
+                .par_chunks_mut(chunk_samples * sample_in_stride)
                 .enumerate()
-                .fold(
-                    || Ok((vec![0.0f32; dw_len], vec![0.0f32; db_len])),
-                    |acc: OchreResult<(Vec<f32>, Vec<f32>)>, (n, dx_n)| {
-                        let (mut dw_l, mut db_l) = acc?;
-                        process_sample(n, Some(dx_n), &mut dw_l, &mut db_l)?;
+                .map(
+                    |(chunk_idx, dx_chunk)| -> OchreResult<(Vec<f32>, Vec<f32>)> {
+                        let mut dw_l = vec![0.0f32; dw_len];
+                        let mut db_l = vec![0.0f32; db_len];
+                        let base_n = chunk_idx * chunk_samples;
+                        for (local_n, dx_n) in dx_chunk.chunks_mut(sample_in_stride).enumerate() {
+                            process_sample(base_n + local_n, Some(dx_n), &mut dw_l, &mut db_l)?;
+                        }
                         Ok((dw_l, db_l))
                     },
                 )
-                .try_reduce(
-                    || (vec![0.0f32; dw_len], vec![0.0f32; db_len]),
-                    |(mut dw_a, mut db_a), (dw_b, db_b)| {
-                        for (a, &b) in dw_a.iter_mut().zip(dw_b.iter()) {
-                            *a += b;
-                        }
-                        for (a, &b) in db_a.iter_mut().zip(db_b.iter()) {
-                            *a += b;
-                        }
-                        Ok((dw_a, db_a))
-                    },
-                )?
+                .collect::<OchreResult<Vec<_>>>()?
         } else {
-            (0..batch)
+            let num_chunks = batch.div_ceil(chunk_samples);
+            (0..num_chunks)
                 .into_par_iter()
-                .fold(
-                    || Ok((vec![0.0f32; dw_len], vec![0.0f32; db_len])),
-                    |acc: OchreResult<(Vec<f32>, Vec<f32>)>, n| {
-                        let (mut dw_l, mut db_l) = acc?;
+                .map(|chunk_idx| -> OchreResult<(Vec<f32>, Vec<f32>)> {
+                    let mut dw_l = vec![0.0f32; dw_len];
+                    let mut db_l = vec![0.0f32; db_len];
+                    let start = chunk_idx * chunk_samples;
+                    let end = (start + chunk_samples).min(batch);
+                    for n in start..end {
                         process_sample(n, None, &mut dw_l, &mut db_l)?;
-                        Ok((dw_l, db_l))
-                    },
-                )
-                .try_reduce(
-                    || (vec![0.0f32; dw_len], vec![0.0f32; db_len]),
-                    |(mut dw_a, mut db_a), (dw_b, db_b)| {
-                        for (a, &b) in dw_a.iter_mut().zip(dw_b.iter()) {
-                            *a += b;
-                        }
-                        for (a, &b) in db_a.iter_mut().zip(db_b.iter()) {
-                            *a += b;
-                        }
-                        Ok((dw_a, db_a))
-                    },
-                )?
+                    }
+                    Ok((dw_l, db_l))
+                })
+                .collect::<OchreResult<Vec<_>>>()?
         };
         if let Some(dw_buf) = dw {
-            dw_buf.copy_from_slice(&dw_sum);
+            dw_buf.fill(0.0);
+            for (dw_l, _) in &partials {
+                for (a, &b) in dw_buf.iter_mut().zip(dw_l.iter()) {
+                    *a += b;
+                }
+            }
         }
         if let Some(db_buf) = db {
-            db_buf.copy_from_slice(&db_sum);
+            db_buf.fill(0.0);
+            for (_, db_l) in &partials {
+                for (a, &b) in db_buf.iter_mut().zip(db_l.iter()) {
+                    *a += b;
+                }
+            }
         }
     } else {
         let mut empty_dw = [];

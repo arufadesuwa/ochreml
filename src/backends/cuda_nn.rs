@@ -4727,7 +4727,7 @@ RQB_DOT:
     shl.b64 %rd20, %rd18, 2;
     add.u64 %rd21, %rd10, %rd20;
     ld.shared.f32 %f7, [%rd21];
-    ld.global.f32 %f8, [%rd19];
+    ld.global.nc.f32 %f8, [%rd19];
     fma.rn.f32 %f1, %f7, %f8, %f1;
     add.u64 %rd19, %rd19, %rd14;
     add.u64 %rd18, %rd18, 1;
@@ -4843,12 +4843,42 @@ GQF_STEP:
     sub.u64 %rd21, %rd21, %rd20;
     selp.u64 %rd21, %rd20, %rd21, %p4; // t
 
-    // Coalesced single pass over k = 0..h for 3 gates using w_hh_t [h, 3h]
+    // Coalesced 2-way unrolled pass over k = 0..h for 3 gates using w_hh_t [h, 3h]
     mov.f32 %f6, 0f00000000;       // gh_r
     mov.f32 %f7, 0f00000000;       // gh_z
     mov.f32 %f8, 0f00000000;       // gh_n
     mov.u64 %rd22, 0;
     mov.u64 %rd16, 0;              // byte offset k * 3h * 4
+GQF_DOT2:
+    add.u64 %rd23, %rd22, 1;
+    setp.ge.u64 %p5, %rd23, %rd5;
+    @%p5 bra GQF_DOT;
+    shl.b64 %rd23, %rd22, 2;
+    add.u64 %rd24, %rd11, %rd23;
+    ld.shared.f32 %f9, [%rd24];
+    ld.shared.f32 %f16, [%rd24+4];
+    add.u64 %rd25, %rd15, %rd16;
+    ld.global.nc.f32 %f10, [%rd25];
+    add.u64 %rd25, %rd18, %rd16;
+    ld.global.nc.f32 %f11, [%rd25];
+    add.u64 %rd25, %rd19, %rd16;
+    ld.global.nc.f32 %f12, [%rd25];
+    add.u64 %rd16, %rd16, %rd17;
+    add.u64 %rd25, %rd15, %rd16;
+    ld.global.nc.f32 %f13, [%rd25];
+    add.u64 %rd25, %rd18, %rd16;
+    ld.global.nc.f32 %f14, [%rd25];
+    add.u64 %rd25, %rd19, %rd16;
+    ld.global.nc.f32 %f15, [%rd25];
+    add.u64 %rd16, %rd16, %rd17;
+    fma.rn.f32 %f6, %f9, %f10, %f6;
+    fma.rn.f32 %f7, %f9, %f11, %f7;
+    fma.rn.f32 %f8, %f9, %f12, %f8;
+    fma.rn.f32 %f6, %f16, %f13, %f6;
+    fma.rn.f32 %f7, %f16, %f14, %f7;
+    fma.rn.f32 %f8, %f16, %f15, %f8;
+    add.u64 %rd22, %rd22, 2;
+    bra GQF_DOT2;
 GQF_DOT:
     setp.ge.u64 %p5, %rd22, %rd5;
     @%p5 bra GQF_DOT_END;
@@ -4997,8 +5027,8 @@ GQF_DONE:
     .shared .f32 smem_gqb[768];
     .reg .pred %p<5>;
     .reg .b32 %r<4>;
-    .reg .b64 %rd<25>;
-    .reg .f32 %f<22>;
+    .reg .b64 %rd<28>;
+    .reg .f32 %f<30>;
 
     mov.u32 %r1, %ctaid.x;         // b
     mov.u32 %r2, %tid.x;           // j
@@ -5129,16 +5159,47 @@ GQB_STEP:
     st.shared.f32 [%rd22], %f17;
     bar.sync 0;
 
-    // Coalesced dh_next += sum(g=0..3h-1) smem_gqb[g] * w_hh[g * h + j]
+    // Coalesced 4-way unrolled dh_next += sum(g=0..3h-1) smem_gqb[g] * w_hh[g * h + j]
+    mov.f32 %f22, 0f00000000;
+    mov.f32 %f23, 0f00000000;
+    mov.f32 %f24, 0f00000000;
     mov.u64 %rd22, 0;
     mov.u64 %rd23, %rd15;
+    sub.u64 %rd25, %rd10, 3;
+GQB_DOT4:
+    setp.ge.u64 %p4, %rd22, %rd25;
+    @%p4 bra GQB_DOT_TAIL;
+    shl.b64 %rd24, %rd22, 2;
+    add.u64 %rd24, %rd11, %rd24;
+    ld.shared.f32 %f19, [%rd24];
+    ld.shared.f32 %f25, [%rd24+4];
+    ld.shared.f32 %f26, [%rd24+8];
+    ld.shared.f32 %f27, [%rd24+12];
+    ld.global.nc.f32 %f20, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    ld.global.nc.f32 %f21, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    ld.global.nc.f32 %f28, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    ld.global.nc.f32 %f29, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    fma.rn.f32 %f1, %f19, %f20, %f1;
+    fma.rn.f32 %f22, %f25, %f21, %f22;
+    fma.rn.f32 %f23, %f26, %f28, %f23;
+    fma.rn.f32 %f24, %f27, %f29, %f24;
+    add.u64 %rd22, %rd22, 4;
+    bra GQB_DOT4;
+GQB_DOT_TAIL:
+    add.f32 %f1, %f1, %f22;
+    add.f32 %f23, %f23, %f24;
+    add.f32 %f1, %f1, %f23;
 GQB_DOT:
     setp.ge.u64 %p4, %rd22, %rd10;
     @%p4 bra GQB_DOT_END;
     shl.b64 %rd24, %rd22, 2;
     add.u64 %rd24, %rd11, %rd24;
     ld.shared.f32 %f19, [%rd24];
-    ld.global.f32 %f20, [%rd23];
+    ld.global.nc.f32 %f20, [%rd23];
     fma.rn.f32 %f1, %f19, %f20, %f1;
     add.u64 %rd23, %rd23, %rd9;
     add.u64 %rd22, %rd22, 1;
@@ -5269,13 +5330,49 @@ LQF_STEP:
     sub.u64 %rd22, %rd22, %rd21;
     selp.u64 %rd22, %rd21, %rd22, %p4; // t
 
-    // Coalesced single pass over k = 0..h for 4 gates using w_hh_t [h, 4h]
+    // Coalesced 2-way unrolled pass over k = 0..h for 4 gates using w_hh_t [h, 4h]
     mov.f32 %f7, 0f00000000;       // gh_i
     mov.f32 %f8, 0f00000000;       // gh_f
     mov.f32 %f9, 0f00000000;       // gh_g
     mov.f32 %f10, 0f00000000;      // gh_o
     mov.u64 %rd23, 0;
     mov.u64 %rd16, 0;              // byte offset k * 4h * 4
+LQF_DOT2:
+    add.u64 %rd24, %rd23, 1;
+    setp.ge.u64 %p5, %rd24, %rd5;
+    @%p5 bra LQF_DOT;
+    shl.b64 %rd24, %rd23, 2;
+    add.u64 %rd25, %rd11, %rd24;
+    ld.shared.f32 %f11, [%rd25];
+    ld.shared.f32 %f31, [%rd25+4];
+    add.u64 %rd26, %rd15, %rd16;
+    ld.global.nc.f32 %f12, [%rd26];
+    add.u64 %rd26, %rd18, %rd16;
+    ld.global.nc.f32 %f13, [%rd26];
+    add.u64 %rd26, %rd19, %rd16;
+    ld.global.nc.f32 %f14, [%rd26];
+    add.u64 %rd26, %rd20, %rd16;
+    ld.global.nc.f32 %f15, [%rd26];
+    add.u64 %rd16, %rd16, %rd17;
+    add.u64 %rd26, %rd15, %rd16;
+    ld.global.nc.f32 %f16, [%rd26];
+    add.u64 %rd26, %rd18, %rd16;
+    ld.global.nc.f32 %f17, [%rd26];
+    add.u64 %rd26, %rd19, %rd16;
+    ld.global.nc.f32 %f18, [%rd26];
+    add.u64 %rd26, %rd20, %rd16;
+    ld.global.nc.f32 %f19, [%rd26];
+    add.u64 %rd16, %rd16, %rd17;
+    fma.rn.f32 %f7, %f11, %f12, %f7;
+    fma.rn.f32 %f8, %f11, %f13, %f8;
+    fma.rn.f32 %f9, %f11, %f14, %f9;
+    fma.rn.f32 %f10, %f11, %f15, %f10;
+    fma.rn.f32 %f7, %f31, %f16, %f7;
+    fma.rn.f32 %f8, %f31, %f17, %f8;
+    fma.rn.f32 %f9, %f31, %f18, %f9;
+    fma.rn.f32 %f10, %f31, %f19, %f10;
+    add.u64 %rd23, %rd23, 2;
+    bra LQF_DOT2;
 LQF_DOT:
     setp.ge.u64 %p5, %rd23, %rd5;
     @%p5 bra LQF_DOT_END;
@@ -5461,8 +5558,8 @@ LQF_DONE:
     .shared .f32 smem_lqb[1024];
     .reg .pred %p<6>;
     .reg .b32 %r<4>;
-    .reg .b64 %rd<26>;
-    .reg .f32 %f<22>;
+    .reg .b64 %rd<28>;
+    .reg .f32 %f<30>;
 
     mov.u32 %r1, %ctaid.x;         // b
     mov.u32 %r2, %tid.x;           // j
@@ -5621,17 +5718,48 @@ LQB_STEP:
     st.shared.f32 [%rd22], %f17;
     bar.sync 0;
 
-    // Coalesced dh_next = sum(g=0..4h-1) smem_lqb[g] * w_hh[g * h + j]
+    // Coalesced 4-way unrolled dh_next = sum(g=0..4h-1) smem_lqb[g] * w_hh[g * h + j]
     mov.f32 %f1, 0f00000000;
+    mov.f32 %f22, 0f00000000;
+    mov.f32 %f23, 0f00000000;
+    mov.f32 %f24, 0f00000000;
     mov.u64 %rd22, 0;
     mov.u64 %rd23, %rd15;
+    sub.u64 %rd26, %rd10, 3;
+LQB_DOT4:
+    setp.ge.u64 %p4, %rd22, %rd26;
+    @%p4 bra LQB_DOT_TAIL;
+    shl.b64 %rd24, %rd22, 2;
+    add.u64 %rd24, %rd11, %rd24;
+    ld.shared.f32 %f19, [%rd24];
+    ld.shared.f32 %f25, [%rd24+4];
+    ld.shared.f32 %f26, [%rd24+8];
+    ld.shared.f32 %f27, [%rd24+12];
+    ld.global.nc.f32 %f20, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    ld.global.nc.f32 %f21, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    ld.global.nc.f32 %f28, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    ld.global.nc.f32 %f29, [%rd23];
+    add.u64 %rd23, %rd23, %rd9;
+    fma.rn.f32 %f1, %f19, %f20, %f1;
+    fma.rn.f32 %f22, %f25, %f21, %f22;
+    fma.rn.f32 %f23, %f26, %f28, %f23;
+    fma.rn.f32 %f24, %f27, %f29, %f24;
+    add.u64 %rd22, %rd22, 4;
+    bra LQB_DOT4;
+LQB_DOT_TAIL:
+    add.f32 %f1, %f1, %f22;
+    add.f32 %f23, %f23, %f24;
+    add.f32 %f1, %f1, %f23;
 LQB_DOT:
     setp.ge.u64 %p4, %rd22, %rd10;
     @%p4 bra LQB_DOT_END;
     shl.b64 %rd24, %rd22, 2;
     add.u64 %rd24, %rd11, %rd24;
     ld.shared.f32 %f19, [%rd24];
-    ld.global.f32 %f20, [%rd23];
+    ld.global.nc.f32 %f20, [%rd23];
     fma.rn.f32 %f1, %f19, %f20, %f1;
     add.u64 %rd23, %rd23, %rd9;
     add.u64 %rd22, %rd22, 1;
@@ -8730,6 +8858,27 @@ impl<'a> CudaVramSession<'a> {
         self.state.weight_cache.insert(key, buf);
         self.state.weight_cache_bytes = self.state.weight_cache_bytes.saturating_add(bytes);
         Ok(ptr)
+    }
+
+    /// Inserts an already-resident VRAM buffer into the content-addressed weight cache
+    /// keyed by `host_slice`, avoiding a cold `cuMemcpyHtoD` on the next inference call.
+    pub fn cache_existing_buf_f32(&mut self, host_slice: &[f32], buf: CudaDeviceBuf) {
+        if host_slice.is_empty() {
+            return;
+        }
+        let key = hash_f32_slice(host_slice);
+        if self.state.weight_cache.contains_key(&key) {
+            return;
+        }
+        let bytes = host_slice.len().saturating_mul(4);
+        if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
+            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+        {
+            self.state.weight_cache.clear();
+            self.state.weight_cache_bytes = 0;
+        }
+        self.state.weight_cache.insert(key, buf);
+        self.state.weight_cache_bytes = self.state.weight_cache_bytes.saturating_add(bytes);
     }
 
     /// Allocates and uploads a `u64` slice to VRAM.
@@ -14200,24 +14349,37 @@ fn cuda_seq_train_steps_inner(
             *v *= inv_rows;
         }
 
-        // 4. Download updated weights/biases back to host slices ONCE at the end.
-        let download_param = |idx: usize, dst: &mut [f32]| -> OchreResult<()> {
-            sess.dtoh_f32(dst, &d_params[idx])?;
-            if dtype != DType::F32 {
-                let q = TensorStorage::from_f32_slice(dst, dtype).to_f32_vec();
-                dst.copy_from_slice(&q);
+        // 4. Download updated weights/biases back to host slices ONCE at the end, and
+        // warm the VRAM weight cache with the already-resident F32 parameter buffers so
+        // immediate post-training inference avoids a cold HtoD upload.
+        let mut d_param_slots: Vec<Option<CudaDeviceBuf>> =
+            d_params.into_iter().map(Some).collect();
+        let download_param = |sess: &mut CudaVramSession<'_>,
+                              slots: &mut [Option<CudaDeviceBuf>],
+                              idx: usize,
+                              dst: &mut [f32],
+                              warm_cache: bool|
+         -> OchreResult<()> {
+            if let Some(buf) = slots[idx].take() {
+                sess.dtoh_f32(dst, &buf)?;
+                if dtype != DType::F32 {
+                    let q = TensorStorage::from_f32_slice(dst, dtype).to_f32_vec();
+                    dst.copy_from_slice(&q);
+                } else if warm_cache {
+                    sess.cache_existing_buf_f32(dst, buf);
+                }
             }
             Ok(())
         };
 
         for (u, unit) in unit_states.iter().enumerate() {
-            download_param(unit.w_ih_idx, weight_ih[u])?;
-            download_param(unit.w_hh_idx, weight_hh[u])?;
+            download_param(sess, &mut d_param_slots, unit.w_ih_idx, weight_ih[u], true)?;
+            download_param(sess, &mut d_param_slots, unit.w_hh_idx, weight_hh[u], true)?;
             if let (Some(idx), Some(dst)) = (unit.b_ih_idx, bias_ih[u].as_deref_mut()) {
-                download_param(idx, dst)?;
+                download_param(sess, &mut d_param_slots, idx, dst, false)?;
             }
             if let (Some(idx), Some(dst)) = (unit.b_hh_idx, bias_hh[u].as_deref_mut()) {
-                download_param(idx, dst)?;
+                download_param(sess, &mut d_param_slots, idx, dst, false)?;
             }
         }
 
