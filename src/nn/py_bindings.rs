@@ -1,7 +1,7 @@
 // OchreML PyO3 Bindings for Deep Learning Engine (_ochreml.nn) (*≧ω≦*)
 // Exposes Tensor, Autograd, MLP/CNN/RNN/Norm/Attention/Transformer/CausalLM/LoRA, Optimizers & Sequential.
 
-use crate::device::parse_device;
+use crate::device::{DeviceType, parse_device};
 use crate::dit_io::validate_dit_path;
 use crate::error::{OchreError, OchreResult};
 use crate::nn::attention::{
@@ -403,6 +403,8 @@ fn export_owned_params(owner: Arc<dyn ParamOwner>, params: Vec<&Tensor>) -> Vec<
                 owner: Arc::clone(&owner),
                 index,
             }),
+            #[cfg(feature = "cuda-dynamic")]
+            vram: None,
         })
         .collect()
 }
@@ -441,12 +443,21 @@ impl PyGradStore {
     }
 }
 
+#[cfg(feature = "cuda-dynamic")]
+struct CudaVramShadow {
+    gpu_id: usize,
+    buf: crate::backends::cuda_nn::CudaDeviceBuf,
+    numel: usize,
+}
+
 /// Core OchreML Tensor exposed to Python (`ochreml._ochreml.nn.Tensor`).
 #[pyclass(name = "Tensor", module = "ochreml._ochreml.nn", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyTensor {
     inner: Arc<RwLock<Tensor>>,
     link: Option<ParamLink>,
+    #[cfg(feature = "cuda-dynamic")]
+    vram: Option<Arc<CudaVramShadow>>,
 }
 
 impl PyTensor {
@@ -454,20 +465,82 @@ impl PyTensor {
         Self {
             inner: Arc::new(RwLock::new(t)),
             link: None,
+            #[cfg(feature = "cuda-dynamic")]
+            vram: None,
         }
     }
 
+    #[cfg(feature = "cuda-dynamic")]
+    fn from_cuda_vram(
+        shape: Vec<usize>,
+        dtype: DType,
+        device: DeviceType,
+        gpu_id: usize,
+        buf: crate::backends::cuda_nn::CudaDeviceBuf,
+    ) -> Self {
+        let numel: usize = shape.iter().copied().product();
+        let strides = crate::nn::tensor::compute_strides(&shape);
+        let t = Tensor {
+            shape,
+            strides,
+            data: Vec::new(),
+            dtype,
+            device,
+            requires_grad: false,
+            node_id: None,
+        };
+        Self {
+            inner: Arc::new(RwLock::new(t)),
+            link: None,
+            vram: Some(Arc::new(CudaVramShadow { gpu_id, buf, numel })),
+        }
+    }
+
+    #[cfg(feature = "cuda-dynamic")]
+    fn ensure_host_synced(&self) -> PyResult<()> {
+        if let Some(ref shadow) = self.vram {
+            let needs_sync = {
+                let g = self
+                    .inner
+                    .read()
+                    .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))?;
+                g.data.is_empty() && shadow.numel > 0
+            };
+            if needs_sync {
+                let host = crate::backends::cuda_nn::cuda_download_buf_f32(
+                    shadow.gpu_id,
+                    &shadow.buf,
+                    shadow.numel,
+                )?;
+                let mut g = self
+                    .inner
+                    .write()
+                    .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))?;
+                if g.data.is_empty() {
+                    g.data = host;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn tensor(&self) -> PyResult<Tensor> {
+        #[cfg(feature = "cuda-dynamic")]
+        self.ensure_host_synced()?;
         read_tensor(&self.inner)
     }
 
     fn read_guard(&self) -> PyResult<std::sync::RwLockReadGuard<'_, Tensor>> {
+        #[cfg(feature = "cuda-dynamic")]
+        self.ensure_host_synced()?;
         self.inner
             .read()
             .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))
     }
 
     fn write_guard(&self) -> PyResult<std::sync::RwLockWriteGuard<'_, Tensor>> {
+        #[cfg(feature = "cuda-dynamic")]
+        self.ensure_host_synced()?;
         self.inner
             .write()
             .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))
@@ -544,8 +617,39 @@ impl PyTensor {
         let (flat, inferred_shape) = ingest_f32_data(py, data, shape)?;
         let dt = parse_dtype(&dtype)?;
         let dev = parse_device(Some(&device))?;
+        #[cfg(feature = "cuda-dynamic")]
+        let vram = match &dev {
+            DeviceType::Gpu(gid) if !flat.is_empty() => {
+                crate::backends::cuda_nn::cuda_upload_buf_f32(*gid, &flat)
+                    .and_then(|r| r.ok())
+                    .map(|buf| {
+                        Arc::new(CudaVramShadow {
+                            gpu_id: *gid,
+                            buf,
+                            numel: flat.len(),
+                        })
+                    })
+            }
+            DeviceType::MultiGpu(ids) if !ids.is_empty() && !flat.is_empty() => {
+                crate::backends::cuda_nn::cuda_upload_buf_f32(ids[0], &flat)
+                    .and_then(|r| r.ok())
+                    .map(|buf| {
+                        Arc::new(CudaVramShadow {
+                            gpu_id: ids[0],
+                            buf,
+                            numel: flat.len(),
+                        })
+                    })
+            }
+            _ => None,
+        };
         let t = Tensor::new(flat, inferred_shape, dt, dev, requires_grad)?;
-        Ok(Self::from_tensor(t))
+        Ok(Self {
+            inner: Arc::new(RwLock::new(t)),
+            link: None,
+            #[cfg(feature = "cuda-dynamic")]
+            vram,
+        })
     }
 
     #[staticmethod]
@@ -1535,6 +1639,33 @@ impl PyRNN {
         input: &PyTensor,
         h0: Option<&PyTensor>,
     ) -> PyResult<(PyTensor, PyTensor)> {
+        #[cfg(feature = "cuda-dynamic")]
+        if !is_grad_enabled() && h0.is_none() {
+            let vram_res = py.detach(|| -> PyResult<Option<(PyTensor, PyTensor)>> {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| PyValueError::new_err("RNN lock poisoned ( >_< )"))?;
+                let inp_g = input
+                    .inner
+                    .read()
+                    .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))?;
+                let x_vram = input.vram.as_ref().map(|s| &s.buf);
+                if let Some(res) = guard.forward_cuda_vram(&inp_g.data, &inp_g.shape, x_vram) {
+                    let (gpu_id, out_shape, hn_shape, d_out, d_hn) = res?;
+                    let dt = guard.dtype;
+                    let dev = guard.device.clone();
+                    return Ok(Some((
+                        PyTensor::from_cuda_vram(out_shape, dt, dev.clone(), gpu_id, d_out),
+                        PyTensor::from_cuda_vram(hn_shape, dt, dev, gpu_id, d_hn),
+                    )));
+                }
+                Ok(None)
+            })?;
+            if let Some(pair) = vram_res {
+                return Ok(pair);
+            }
+        }
         let (out, hn) = py.detach(|| -> PyResult<(Tensor, Tensor)> {
             let guard = self
                 .inner
@@ -1627,6 +1758,33 @@ impl PyGRU {
         input: &PyTensor,
         h0: Option<&PyTensor>,
     ) -> PyResult<(PyTensor, PyTensor)> {
+        #[cfg(feature = "cuda-dynamic")]
+        if !is_grad_enabled() && h0.is_none() {
+            let vram_res = py.detach(|| -> PyResult<Option<(PyTensor, PyTensor)>> {
+                let guard = self
+                    .inner
+                    .read()
+                    .map_err(|_| PyValueError::new_err("GRU lock poisoned ( >_< )"))?;
+                let inp_g = input
+                    .inner
+                    .read()
+                    .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))?;
+                let x_vram = input.vram.as_ref().map(|s| &s.buf);
+                if let Some(res) = guard.forward_cuda_vram(&inp_g.data, &inp_g.shape, x_vram) {
+                    let (gpu_id, out_shape, hn_shape, d_out, d_hn) = res?;
+                    let dt = guard.dtype;
+                    let dev = guard.device.clone();
+                    return Ok(Some((
+                        PyTensor::from_cuda_vram(out_shape, dt, dev.clone(), gpu_id, d_out),
+                        PyTensor::from_cuda_vram(hn_shape, dt, dev, gpu_id, d_hn),
+                    )));
+                }
+                Ok(None)
+            })?;
+            if let Some(pair) = vram_res {
+                return Ok(pair);
+            }
+        }
         let (out, hn) = py.detach(|| -> PyResult<(Tensor, Tensor)> {
             let guard = self
                 .inner
@@ -1720,6 +1878,80 @@ impl PyLSTM {
         h0: Option<&PyTensor>,
         c0: Option<&PyTensor>,
     ) -> PyResult<(PyTensor, (PyTensor, PyTensor))> {
+        #[cfg(feature = "cuda-dynamic")]
+        if !is_grad_enabled() && h0.is_none() && c0.is_none() {
+            let vram_res =
+                py.detach(|| -> PyResult<Option<(PyTensor, (PyTensor, PyTensor))>> {
+                    let guard = self
+                        .inner
+                        .read()
+                        .map_err(|_| PyValueError::new_err("LSTM lock poisoned ( >_< )"))?;
+                    let inp_g = input
+                        .inner
+                        .read()
+                        .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))?;
+                    let x_vram = input.vram.as_ref().map(|s| &s.buf);
+                    if let Some(res) = guard.forward_cuda_vram(&inp_g.data, &inp_g.shape, x_vram) {
+                        let (gpu_id, out_shape, state_shape, d_out, d_hn, d_cn) = res?;
+                        let dt = guard.dtype;
+                        let dev = guard.device.clone();
+                        return Ok(Some((
+                            PyTensor::from_cuda_vram(out_shape, dt, dev.clone(), gpu_id, d_out),
+                            (
+                                PyTensor::from_cuda_vram(
+                                    state_shape.clone(),
+                                    dt,
+                                    dev.clone(),
+                                    gpu_id,
+                                    d_hn,
+                                ),
+                                PyTensor::from_cuda_vram(state_shape, dt, dev, gpu_id, d_cn),
+                            ),
+                        )));
+                    }
+                    Ok(None)
+                })?;
+            if let Some(res_tuple) = vram_res {
+                return Ok(res_tuple);
+            }
+        }
+        #[cfg(feature = "cuda-dynamic")]
+        if !is_grad_enabled() && h0.is_none() && c0.is_none() {
+            let vram_res =
+                py.detach(|| -> PyResult<Option<(PyTensor, (PyTensor, PyTensor))>> {
+                    let guard = self
+                        .inner
+                        .read()
+                        .map_err(|_| PyValueError::new_err("LSTM lock poisoned ( >_< )"))?;
+                    let inp_g = input
+                        .inner
+                        .read()
+                        .map_err(|_| PyValueError::new_err("Tensor lock poisoned ( >_< )"))?;
+                    let x_vram = input.vram.as_ref().map(|s| &s.buf);
+                    if let Some(res) = guard.forward_cuda_vram(&inp_g.data, &inp_g.shape, x_vram) {
+                        let (gpu_id, out_shape, state_shape, d_out, d_hn, d_cn) = res?;
+                        let dt = guard.dtype;
+                        let dev = guard.device.clone();
+                        return Ok(Some((
+                            PyTensor::from_cuda_vram(out_shape, dt, dev.clone(), gpu_id, d_out),
+                            (
+                                PyTensor::from_cuda_vram(
+                                    state_shape.clone(),
+                                    dt,
+                                    dev.clone(),
+                                    gpu_id,
+                                    d_hn,
+                                ),
+                                PyTensor::from_cuda_vram(state_shape, dt, dev, gpu_id, d_cn),
+                            ),
+                        )));
+                    }
+                    Ok(None)
+                })?;
+            if let Some(res_tuple) = vram_res {
+                return Ok(res_tuple);
+            }
+        }
         let (out, (hn, cn)) = py.detach(|| -> PyResult<(Tensor, (Tensor, Tensor))> {
             let guard = self
                 .inner

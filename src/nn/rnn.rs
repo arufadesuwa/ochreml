@@ -6,9 +6,10 @@
 use crate::backend::get_backend;
 #[cfg(feature = "cuda-dynamic")]
 use crate::backends::cuda_nn::{
-    CudaSeqGradOutput, cuda_gru_backward, cuda_gru_forward, cuda_gru_train_steps,
-    cuda_lstm_backward, cuda_lstm_forward, cuda_lstm_train_steps, cuda_rnn_backward,
-    cuda_rnn_forward, cuda_rnn_train_steps,
+    CudaDeviceBuf, CudaSeqGradOutput, cuda_gru_backward, cuda_gru_forward, cuda_gru_forward_vram,
+    cuda_gru_train_steps, cuda_lstm_backward, cuda_lstm_forward, cuda_lstm_forward_vram,
+    cuda_lstm_train_steps, cuda_rnn_backward, cuda_rnn_forward, cuda_rnn_forward_vram,
+    cuda_rnn_train_steps,
 };
 use crate::device::DeviceType;
 use crate::error::{OchreError, OchreResult};
@@ -24,7 +25,7 @@ use crate::nn::tensor::{Tensor, compute_strides};
 use std::cell::RefCell;
 use std::sync::Arc;
 
-const STEP_SERIAL_GEMM_THRESHOLD: usize = 500_000;
+const STEP_SERIAL_GEMM_THRESHOLD: usize = 4_000_000;
 
 #[derive(Default)]
 struct SeqInferenceScratch {
@@ -707,6 +708,49 @@ impl RNN {
             grad_clip,
             "RNN",
         )
+    }
+
+    /// VRAM-resident inference-only CUDA forward returning `(gpu_id, out_shape, hn_shape, d_out, d_hn)`.
+    #[cfg(feature = "cuda-dynamic")]
+    #[allow(clippy::type_complexity)]
+    pub fn forward_cuda_vram(
+        &self,
+        x: &[f32],
+        x_shape: &[usize],
+        x_vram: Option<&CudaDeviceBuf>,
+    ) -> Option<OchreResult<(usize, Vec<usize>, Vec<usize>, CudaDeviceBuf, CudaDeviceBuf)>> {
+        let gpu_id = cuda_gpu_id(&self.cfg.device)?;
+        if x_shape.len() != 3 || x_shape[2] != self.input_size {
+            return Some(Err(OchreError::InvalidParameter(format!(
+                "RNN expected 3D input [B, T, {}], got {:?} ( >_< )",
+                self.input_size, x_shape
+            ))));
+        }
+        let (batch, seq_len) = (x_shape[0], x_shape[1]);
+        let dirs = if self.bidirectional { 2 } else { 1 };
+        let units = self.num_layers * dirs;
+        let out_shape = vec![batch, seq_len, self.hidden_size * dirs];
+        let hn_shape = vec![units, batch, self.hidden_size];
+        let wref = self.weights.as_ref();
+        cuda_rnn_forward_vram(
+            gpu_id,
+            x,
+            x_vram,
+            None,
+            &wref.weight_ih,
+            &wref.weight_hh,
+            &wref.bias_ih,
+            &wref.bias_hh,
+            batch,
+            seq_len,
+            self.cfg.input_size,
+            self.cfg.hidden_size,
+            self.cfg.num_layers,
+            self.cfg.bidirectional,
+            self.nonlinearity == RnnNonlinearity::Relu,
+            self.cfg.dtype,
+        )
+        .map(|r| r.map(|(d_out, d_hn)| (gpu_id, out_shape, hn_shape, d_out, d_hn)))
     }
 
     /// Raw forward pass returning `(output [B, S, H*dirs], h_n [L*dirs, B, H])`.
@@ -1563,6 +1607,48 @@ impl GRU {
             grad_clip,
             "GRU",
         )
+    }
+
+    /// VRAM-resident inference-only CUDA forward returning `(gpu_id, out_shape, hn_shape, d_out, d_hn)`.
+    #[cfg(feature = "cuda-dynamic")]
+    #[allow(clippy::type_complexity)]
+    pub fn forward_cuda_vram(
+        &self,
+        x: &[f32],
+        x_shape: &[usize],
+        x_vram: Option<&CudaDeviceBuf>,
+    ) -> Option<OchreResult<(usize, Vec<usize>, Vec<usize>, CudaDeviceBuf, CudaDeviceBuf)>> {
+        let gpu_id = cuda_gpu_id(&self.cfg.device)?;
+        if x_shape.len() != 3 || x_shape[2] != self.input_size {
+            return Some(Err(OchreError::InvalidParameter(format!(
+                "GRU expected 3D input [B, T, {}], got {:?} ( >_< )",
+                self.input_size, x_shape
+            ))));
+        }
+        let (batch, seq_len) = (x_shape[0], x_shape[1]);
+        let dirs = if self.bidirectional { 2 } else { 1 };
+        let units = self.num_layers * dirs;
+        let out_shape = vec![batch, seq_len, self.hidden_size * dirs];
+        let hn_shape = vec![units, batch, self.hidden_size];
+        let wref = self.weights.as_ref();
+        cuda_gru_forward_vram(
+            gpu_id,
+            x,
+            x_vram,
+            None,
+            &wref.weight_ih,
+            &wref.weight_hh,
+            &wref.bias_ih,
+            &wref.bias_hh,
+            batch,
+            seq_len,
+            self.cfg.input_size,
+            self.cfg.hidden_size,
+            self.cfg.num_layers,
+            self.cfg.bidirectional,
+            self.cfg.dtype,
+        )
+        .map(|r| r.map(|(d_out, d_hn)| (gpu_id, out_shape, hn_shape, d_out, d_hn)))
     }
 
     /// Raw forward pass returning `(output [B, S, H*dirs], h_n [L*dirs, B, H])`.
@@ -2452,6 +2538,58 @@ impl LSTM {
             grad_clip,
             "LSTM",
         )
+    }
+
+    /// VRAM-resident inference-only CUDA forward returning `(gpu_id, out_shape, state_shape, d_out, d_hn, d_cn)`.
+    #[cfg(feature = "cuda-dynamic")]
+    #[allow(clippy::type_complexity)]
+    pub fn forward_cuda_vram(
+        &self,
+        x: &[f32],
+        x_shape: &[usize],
+        x_vram: Option<&CudaDeviceBuf>,
+    ) -> Option<
+        OchreResult<(
+            usize,
+            Vec<usize>,
+            Vec<usize>,
+            CudaDeviceBuf,
+            CudaDeviceBuf,
+            CudaDeviceBuf,
+        )>,
+    > {
+        let gpu_id = cuda_gpu_id(&self.cfg.device)?;
+        if x_shape.len() != 3 || x_shape[2] != self.input_size {
+            return Some(Err(OchreError::InvalidParameter(format!(
+                "LSTM expected 3D input [B, T, {}], got {:?} ( >_< )",
+                self.input_size, x_shape
+            ))));
+        }
+        let (batch, seq_len) = (x_shape[0], x_shape[1]);
+        let dirs = if self.bidirectional { 2 } else { 1 };
+        let units = self.num_layers * dirs;
+        let out_shape = vec![batch, seq_len, self.hidden_size * dirs];
+        let state_shape = vec![units, batch, self.hidden_size];
+        let wref = self.weights.as_ref();
+        cuda_lstm_forward_vram(
+            gpu_id,
+            x,
+            x_vram,
+            None,
+            None,
+            &wref.weight_ih,
+            &wref.weight_hh,
+            &wref.bias_ih,
+            &wref.bias_hh,
+            batch,
+            seq_len,
+            self.cfg.input_size,
+            self.cfg.hidden_size,
+            self.cfg.num_layers,
+            self.cfg.bidirectional,
+            self.cfg.dtype,
+        )
+        .map(|r| r.map(|(d_out, d_hn, d_cn)| (gpu_id, out_shape, state_shape, d_out, d_hn, d_cn)))
     }
 
     /// Raw forward pass returning `(output [B, S, H*dirs], h_n [L*dirs, B, H], c_n [L*dirs, B, H])`.

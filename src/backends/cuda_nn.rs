@@ -334,6 +334,7 @@ struct NnPtxFuncs {
     lstm_step_fwd_f32: CuFunction,
     lstm_step_bwd_f32: CuFunction,
     // Persistent full-sequence recurrence kernels (H <= 256, 1 launch for all seq_len steps)
+    transpose_2d_f32: CuFunction,
     rnn_seq_fwd_f32: CuFunction,
     rnn_seq_bwd_f32: CuFunction,
     gru_seq_fwd_f32: CuFunction,
@@ -4375,7 +4376,48 @@ LSB_DONE:
 // ============================================================================
 // Persistent Full-Sequence Recurrence Kernels (H <= 256, 1 launch per unit)
 // gridDim.x = batch, blockDim.x = h
+// All forward kernels read coalesced W_hh_t [H, gates] via ld.global.nc.f32
 // ============================================================================
+
+.visible .entry ochre_transpose_2d_f32(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u64 p_rows,
+    .param .u64 p_cols
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<2>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_rows];
+    ld.param.u64 %rd3, [p_cols];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra TR2D_DONE;
+
+    div.u64 %rd5, %rd1, %rd3;      // r
+    rem.u64 %rd6, %rd1, %rd3;      // c
+    shl.b64 %rd7, %rd1, 2;
+    ld.param.u64 %rd8, [p_src];
+    add.u64 %rd8, %rd8, %rd7;
+    ld.global.nc.f32 %f1, [%rd8];
+
+    mul.lo.u64 %rd9, %rd6, %rd2;
+    add.u64 %rd9, %rd9, %rd5;      // c * rows + r
+    shl.b64 %rd9, %rd9, 2;
+    ld.param.u64 %rd8, [p_dst];
+    add.u64 %rd8, %rd8, %rd9;
+    st.global.f32 [%rd8], %f1;
+TR2D_DONE:
+    ret;
+}
 
 .visible .entry ochre_rnn_seq_fwd_f32(
     .param .u64 p_x_proj,
@@ -4449,11 +4491,10 @@ RQF_NO_H0_SAVE:
     ld.global.f32 %f2, [%rd9];
 RQF_BIAS_DONE:
 
-    // Base pointer for row j of w_hh: &w_hh[j * h]
+    // Coalesced column j of w_hh_t [h, h]: &w_hh_t[0 * h + j], row stride = h * 4 bytes
     ld.param.u64 %rd13, [p_w_hh];
-    mul.lo.u64 %rd14, %rd2, %rd5;
-    shl.b64 %rd14, %rd14, 2;
-    add.u64 %rd13, %rd13, %rd14;
+    add.u64 %rd13, %rd13, %rd11;
+    shl.b64 %rd14, %rd5, 2;
 
     ld.param.u32 %r5, [p_dir];
     mov.u64 %rd15, 0;              // step = 0
@@ -4467,18 +4508,19 @@ RQF_STEP:
     sub.u64 %rd16, %rd16, %rd15;
     selp.u64 %rd16, %rd15, %rd16, %p5;
 
-    // Dot product: sum_k smem_rqf[k] * w_hh[j * h + k]
+    // Coalesced dot product: sum_k smem_rqf[k] * w_hh_t[k * h + j]
     mov.f32 %f3, 0f00000000;
     mov.u64 %rd17, 0;
+    mov.u64 %rd20, %rd13;
 RQF_DOT:
     setp.ge.u64 %p6, %rd17, %rd5;
     @%p6 bra RQF_DOT_END;
     shl.b64 %rd18, %rd17, 2;
     add.u64 %rd19, %rd10, %rd18;
     ld.shared.f32 %f4, [%rd19];
-    add.u64 %rd20, %rd13, %rd18;
-    ld.global.f32 %f5, [%rd20];
+    ld.global.nc.f32 %f5, [%rd20];
     fma.rn.f32 %f3, %f4, %f5, %f3;
+    add.u64 %rd20, %rd20, %rd14;
     add.u64 %rd17, %rd17, 1;
     bra RQF_DOT;
 RQF_DOT_END:
@@ -4776,14 +4818,12 @@ GQF_NO_H0_SAVE:
     add.u64 %rd14, %rd14, %rd9;
     ld.global.f32 %f5, [%rd14];    // bh_n
 
-    // Row base pointers in w_hh [3h, h] for gates r, z, n
+    // Coalesced column pointers in w_hh_t [h, 3h] for gates r, z, n
     ld.param.u64 %rd15, [p_w_hh];
-    mul.lo.u64 %rd16, %rd2, %rd5;
-    shl.b64 %rd16, %rd16, 2;
-    add.u64 %rd15, %rd15, %rd16;   // &w_hh[j * h]
-    mul.lo.u64 %rd17, %rd5, %rd9;  // h * h * 4 bytes
-    add.u64 %rd18, %rd15, %rd17;   // &w_hh[(h + j) * h]
-    add.u64 %rd19, %rd18, %rd17;   // &w_hh[(2h + j) * h]
+    add.u64 %rd15, %rd15, %rd12;   // &w_hh_t[0 * 3h + 0*h + j]
+    mul.lo.u64 %rd17, %rd9, 3;     // 3h * 4 bytes (row stride between k and k+1)
+    add.u64 %rd18, %rd15, %rd9;    // &w_hh_t[0 * 3h + 1*h + j]
+    add.u64 %rd19, %rd18, %rd9;    // &w_hh_t[0 * 3h + 2*h + j]
 
     mov.f32 %f20, 0fC2A00000;      // -80.0
     mov.f32 %f21, 0f42A00000;      // +80.0
@@ -4803,26 +4843,28 @@ GQF_STEP:
     sub.u64 %rd21, %rd21, %rd20;
     selp.u64 %rd21, %rd20, %rd21, %p4; // t
 
-    // Single pass over k = 0..h for 3 gates
+    // Coalesced single pass over k = 0..h for 3 gates using w_hh_t [h, 3h]
     mov.f32 %f6, 0f00000000;       // gh_r
     mov.f32 %f7, 0f00000000;       // gh_z
     mov.f32 %f8, 0f00000000;       // gh_n
     mov.u64 %rd22, 0;
+    mov.u64 %rd16, 0;              // byte offset k * 3h * 4
 GQF_DOT:
     setp.ge.u64 %p5, %rd22, %rd5;
     @%p5 bra GQF_DOT_END;
     shl.b64 %rd23, %rd22, 2;
     add.u64 %rd24, %rd11, %rd23;
     ld.shared.f32 %f9, [%rd24];
-    add.u64 %rd25, %rd15, %rd23;
-    ld.global.f32 %f10, [%rd25];
+    add.u64 %rd25, %rd15, %rd16;
+    ld.global.nc.f32 %f10, [%rd25];
     fma.rn.f32 %f6, %f9, %f10, %f6;
-    add.u64 %rd25, %rd18, %rd23;
-    ld.global.f32 %f10, [%rd25];
+    add.u64 %rd25, %rd18, %rd16;
+    ld.global.nc.f32 %f10, [%rd25];
     fma.rn.f32 %f7, %f9, %f10, %f7;
-    add.u64 %rd25, %rd19, %rd23;
-    ld.global.f32 %f10, [%rd25];
+    add.u64 %rd25, %rd19, %rd16;
+    ld.global.nc.f32 %f10, [%rd25];
     fma.rn.f32 %f8, %f9, %f10, %f8;
+    add.u64 %rd16, %rd16, %rd17;
     add.u64 %rd22, %rd22, 1;
     bra GQF_DOT;
 GQF_DOT_END:
@@ -5201,15 +5243,13 @@ LQF_NO_INIT_SAVE:
     add.u64 %rd14, %rd14, %rd9;
     ld.global.f32 %f6, [%rd14];    // bo
 
-    // Row base pointers in w_hh [4h, h]
+    // Coalesced column pointers in w_hh_t [h, 4h] for gates i, f, g, o
     ld.param.u64 %rd15, [p_w_hh];
-    mul.lo.u64 %rd16, %rd2, %rd5;
-    shl.b64 %rd16, %rd16, 2;
-    add.u64 %rd15, %rd15, %rd16;   // &w_hh[j * h]
-    mul.lo.u64 %rd17, %rd5, %rd9;  // h * h * 4 bytes
-    add.u64 %rd18, %rd15, %rd17;   // &w_hh[(h + j) * h]
-    add.u64 %rd19, %rd18, %rd17;   // &w_hh[(2h + j) * h]
-    add.u64 %rd20, %rd19, %rd17;   // &w_hh[(3h + j) * h]
+    add.u64 %rd15, %rd15, %rd12;   // &w_hh_t[0 * 4h + 0*h + j]
+    shl.b64 %rd17, %rd9, 2;        // 4h * 4 bytes (row stride between k and k+1)
+    add.u64 %rd18, %rd15, %rd9;    // &w_hh_t[0 * 4h + 1*h + j]
+    add.u64 %rd19, %rd18, %rd9;    // &w_hh_t[0 * 4h + 2*h + j]
+    add.u64 %rd20, %rd19, %rd9;    // &w_hh_t[0 * 4h + 3*h + j]
 
     mov.f32 %f20, 0fC2A00000;      // -80.0
     mov.f32 %f21, 0f42A00000;      // +80.0
@@ -5229,30 +5269,32 @@ LQF_STEP:
     sub.u64 %rd22, %rd22, %rd21;
     selp.u64 %rd22, %rd21, %rd22, %p4; // t
 
-    // Single pass over k = 0..h for 4 gates
+    // Coalesced single pass over k = 0..h for 4 gates using w_hh_t [h, 4h]
     mov.f32 %f7, 0f00000000;       // gh_i
     mov.f32 %f8, 0f00000000;       // gh_f
     mov.f32 %f9, 0f00000000;       // gh_g
     mov.f32 %f10, 0f00000000;      // gh_o
     mov.u64 %rd23, 0;
+    mov.u64 %rd16, 0;              // byte offset k * 4h * 4
 LQF_DOT:
     setp.ge.u64 %p5, %rd23, %rd5;
     @%p5 bra LQF_DOT_END;
     shl.b64 %rd24, %rd23, 2;
     add.u64 %rd25, %rd11, %rd24;
     ld.shared.f32 %f11, [%rd25];
-    add.u64 %rd26, %rd15, %rd24;
-    ld.global.f32 %f12, [%rd26];
+    add.u64 %rd26, %rd15, %rd16;
+    ld.global.nc.f32 %f12, [%rd26];
     fma.rn.f32 %f7, %f11, %f12, %f7;
-    add.u64 %rd26, %rd18, %rd24;
-    ld.global.f32 %f12, [%rd26];
+    add.u64 %rd26, %rd18, %rd16;
+    ld.global.nc.f32 %f12, [%rd26];
     fma.rn.f32 %f8, %f11, %f12, %f8;
-    add.u64 %rd26, %rd19, %rd24;
-    ld.global.f32 %f12, [%rd26];
+    add.u64 %rd26, %rd19, %rd16;
+    ld.global.nc.f32 %f12, [%rd26];
     fma.rn.f32 %f9, %f11, %f12, %f9;
-    add.u64 %rd26, %rd20, %rd24;
-    ld.global.f32 %f12, [%rd26];
+    add.u64 %rd26, %rd20, %rd16;
+    ld.global.nc.f32 %f12, [%rd26];
     fma.rn.f32 %f10, %f11, %f12, %f10;
+    add.u64 %rd16, %rd16, %rd17;
     add.u64 %rd23, %rd23, 1;
     bra LQF_DOT;
 LQF_DOT_END:
@@ -7258,6 +7300,7 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         gru_step_bwd_f32: get_fn("ochre_gru_step_bwd_f32")?,
         lstm_step_fwd_f32: get_fn("ochre_lstm_step_fwd_f32")?,
         lstm_step_bwd_f32: get_fn("ochre_lstm_step_bwd_f32")?,
+        transpose_2d_f32: get_fn("ochre_transpose_2d_f32")?,
         rnn_seq_fwd_f32: get_fn("ochre_rnn_seq_fwd_f32")?,
         rnn_seq_bwd_f32: get_fn("ochre_rnn_seq_bwd_f32")?,
         gru_seq_fwd_f32: get_fn("ochre_gru_seq_fwd_f32")?,
@@ -10862,6 +10905,26 @@ impl<'a> CudaVramSession<'a> {
         launch_1d_async(self.rt, func, batch * h, 256, &mut params)
     }
 
+    /// Out-of-place 2D transpose `[rows, cols] -> [cols, rows]` in VRAM for coalesced access.
+    pub fn transpose_2d_f32(
+        &self,
+        mut d_src: CuDevicePtr,
+        mut d_dst: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.transpose_2d_f32;
+        let mut r_u64 = rows as u64;
+        let mut c_u64 = cols as u64;
+        let mut params: [*mut c_void; 4] = [
+            (&mut d_src as *mut CuDevicePtr).cast(),
+            (&mut d_dst as *mut CuDevicePtr).cast(),
+            (&mut r_u64 as *mut u64).cast(),
+            (&mut c_u64 as *mut u64).cast(),
+        ];
+        launch_1d_async(self.rt, func, rows * cols, 256, &mut params)
+    }
+
     /// Persistent full-sequence Elman RNN forward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
     #[allow(clippy::too_many_arguments)]
     pub fn rnn_seq_fwd_dev(
@@ -11687,11 +11750,13 @@ pub fn cuda_rnn_forward(
 
                 if use_persistent {
                     let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    let d_w_hh_t = sess.alloc_f32(h * h)?;
+                    sess.transpose_2d_f32(d_w_hh_ptrs[u], d_w_hh_t.ptr(), h, h)?;
                     if save_cache {
                         let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
                         sess.rnn_seq_fwd_dev(
                             d_x_proj.ptr(),
-                            d_w_hh_ptrs[u],
+                            d_w_hh_t.ptr(),
                             d_b_total_ptrs[u],
                             h0_ptr,
                             d_all_h.ptr(),
@@ -11711,7 +11776,7 @@ pub fn cuda_rnn_forward(
                     } else {
                         sess.rnn_seq_fwd_dev(
                             d_x_proj.ptr(),
-                            d_w_hh_ptrs[u],
+                            d_w_hh_t.ptr(),
                             d_b_total_ptrs[u],
                             h0_ptr,
                             0,
@@ -12179,6 +12244,8 @@ pub fn cuda_gru_forward(
 
                 if use_persistent {
                     let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    let d_w_hh_t = sess.alloc_f32(h3 * h)?;
+                    sess.transpose_2d_f32(d_w_hh_ptrs[u], d_w_hh_t.ptr(), h3, h)?;
                     if save_cache {
                         let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
                         let d_r = sess.alloc_f32(seq_len * bh)?;
@@ -12187,7 +12254,7 @@ pub fn cuda_gru_forward(
                         let d_ghn = sess.alloc_f32(seq_len * bh)?;
                         sess.gru_seq_fwd_dev(
                             d_gi_all.ptr(),
-                            d_w_hh_ptrs[u],
+                            d_w_hh_t.ptr(),
                             d_biases_ptrs[u],
                             h0_ptr,
                             d_all_h.ptr(),
@@ -12213,7 +12280,7 @@ pub fn cuda_gru_forward(
                     } else {
                         sess.gru_seq_fwd_dev(
                             d_gi_all.ptr(),
-                            d_w_hh_ptrs[u],
+                            d_w_hh_t.ptr(),
                             d_biases_ptrs[u],
                             h0_ptr,
                             0,
@@ -12732,6 +12799,8 @@ pub fn cuda_lstm_forward(
                 if use_persistent {
                     let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
                     let c0_ptr = d_c0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    let d_w_hh_t = sess.alloc_f32(h4 * h)?;
+                    sess.transpose_2d_f32(d_w_hh_ptrs[u], d_w_hh_t.ptr(), h4, h)?;
                     if save_cache {
                         let d_all_h = sess.alloc_f32((seq_len + 1) * bh)?;
                         let d_all_c = sess.alloc_f32((seq_len + 1) * bh)?;
@@ -12742,7 +12811,7 @@ pub fn cuda_lstm_forward(
                         let d_tc = sess.alloc_f32(seq_len * bh)?;
                         sess.lstm_seq_fwd_dev(
                             d_gi_all.ptr(),
-                            d_w_hh_ptrs[u],
+                            d_w_hh_t.ptr(),
                             d_b_total_ptrs[u],
                             h0_ptr,
                             c0_ptr,
@@ -12774,7 +12843,7 @@ pub fn cuda_lstm_forward(
                     } else {
                         sess.lstm_seq_fwd_dev(
                             d_gi_all.ptr(),
-                            d_w_hh_ptrs[u],
+                            d_w_hh_t.ptr(),
                             d_b_total_ptrs[u],
                             h0_ptr,
                             c0_ptr,
@@ -13420,10 +13489,12 @@ fn seq_train_unit_fwd_dev(
     if h > 0 && h <= SEQ_PERSISTENT_MAX_H {
         let h0_ptr = d_h0.map_or(0, |b| b.ptr_offset_f32(u * bh));
         let c0_ptr = d_c0.map_or(0, |b| b.ptr_offset_f32(u * bh));
+        let d_w_hh_t = sess.alloc_f32(gates * h)?;
+        sess.transpose_2d_f32(d_w_hh, d_w_hh_t.ptr(), gates, h)?;
         match kind {
             SeqCellKind::Rnn { is_relu } => sess.rnn_seq_fwd_dev(
                 d_gi_all,
-                d_w_hh,
+                d_w_hh_t.ptr(),
                 unit.d_b_packed.ptr(),
                 h0_ptr,
                 unit.d_all_h.ptr(),
@@ -13441,7 +13512,7 @@ fn seq_train_unit_fwd_dev(
             )?,
             SeqCellKind::Gru => sess.gru_seq_fwd_dev(
                 d_gi_all,
-                d_w_hh,
+                d_w_hh_t.ptr(),
                 unit.d_b_packed.ptr(),
                 h0_ptr,
                 unit.d_all_h.ptr(),
@@ -13465,7 +13536,7 @@ fn seq_train_unit_fwd_dev(
                 })?;
                 sess.lstm_seq_fwd_dev(
                     d_gi_all,
-                    d_w_hh,
+                    d_w_hh_t.ptr(),
                     unit.d_b_packed.ptr(),
                     h0_ptr,
                     c0_ptr,
@@ -14154,6 +14225,367 @@ fn cuda_seq_train_steps_inner(
     })
 }
 
+/// Downloads `len` `f32` elements from a VRAM-resident `CudaDeviceBuf` on `gpu_id`.
+pub fn cuda_download_buf_f32(
+    gpu_id: usize,
+    buf: &CudaDeviceBuf,
+    len: usize,
+) -> OchreResult<Vec<f32>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    with_vram_session(gpu_id, |sess| {
+        let mut out = vec![0.0f32; len];
+        sess.dtoh_f32(&mut out, buf)?;
+        Ok(out)
+    })
+    .ok_or_else(|| {
+        OchreError::DeviceError(format!(
+            "CUDA device {gpu_id} unavailable while downloading VRAM tensor (´；ω；`)"
+        ))
+    })?
+}
+
+/// Uploads an `f32` slice once into a VRAM-resident `CudaDeviceBuf` on `gpu_id`.
+pub fn cuda_upload_buf_f32(gpu_id: usize, src: &[f32]) -> Option<OchreResult<CudaDeviceBuf>> {
+    with_vram_session(gpu_id, |sess| sess.upload_f32(src))
+}
+
+/// 100% VRAM-resident inference-only sequence forward pass (RNN / GRU / LSTM) returning
+/// device buffers `(d_out, d_hn, Option<d_cn>)` after `cuCtxSynchronize()` with zero DtoH copy.
+#[allow(clippy::too_many_arguments)]
+fn cuda_seq_forward_vram_inner(
+    gpu_id: usize,
+    kind: SeqCellKind,
+    x: &[f32],
+    x_vram: Option<&CudaDeviceBuf>,
+    h0: Option<&[f32]>,
+    c0: Option<&[f32]>,
+    weight_ih: &[&[f32]],
+    weight_hh: &[&[f32]],
+    bias_ih: &[Option<&[f32]>],
+    bias_hh: &[Option<&[f32]>],
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+    dtype: DType,
+) -> Option<OchreResult<(CudaDeviceBuf, CudaDeviceBuf, Option<CudaDeviceBuf>)>> {
+    let dirs = if bidirectional { 2 } else { 1 };
+    let units = num_layers * dirs;
+    let h = hidden_size;
+    let gates = kind.gate_mult() * h;
+    let bh = batch * h;
+    if h == 0 || h > SEQ_PERSISTENT_MAX_H {
+        return None;
+    }
+
+    with_vram_session(gpu_id, |sess| {
+        if x_vram.is_none() && x.len() != batch * seq_len * input_size {
+            return Err(OchreError::InvalidParameter(
+                "CUDA sequence VRAM input length mismatch ( >_< )".to_string(),
+            ));
+        }
+        let mut d_w_ih = Vec::with_capacity(units);
+        let mut d_w_hh = Vec::with_capacity(units);
+        let mut d_b = Vec::with_capacity(units);
+        let mut has_bias_any = Vec::with_capacity(units);
+        for u in 0..units {
+            d_w_ih.push(sess.upload_cached_f32(weight_ih[u])?);
+            d_w_hh.push(sess.upload_cached_f32(weight_hh[u])?);
+            let hb = bias_ih[u].is_some() || bias_hh[u].is_some();
+            has_bias_any.push(hb);
+            let mut packed = vec![0.0f32; kind.packed_bias_elems(h)];
+            match kind {
+                SeqCellKind::Gru => {
+                    if let Some(v) = bias_ih[u] {
+                        for j in 0..h {
+                            packed[j] += v[j];
+                            packed[h + j] += v[h + j];
+                            packed[2 * h + j] = v[2 * h + j];
+                        }
+                    }
+                    if let Some(v) = bias_hh[u] {
+                        for j in 0..h {
+                            packed[j] += v[j];
+                            packed[h + j] += v[h + j];
+                            packed[3 * h + j] = v[2 * h + j];
+                        }
+                    }
+                }
+                SeqCellKind::Rnn { .. } | SeqCellKind::Lstm => {
+                    if let Some(v) = bias_ih[u] {
+                        for (d, &s) in packed.iter_mut().zip(v.iter()) {
+                            *d += s;
+                        }
+                    }
+                    if let Some(v) = bias_hh[u] {
+                        for (d, &s) in packed.iter_mut().zip(v.iter()) {
+                            *d += s;
+                        }
+                    }
+                }
+            }
+            d_b.push(sess.upload_cached_f32(&packed)?);
+        }
+
+        let x_in_ptr = match x_vram {
+            Some(buf) => buf.ptr(),
+            None => sess.upload_cached_f32(x)?,
+        };
+        let d_h0 = match h0 {
+            Some(hi) => Some(sess.upload_f32(hi)?),
+            None => None,
+        };
+        let d_c0 = match c0 {
+            Some(ci) => Some(sess.upload_f32(ci)?),
+            None => None,
+        };
+        let d_hn = sess.alloc_f32(units * bh)?;
+        let d_cn = if kind == SeqCellKind::Lstm {
+            Some(sess.alloc_f32(units * bh)?)
+        } else {
+            None
+        };
+        let d_gi_all = sess.alloc_f32(batch * seq_len * gates)?;
+        let d_w_hh_t = sess.alloc_f32(gates * h)?;
+
+        let mut cur_buf: Option<CudaDeviceBuf> = None;
+        for layer in 0..num_layers {
+            let in_dim = if layer == 0 { input_size } else { h * dirs };
+            let out_dim = h * dirs;
+            let in_ptr = cur_buf.as_ref().map_or(x_in_ptr, CudaDeviceBuf::ptr);
+            let d_layer_out = sess.alloc_f32(batch * seq_len * out_dim)?;
+            for dir in 0..dirs {
+                let u = layer * dirs + dir;
+                sess.sgemm_dev(
+                    batch * seq_len,
+                    gates,
+                    in_dim,
+                    in_ptr,
+                    d_w_ih[u],
+                    d_gi_all.ptr(),
+                    false,
+                    true,
+                    1.0,
+                    0.0,
+                    dtype,
+                )?;
+                sess.transpose_2d_f32(d_w_hh[u], d_w_hh_t.ptr(), gates, h)?;
+                let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                let c0_ptr = d_c0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                match kind {
+                    SeqCellKind::Rnn { is_relu } => sess.rnn_seq_fwd_dev(
+                        d_gi_all.ptr(),
+                        d_w_hh_t.ptr(),
+                        d_b[u],
+                        h0_ptr,
+                        0,
+                        d_hn.ptr_offset_f32(u * bh),
+                        d_layer_out.ptr(),
+                        batch,
+                        seq_len,
+                        h,
+                        out_dim,
+                        dir * h,
+                        dir,
+                        is_relu,
+                        has_bias_any[u],
+                        false,
+                    )?,
+                    SeqCellKind::Gru => sess.gru_seq_fwd_dev(
+                        d_gi_all.ptr(),
+                        d_w_hh_t.ptr(),
+                        d_b[u],
+                        h0_ptr,
+                        0,
+                        d_hn.ptr_offset_f32(u * bh),
+                        d_layer_out.ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        batch,
+                        seq_len,
+                        h,
+                        out_dim,
+                        dir * h,
+                        dir,
+                        false,
+                    )?,
+                    SeqCellKind::Lstm => {
+                        let cn_ptr = d_cn.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                        sess.lstm_seq_fwd_dev(
+                            d_gi_all.ptr(),
+                            d_w_hh_t.ptr(),
+                            d_b[u],
+                            h0_ptr,
+                            c0_ptr,
+                            0,
+                            0,
+                            d_hn.ptr_offset_f32(u * bh),
+                            cn_ptr,
+                            d_layer_out.ptr(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            batch,
+                            seq_len,
+                            h,
+                            out_dim,
+                            dir * h,
+                            dir,
+                            false,
+                        )?;
+                    }
+                }
+            }
+            cur_buf = Some(d_layer_out);
+        }
+        sess.sync()?;
+        let d_out = cur_buf.ok_or_else(|| {
+            OchreError::InvalidParameter("num_layers must be >= 1 ( >_< )".to_string())
+        })?;
+        Ok((d_out, d_hn, d_cn))
+    })
+}
+
+/// VRAM-resident inference-only Elman RNN forward pass returning `(d_out, d_hn)`.
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_rnn_forward_vram(
+    gpu_id: usize,
+    x: &[f32],
+    x_vram: Option<&CudaDeviceBuf>,
+    h0: Option<&[f32]>,
+    weight_ih: &[&[f32]],
+    weight_hh: &[&[f32]],
+    bias_ih: &[Option<&[f32]>],
+    bias_hh: &[Option<&[f32]>],
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+    is_relu: bool,
+    dtype: DType,
+) -> Option<OchreResult<(CudaDeviceBuf, CudaDeviceBuf)>> {
+    cuda_seq_forward_vram_inner(
+        gpu_id,
+        SeqCellKind::Rnn { is_relu },
+        x,
+        x_vram,
+        h0,
+        None,
+        weight_ih,
+        weight_hh,
+        bias_ih,
+        bias_hh,
+        batch,
+        seq_len,
+        input_size,
+        hidden_size,
+        num_layers,
+        bidirectional,
+        dtype,
+    )
+    .map(|r| r.map(|(o, h, _)| (o, h)))
+}
+
+/// VRAM-resident inference-only GRU forward pass returning `(d_out, d_hn)`.
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_gru_forward_vram(
+    gpu_id: usize,
+    x: &[f32],
+    x_vram: Option<&CudaDeviceBuf>,
+    h0: Option<&[f32]>,
+    weight_ih: &[&[f32]],
+    weight_hh: &[&[f32]],
+    bias_ih: &[Option<&[f32]>],
+    bias_hh: &[Option<&[f32]>],
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+    dtype: DType,
+) -> Option<OchreResult<(CudaDeviceBuf, CudaDeviceBuf)>> {
+    cuda_seq_forward_vram_inner(
+        gpu_id,
+        SeqCellKind::Gru,
+        x,
+        x_vram,
+        h0,
+        None,
+        weight_ih,
+        weight_hh,
+        bias_ih,
+        bias_hh,
+        batch,
+        seq_len,
+        input_size,
+        hidden_size,
+        num_layers,
+        bidirectional,
+        dtype,
+    )
+    .map(|r| r.map(|(o, h, _)| (o, h)))
+}
+
+/// VRAM-resident inference-only LSTM forward pass returning `(d_out, d_hn, d_cn)`.
+#[allow(clippy::too_many_arguments)]
+pub fn cuda_lstm_forward_vram(
+    gpu_id: usize,
+    x: &[f32],
+    x_vram: Option<&CudaDeviceBuf>,
+    h0: Option<&[f32]>,
+    c0: Option<&[f32]>,
+    weight_ih: &[&[f32]],
+    weight_hh: &[&[f32]],
+    bias_ih: &[Option<&[f32]>],
+    bias_hh: &[Option<&[f32]>],
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+    dtype: DType,
+) -> Option<OchreResult<(CudaDeviceBuf, CudaDeviceBuf, CudaDeviceBuf)>> {
+    cuda_seq_forward_vram_inner(
+        gpu_id,
+        SeqCellKind::Lstm,
+        x,
+        x_vram,
+        h0,
+        c0,
+        weight_ih,
+        weight_hh,
+        bias_ih,
+        bias_hh,
+        batch,
+        seq_len,
+        input_size,
+        hidden_size,
+        num_layers,
+        bidirectional,
+        dtype,
+    )
+    .map(|r| {
+        r.and_then(|(o, h, c_opt)| {
+            let c = c_opt.ok_or_else(|| {
+                OchreError::DeviceError("Missing LSTM cn VRAM buffer ( >_< )".to_string())
+            })?;
+            Ok((o, h, c))
+        })
+    })
+}
+
 /// 100% VRAM-resident multi-step AdamW + MSE training loop for Elman `RNN`.
 /// Uploads inputs and weights once, runs all `steps` in VRAM (downloading only 1 scalar MSE loss
 /// per step), and downloads updated weights back to host slices once at the end.
@@ -14367,6 +14799,7 @@ mod tests {
             "ochre_gru_step_bwd_f32",
             "ochre_lstm_step_fwd_f32",
             "ochre_lstm_step_bwd_f32",
+            "ochre_transpose_2d_f32",
             "ochre_rnn_seq_fwd_f32",
             "ochre_rnn_seq_bwd_f32",
             "ochre_gru_seq_fwd_f32",

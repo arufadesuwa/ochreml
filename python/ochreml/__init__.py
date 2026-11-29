@@ -107,7 +107,7 @@ from .linear_model import (
     SGDRegressor,
 )
 
-__version__ = "0.3.6b5"
+__version__ = "0.3.6b6"
 __all__ = [
     "nn",
     "LinearRegression",
