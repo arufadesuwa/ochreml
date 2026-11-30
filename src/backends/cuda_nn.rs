@@ -358,24 +358,18 @@ const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 128;
 const VRAM_WEIGHT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const SEQ_PERSISTENT_MAX_H: usize = 256;
 
-/// Selects the largest divisor `b_tile` in `{4, 2, 1}` of `batch` such that `h * b_tile <= 1024`.
-/// Grouping up to 4 batch items into a 2D CTA `(h, b_tile, 1)` shares `W_hh` L1 cache lines across
-/// all `b_tile` samples on the same SM (4x less L2 traffic and 4x higher SM warp occupancy).
+/// 1D persistent CTA tiling (`b_tile = 1`) maximizes active SM count (`grid = batch` CTAs)
+/// for small `W_hh` (`<= 64 KB`, e.g. `RNN` up to `h = 128`).
 #[inline]
-fn seq_b_tile(batch: usize, h: usize) -> usize {
-    let max_tile = (1024 / h.max(1)).clamp(1, 4);
-    if max_tile >= 4 && batch.is_multiple_of(4) {
-        4
-    } else if max_tile >= 2 && batch.is_multiple_of(2) {
-        2
-    } else {
-        1
-    }
+fn seq_b_tile(_batch: usize, _h: usize) -> usize {
+    1
 }
 
-/// Persistent 2D-tiled `(h, b_tile, 1)` PTX is fastest when `W_hh` (`gate_mult * h * h * 4` bytes)
-/// fits within `64 KB * b_tile` (covering `RNN`, `GRU`, and `LSTM` up to `h = 128` at `b_tile = 4`)
-/// or when `batch <= 4`. Larger `W_hh` falls back to per-step cuBLAS `sgemm_dev`.
+/// Persistent single-CTA-per-batch PTX is fastest when `W_hh` (`gate_mult * h * h * 4` bytes)
+/// fits in SM L1/Tex cache (`<= 64 KB`, e.g. `RNN` up to `h = 128` or small `GRU`/`LSTM` with
+/// `h <= 64`) or when `batch <= 4`. For larger `W_hh` (`> 64 KB`, e.g. `GRU`/`LSTM` at
+/// `h >= 96, batch >= 8`), per-step cuBLAS `sgemm_dev` (accelerated by CUDA Graph replay in
+/// multi-step training) reuses `W_hh` across the full batch with 32x less L2 traffic.
 #[inline]
 fn use_persistent_seq(gate_mult: usize, batch: usize, h: usize) -> bool {
     if h == 0 || h > SEQ_PERSISTENT_MAX_H {
@@ -385,8 +379,58 @@ fn use_persistent_seq(gate_mult: usize, batch: usize, h: usize) -> bool {
         .saturating_mul(h)
         .saturating_mul(h)
         .saturating_mul(4);
-    let b_tile = seq_b_tile(batch, h);
-    w_hh_bytes <= 65_536usize.saturating_mul(b_tile) || batch <= 4
+    w_hh_bytes <= 65_536 || batch <= 4
+}
+
+type CuStream = *mut c_void;
+type CuGraph = *mut c_void;
+type CuGraphExec = *mut c_void;
+
+const CU_STREAM_NON_BLOCKING: u32 = 1;
+const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: u32 = 1;
+
+type FnCublasSetStream = unsafe extern "C" fn(CublasHandle, CuStream) -> i32;
+type FnCuStreamCreate = unsafe extern "C" fn(*mut CuStream, u32) -> i32;
+type FnCuStreamDestroy = unsafe extern "C" fn(CuStream) -> i32;
+type FnCuStreamBeginCapture = unsafe extern "C" fn(CuStream, u32) -> i32;
+type FnCuStreamEndCapture = unsafe extern "C" fn(CuStream, *mut CuGraph) -> i32;
+type FnCuGraphInstantiateWithFlags = unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> i32;
+type FnCuGraphInstantiateV2 =
+    unsafe extern "C" fn(*mut CuGraphExec, CuGraph, *mut c_void, *mut c_char, usize) -> i32;
+type FnCuGraphLaunch = unsafe extern "C" fn(CuGraphExec, CuStream) -> i32;
+type FnCuGraphExecDestroy = unsafe extern "C" fn(CuGraphExec) -> i32;
+type FnCuGraphDestroy = unsafe extern "C" fn(CuGraph) -> i32;
+
+#[derive(Clone, Copy)]
+struct CudaGraphApi {
+    cublas_set_stream: FnCublasSetStream,
+    cu_stream_create: FnCuStreamCreate,
+    cu_stream_destroy: FnCuStreamDestroy,
+    cu_stream_begin_capture: FnCuStreamBeginCapture,
+    cu_stream_end_capture: FnCuStreamEndCapture,
+    cu_graph_instantiate_with_flags: Option<FnCuGraphInstantiateWithFlags>,
+    cu_graph_instantiate_v2: Option<FnCuGraphInstantiateV2>,
+    cu_graph_launch: FnCuGraphLaunch,
+    cu_graph_exec_destroy: FnCuGraphExecDestroy,
+    cu_graph_destroy: FnCuGraphDestroy,
+}
+
+/// Safe RAII handle around an instantiated CUDA Graph (`CUgraphExec`).
+pub struct CudaCapturedGraph {
+    exec: CuGraphExec,
+    destroy: FnCuGraphExecDestroy,
+}
+
+impl Drop for CudaCapturedGraph {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            // SAFETY: Destroys a valid instantiated `CUgraphExec` handle owned by this wrapper.
+            unsafe {
+                let _ = (self.destroy)(self.exec);
+            }
+            self.exec = std::ptr::null_mut();
+        }
+    }
 }
 
 struct CudaNnCtxState {
@@ -397,6 +441,8 @@ struct CudaNnCtxState {
     weight_cache: HashMap<(usize, u64, u64), CudaDeviceBuf>,
     weight_cache_bytes: usize,
     ptx: Option<NnPtxFuncs>,
+    capture_stream: CuStream,
+    cu_stream_destroy: Option<FnCuStreamDestroy>,
 }
 
 // SAFETY: Serialized via per-context Mutex inside CudaNnRuntime.
@@ -406,6 +452,16 @@ unsafe impl Sync for CudaNnCtxState {}
 
 impl Drop for CudaNnCtxState {
     fn drop(&mut self) {
+        if !self.capture_stream.is_null()
+            && let Some(destroy_stream) = self.cu_stream_destroy
+        {
+            // SAFETY: Bind context and destroy owned non-blocking capture stream on teardown.
+            unsafe {
+                let _ = (self.workspace.cu_ctx_set_current)(self.workspace.ctx);
+                let _ = destroy_stream(self.capture_stream);
+            }
+            self.capture_stream = std::ptr::null_mut();
+        }
         if !self.handle.is_null() {
             // SAFETY: Bind context and destroy cuBLAS handle on teardown.
             unsafe {
@@ -428,6 +484,7 @@ struct CudaNnRuntime {
     cu_module_get_function: FnCuModuleGetFunction,
     cu_launch_kernel: FnCuLaunchKernel,
     cu_ctx_synchronize: FnCuCtxSynchronize,
+    graph_api: Option<CudaGraphApi>,
     contexts: Mutex<HashMap<usize, Box<Mutex<CudaNnCtxState>>>>,
 }
 
@@ -7342,6 +7399,65 @@ fn init_nn_runtime() -> Option<CudaNnRuntime> {
             .get::<FnCuCtxSynchronize>(b"cuCtxSynchronize\0")
             .ok()?;
 
+        let graph_api = (|| -> Option<CudaGraphApi> {
+            let cublas_set_stream = *cublas_lib
+                .get::<FnCublasSetStream>(b"cublasSetStream_v2\0")
+                .ok()?;
+            let cu_stream_create = *driver
+                ._cuda_lib
+                .get::<FnCuStreamCreate>(b"cuStreamCreate\0")
+                .ok()?;
+            let cu_stream_destroy = *driver
+                ._cuda_lib
+                .get::<FnCuStreamDestroy>(b"cuStreamDestroy_v2\0")
+                .ok()?;
+            let cu_stream_begin_capture = *driver
+                ._cuda_lib
+                .get::<FnCuStreamBeginCapture>(b"cuStreamBeginCapture_v2\0")
+                .ok()?;
+            let cu_stream_end_capture = *driver
+                ._cuda_lib
+                .get::<FnCuStreamEndCapture>(b"cuStreamEndCapture\0")
+                .ok()?;
+            let cu_graph_instantiate_with_flags = driver
+                ._cuda_lib
+                .get::<FnCuGraphInstantiateWithFlags>(b"cuGraphInstantiateWithFlags\0")
+                .ok()
+                .map(|s| *s);
+            let cu_graph_instantiate_v2 = driver
+                ._cuda_lib
+                .get::<FnCuGraphInstantiateV2>(b"cuGraphInstantiate_v2\0")
+                .ok()
+                .map(|s| *s);
+            if cu_graph_instantiate_with_flags.is_none() && cu_graph_instantiate_v2.is_none() {
+                return None;
+            }
+            let cu_graph_launch = *driver
+                ._cuda_lib
+                .get::<FnCuGraphLaunch>(b"cuGraphLaunch\0")
+                .ok()?;
+            let cu_graph_exec_destroy = *driver
+                ._cuda_lib
+                .get::<FnCuGraphExecDestroy>(b"cuGraphExecDestroy\0")
+                .ok()?;
+            let cu_graph_destroy = *driver
+                ._cuda_lib
+                .get::<FnCuGraphDestroy>(b"cuGraphDestroy\0")
+                .ok()?;
+            Some(CudaGraphApi {
+                cublas_set_stream,
+                cu_stream_create,
+                cu_stream_destroy,
+                cu_stream_begin_capture,
+                cu_stream_end_capture,
+                cu_graph_instantiate_with_flags,
+                cu_graph_instantiate_v2,
+                cu_graph_launch,
+                cu_graph_exec_destroy,
+                cu_graph_destroy,
+            })
+        })();
+
         Some(CudaNnRuntime {
             _cublas_lib: cublas_lib,
             cublas_create,
@@ -7353,6 +7469,7 @@ fn init_nn_runtime() -> Option<CudaNnRuntime> {
             cu_module_get_function,
             cu_launch_kernel,
             cu_ctx_synchronize,
+            graph_api,
             contexts: Mutex::new(HashMap::new()),
         })
     }
@@ -7490,6 +7607,8 @@ fn get_nn_ctx_mutex(
             weight_cache: HashMap::new(),
             weight_cache_bytes: 0,
             ptx,
+            capture_stream: std::ptr::null_mut(),
+            cu_stream_destroy: rt.graph_api.map(|g| g.cu_stream_destroy),
         };
         e.insert(Box::new(Mutex::new(state)));
     }
@@ -8692,6 +8811,25 @@ pub struct CudaVramSession<'a> {
     bf16_gemm_ex_ok: bool,
 }
 
+thread_local! {
+    static ACTIVE_CAPTURE_STREAM: std::cell::Cell<CuStream> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+struct StreamBindGuard {
+    handle: CublasHandle,
+    cublas_set_stream: FnCublasSetStream,
+}
+
+impl Drop for StreamBindGuard {
+    fn drop(&mut self) {
+        ACTIVE_CAPTURE_STREAM.with(|c| c.set(std::ptr::null_mut()));
+        // SAFETY: Restores cuBLAS handle back to the default stream (null) after graph capture.
+        unsafe {
+            let _ = (self.cublas_set_stream)(self.handle, std::ptr::null_mut());
+        }
+    }
+}
+
 fn launch_grid_async(
     rt: &CudaNnRuntime,
     func: CuFunction,
@@ -8702,6 +8840,7 @@ fn launch_grid_async(
     if grid_x == 0 || block_x == 0 {
         return Ok(());
     }
+    let stream = ACTIVE_CAPTURE_STREAM.with(std::cell::Cell::get);
     // SAFETY: Caller supplies kernel parameters matching `func`'s PTX signature on the bound context.
     let rc = unsafe {
         (rt.cu_launch_kernel)(
@@ -8713,7 +8852,7 @@ fn launch_grid_async(
             1,
             1,
             0,
-            std::ptr::null_mut(),
+            stream,
             params.as_mut_ptr(),
             std::ptr::null_mut(),
         )
@@ -8738,6 +8877,7 @@ fn launch_seq_2d_async(
     }
     let b_tile = seq_b_tile(batch, h);
     let grid_x = (batch / b_tile) as u32;
+    let stream = ACTIVE_CAPTURE_STREAM.with(std::cell::Cell::get);
     // SAFETY: Caller supplies kernel parameters matching `func`'s PTX signature on the bound context.
     let rc = unsafe {
         (rt.cu_launch_kernel)(
@@ -8749,7 +8889,7 @@ fn launch_seq_2d_async(
             b_tile as u32,
             1,
             0,
-            std::ptr::null_mut(),
+            stream,
             params.as_mut_ptr(),
             std::ptr::null_mut(),
         )
@@ -8960,6 +9100,99 @@ impl<'a> CudaVramSession<'a> {
         if rc != CUDA_SUCCESS {
             return Err(OchreError::DeviceError(format!(
                 "CUDA cuCtxSynchronize failed with code {rc} ( >_< )"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Captures all cuBLAS + PTX kernel launches inside `f` into an instantiated CUDA Graph.
+    /// Returns `None` if CUDA Graph APIs are unavailable or capture fails (caller falls back
+    /// cleanly to normal stream execution).
+    pub fn capture_graph(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> OchreResult<()>,
+    ) -> Option<CudaCapturedGraph> {
+        let api = self.rt.graph_api?;
+        if self.state.capture_stream.is_null() {
+            let mut stream: CuStream = std::ptr::null_mut();
+            // SAFETY: Creates a non-blocking stream on the bound context for graph capture.
+            let rc = unsafe { (api.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING) };
+            if rc != CUDA_SUCCESS || stream.is_null() {
+                return None;
+            }
+            self.state.capture_stream = stream;
+        }
+        let stream = self.state.capture_stream;
+        // SAFETY: Binds cuBLAS to `stream` and begins thread-local stream capture.
+        let blas_rc = unsafe { (api.cublas_set_stream)(self.state.handle, stream) };
+        if blas_rc != CUBLAS_STATUS_SUCCESS {
+            return None;
+        }
+        let _guard = StreamBindGuard {
+            handle: self.state.handle,
+            cublas_set_stream: api.cublas_set_stream,
+        };
+        ACTIVE_CAPTURE_STREAM.with(|c| c.set(stream));
+        // SAFETY: `stream` is a valid non-blocking CUDA stream owned by this context.
+        let begin_rc =
+            unsafe { (api.cu_stream_begin_capture)(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) };
+        if begin_rc != CUDA_SUCCESS {
+            return None;
+        }
+        let body_res = f(self);
+        let mut graph: CuGraph = std::ptr::null_mut();
+        // SAFETY: Always terminates capture started above on `stream`.
+        let end_rc = unsafe { (api.cu_stream_end_capture)(stream, &mut graph) };
+        drop(_guard);
+        if body_res.is_err() || end_rc != CUDA_SUCCESS || graph.is_null() {
+            if !graph.is_null() {
+                // SAFETY: Releases partial graph on capture error.
+                unsafe {
+                    let _ = (api.cu_graph_destroy)(graph);
+                }
+            }
+            return None;
+        }
+        let mut exec: CuGraphExec = std::ptr::null_mut();
+        // SAFETY: Instantiates valid `graph` into executable `exec` handle.
+        let inst_rc = unsafe {
+            if let Some(inst_flags) = api.cu_graph_instantiate_with_flags {
+                inst_flags(&mut exec, graph, 0)
+            } else if let Some(inst_v2) = api.cu_graph_instantiate_v2 {
+                inst_v2(
+                    &mut exec,
+                    graph,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } else {
+                -1
+            }
+        };
+        // SAFETY: Destroys template `graph` now that `exec` has been instantiated.
+        unsafe {
+            let _ = (api.cu_graph_destroy)(graph);
+        }
+        if inst_rc != CUDA_SUCCESS || exec.is_null() {
+            return None;
+        }
+        Some(CudaCapturedGraph {
+            exec,
+            destroy: api.cu_graph_exec_destroy,
+        })
+    }
+
+    /// Replays a previously captured `CudaCapturedGraph` asynchronously on the default stream.
+    pub fn launch_graph(&self, graph: &CudaCapturedGraph) -> OchreResult<()> {
+        let api = self.rt.graph_api.ok_or_else(|| {
+            OchreError::DeviceError("CUDA Graph API unavailable ( >_< )".to_string())
+        })?;
+        // SAFETY: Replays valid instantiated `CUgraphExec` on default stream (null).
+        let rc = unsafe { (api.cu_graph_launch)(graph.exec, std::ptr::null_mut()) };
+        if rc != CUDA_SUCCESS {
+            return Err(OchreError::DeviceError(format!(
+                "CUDA cuGraphLaunch failed with code {rc} ( >_< )"
             )));
         }
         Ok(())
@@ -14252,7 +14485,9 @@ fn cuda_seq_train_steps_inner(
         };
 
         // 3. Run all training steps 100% asynchronously in VRAM (zero per-step host sync stalls).
-        for step in 0..steps {
+        // For non-persistent cuBLAS sequence paths (`GRU`/`LSTM` at large `H`), capture forward
+        // and backward passes into CUDA Graphs so all `steps` replay 96+ kernels in 1 launch each.
+        let run_fwd = |sess: &mut CudaVramSession<'_>| -> OchreResult<()> {
             for unit in &unit_states {
                 pack_seq_unit_bias_dev(
                     sess,
@@ -14263,7 +14498,6 @@ fn cuda_seq_train_steps_inner(
                     unit.d_b_packed.ptr(),
                 )?;
             }
-
             for layer in 0..num_layers {
                 let in_dim = if layer == 0 { input_size } else { out_dim };
                 let x_ptr = if layer == 0 {
@@ -14300,17 +14534,10 @@ fn cuda_seq_train_steps_inner(
                     )?;
                 }
             }
+            Ok(())
+        };
 
-            sess.mse_grad_dev_f32(
-                d_output.ptr(),
-                d_target.ptr(),
-                d_doutput.ptr(),
-                d_sq.ptr(),
-                d_step_losses.ptr_offset_f32(step),
-                rows,
-                out_dim,
-            )?;
-
+        let run_bwd = |sess: &mut CudaVramSession<'_>| -> OchreResult<()> {
             let mut cur_out_ptr = d_doutput.ptr();
             for layer in (0..num_layers).rev() {
                 let in_dim = if layer == 0 { input_size } else { out_dim };
@@ -14360,6 +14587,43 @@ fn cuda_seq_train_steps_inner(
                 if let Some(next_in) = layer_in_ptr {
                     cur_out_ptr = next_in;
                 }
+            }
+            Ok(())
+        };
+
+        let use_graph = !use_persistent_seq(kind.gate_mult(), batch, h) && steps >= 2;
+        let fwd_graph = if use_graph {
+            sess.capture_graph(|s| run_fwd(s))
+        } else {
+            None
+        };
+        let bwd_graph = if use_graph {
+            sess.capture_graph(|s| run_bwd(s))
+        } else {
+            None
+        };
+
+        for step in 0..steps {
+            if let Some(ref g) = fwd_graph {
+                sess.launch_graph(g)?;
+            } else {
+                run_fwd(sess)?;
+            }
+
+            sess.mse_grad_dev_f32(
+                d_output.ptr(),
+                d_target.ptr(),
+                d_doutput.ptr(),
+                d_sq.ptr(),
+                d_step_losses.ptr_offset_f32(step),
+                rows,
+                out_dim,
+            )?;
+
+            if let Some(ref g) = bwd_graph {
+                sess.launch_graph(g)?;
+            } else {
+                run_bwd(sess)?;
             }
 
             if let Some(max_norm) = grad_clip
