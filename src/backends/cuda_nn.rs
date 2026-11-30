@@ -9043,6 +9043,39 @@ impl<'a> CudaVramSession<'a> {
         Ok(ptr)
     }
 
+    /// Returns a cached VRAM buffer holding `transpose(src)` (`[cols, rows]`) keyed by `src`'s
+    /// content hash (salted to avoid colliding with the untransposed `src` entry), computing
+    /// `transpose_2d_f32` on GPU only on cache miss.
+    pub fn upload_cached_transposed_f32(
+        &mut self,
+        src: &[f32],
+        d_src: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+    ) -> OchreResult<CuDevicePtr> {
+        if src.is_empty() {
+            return Ok(0);
+        }
+        let (len, h1, h2) = hash_f32_slice(src);
+        let key = (len, h1 ^ 0x5452_414E_5350_4F53, h2.rotate_left(13));
+        if let Some(buf) = self.state.weight_cache.get(&key) {
+            return Ok(buf.ptr());
+        }
+        let bytes = src.len().saturating_mul(4);
+        if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
+            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+        {
+            self.state.weight_cache.clear();
+            self.state.weight_cache_bytes = 0;
+        }
+        let buf = self.alloc_f32(src.len())?;
+        self.transpose_2d_f32(d_src, buf.ptr(), rows, cols)?;
+        let ptr = buf.ptr();
+        self.state.weight_cache.insert(key, buf);
+        self.state.weight_cache_bytes = self.state.weight_cache_bytes.saturating_add(bytes);
+        Ok(ptr)
+    }
+
     /// Inserts an already-resident VRAM buffer into the content-addressed weight cache
     /// keyed by `host_slice`, avoiding a cold `cuMemcpyHtoD` on the next inference call.
     pub fn cache_existing_buf_f32(&mut self, host_slice: &[f32], buf: CudaDeviceBuf) {
@@ -14404,7 +14437,7 @@ fn cuda_seq_train_steps_inner(
             let len = slice.len();
             param_lens.push(len);
             d_params.push(sess.upload_f32(slice)?);
-            d_grads.push(sess.alloc_zeros_f32(len)?);
+            d_grads.push(sess.alloc_f32(len)?);
             d_opt_m.push(sess.alloc_zeros_f32(len)?);
             d_opt_v.push(sess.alloc_zeros_f32(len)?);
             Ok(idx)
@@ -14591,7 +14624,8 @@ fn cuda_seq_train_steps_inner(
             Ok(())
         };
 
-        let use_graph = !use_persistent_seq(kind.gate_mult(), batch, h) && steps >= 2;
+        // Only amortize CUDA Graph capture/instantiation overhead (~10-14 ms) when `steps >= 16`.
+        let use_graph = !use_persistent_seq(kind.gate_mult(), batch, h) && steps >= 16;
         let fwd_graph = if use_graph {
             sess.capture_graph(|s| run_fwd(s))
         } else {
@@ -14728,6 +14762,11 @@ fn cuda_seq_train_steps_inner(
                     }
                 }
                 let _ = sess.upload_cached_f32(&packed);
+                if use_persistent_seq(kind.gate_mult(), batch, h)
+                    && let Ok(w_hh_ptr) = sess.upload_cached_f32(weight_hh[u])
+                {
+                    let _ = sess.upload_cached_transposed_f32(weight_hh[u], w_hh_ptr, gates, h);
+                }
             }
         }
 
@@ -14801,11 +14840,21 @@ fn cuda_seq_forward_vram_inner(
         }
         let mut d_w_ih = Vec::with_capacity(units);
         let mut d_w_hh = Vec::with_capacity(units);
+        let mut d_w_hh_t = Vec::with_capacity(units);
         let mut d_b = Vec::with_capacity(units);
         let mut has_bias_any = Vec::with_capacity(units);
         for u in 0..units {
             d_w_ih.push(sess.upload_cached_f32(weight_ih[u])?);
-            d_w_hh.push(sess.upload_cached_f32(weight_hh[u])?);
+            let w_hh_ptr = sess.upload_cached_f32(weight_hh[u])?;
+            d_w_hh.push(w_hh_ptr);
+            if use_persistent {
+                d_w_hh_t.push(sess.upload_cached_transposed_f32(
+                    weight_hh[u],
+                    w_hh_ptr,
+                    gates,
+                    h,
+                )?);
+            }
             let hb = bias_ih[u].is_some() || bias_hh[u].is_some();
             has_bias_any.push(hb);
             let mut packed = vec![0.0f32; kind.packed_bias_elems(h)];
@@ -14861,11 +14910,6 @@ fn cuda_seq_forward_vram_inner(
             None
         };
         let d_gi_all = sess.alloc_f32(batch * seq_len * gates)?;
-        let d_w_hh_t = if use_persistent {
-            Some(sess.alloc_f32(gates * h)?)
-        } else {
-            None
-        };
         let d_gh = if !use_persistent {
             Some(sess.alloc_f32(batch * gates)?)
         } else {
@@ -14913,14 +14957,14 @@ fn cuda_seq_forward_vram_inner(
                     0.0,
                     dtype,
                 )?;
-                if use_persistent && let Some(ref w_hh_t) = d_w_hh_t {
-                    sess.transpose_2d_f32(d_w_hh[u], w_hh_t.ptr(), gates, h)?;
+                if use_persistent {
+                    let w_hh_t_ptr = d_w_hh_t[u];
                     let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
                     let c0_ptr = d_c0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
                     match kind {
                         SeqCellKind::Rnn { is_relu } => sess.rnn_seq_fwd_dev(
                             d_gi_all.ptr(),
-                            w_hh_t.ptr(),
+                            w_hh_t_ptr,
                             d_b[u],
                             h0_ptr,
                             0,
@@ -14938,7 +14982,7 @@ fn cuda_seq_forward_vram_inner(
                         )?,
                         SeqCellKind::Gru => sess.gru_seq_fwd_dev(
                             d_gi_all.ptr(),
-                            w_hh_t.ptr(),
+                            w_hh_t_ptr,
                             d_b[u],
                             h0_ptr,
                             0,
@@ -14960,7 +15004,7 @@ fn cuda_seq_forward_vram_inner(
                             let cn_ptr = d_cn.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
                             sess.lstm_seq_fwd_dev(
                                 d_gi_all.ptr(),
-                                w_hh_t.ptr(),
+                                w_hh_t_ptr,
                                 d_b[u],
                                 h0_ptr,
                                 c0_ptr,
