@@ -358,11 +358,24 @@ const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 128;
 const VRAM_WEIGHT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const SEQ_PERSISTENT_MAX_H: usize = 256;
 
-/// Persistent single-CTA-per-batch PTX is fastest when `W_hh` (`gate_mult * h * h * 4` bytes)
-/// fits in SM L1/Tex cache (`<= 64 KB`, e.g. `RNN` up to `h=128` or small `GRU`/`LSTM` with
-/// `h <= 64`) or when `batch <= 4`. For larger `W_hh` (`> 64 KB`, e.g. `GRU`/`LSTM` at
-/// `h >= 96, batch >= 8`), per-step cuBLAS `sgemm_dev` reuses `W_hh` across the full batch
-/// (up to 32x less L2 traffic).
+/// Selects the largest divisor `b_tile` in `{4, 2, 1}` of `batch` such that `h * b_tile <= 1024`.
+/// Grouping up to 4 batch items into a 2D CTA `(h, b_tile, 1)` shares `W_hh` L1 cache lines across
+/// all `b_tile` samples on the same SM (4x less L2 traffic and 4x higher SM warp occupancy).
+#[inline]
+fn seq_b_tile(batch: usize, h: usize) -> usize {
+    let max_tile = (1024 / h.max(1)).clamp(1, 4);
+    if max_tile >= 4 && batch.is_multiple_of(4) {
+        4
+    } else if max_tile >= 2 && batch.is_multiple_of(2) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Persistent 2D-tiled `(h, b_tile, 1)` PTX is fastest when `W_hh` (`gate_mult * h * h * 4` bytes)
+/// fits within `64 KB * b_tile` (covering `RNN`, `GRU`, and `LSTM` up to `h = 128` at `b_tile = 4`)
+/// or when `batch <= 4`. Larger `W_hh` falls back to per-step cuBLAS `sgemm_dev`.
 #[inline]
 fn use_persistent_seq(gate_mult: usize, batch: usize, h: usize) -> bool {
     if h == 0 || h > SEQ_PERSISTENT_MAX_H {
@@ -372,7 +385,8 @@ fn use_persistent_seq(gate_mult: usize, batch: usize, h: usize) -> bool {
         .saturating_mul(h)
         .saturating_mul(h)
         .saturating_mul(4);
-    w_hh_bytes <= 65_536 || batch <= 4
+    let b_tile = seq_b_tile(batch, h);
+    w_hh_bytes <= 65_536usize.saturating_mul(b_tile) || batch <= 4
 }
 
 struct CudaNnCtxState {
@@ -4455,13 +4469,16 @@ TR2D_DONE:
     .param .u32 p_save_cache
 )
 {
-    .shared .f32 smem_rqf[256];
+    .shared .f32 smem_rqf[1024];
     .reg .pred %p<7>;
-    .reg .b32 %r<6>;
+    .reg .b32 %r<8>;
     .reg .b64 %rd<22>;
     .reg .f32 %f<16>;
 
-    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r6, %ntid.y;
+    mov.u32 %r7, %tid.y;
+    mad.lo.u32 %r1, %r1, %r6, %r7; // b = ctaid.x * ntid.y + tid.y
     mov.u32 %r2, %tid.x;           // j
     cvt.u64.u32 %rd1, %r1;         // b
     cvt.u64.u32 %rd2, %r2;         // j
@@ -4484,7 +4501,11 @@ TR2D_DONE:
     add.u64 %rd9, %rd9, %rd8;
     ld.global.f32 %f1, [%rd9];
 RQF_H0_SET:
+    cvt.u64.u32 %rd11, %r7;
+    mul.lo.u64 %rd11, %rd11, %rd5;
+    shl.b64 %rd11, %rd11, 2;
     mov.u64 %rd10, smem_rqf;
+    add.u64 %rd10, %rd10, %rd11;
     shl.b64 %rd11, %rd2, 2;
     add.u64 %rd12, %rd10, %rd11;
     st.shared.f32 [%rd12], %f1;
@@ -4629,13 +4650,16 @@ RQF_DONE:
     .param .u32 p_nonlin
 )
 {
-    .shared .f32 smem_rqb[256];
+    .shared .f32 smem_rqb[1024];
     .reg .pred %p<6>;
-    .reg .b32 %r<5>;
+    .reg .b32 %r<8>;
     .reg .b64 %rd<22>;
     .reg .f32 %f<10>;
 
-    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r6, %ntid.y;
+    mov.u32 %r7, %tid.y;
+    mad.lo.u32 %r1, %r1, %r6, %r7; // b = ctaid.x * ntid.y + tid.y
     mov.u32 %r2, %tid.x;           // j
     cvt.u64.u32 %rd1, %r1;
     cvt.u64.u32 %rd2, %r2;
@@ -4649,7 +4673,11 @@ RQF_DONE:
     mul.lo.u64 %rd7, %rd1, %rd5;
     add.u64 %rd7, %rd7, %rd2;      // idx = b * h + j
     shl.b64 %rd8, %rd7, 2;
+    cvt.u64.u32 %rd11, %r7;
+    mul.lo.u64 %rd11, %rd11, %rd5;
+    shl.b64 %rd11, %rd11, 2;
     mov.u64 %rd10, smem_rqb;
+    add.u64 %rd10, %rd10, %rd11;
     shl.b64 %rd11, %rd2, 2;
     add.u64 %rd12, %rd10, %rd11;
 
@@ -4781,13 +4809,16 @@ RQB_DONE:
     .param .u32 p_save_cache
 )
 {
-    .shared .f32 smem_gqf[256];
+    .shared .f32 smem_gqf[1024];
     .reg .pred %p<6>;
-    .reg .b32 %r<5>;
+    .reg .b32 %r<8>;
     .reg .b64 %rd<26>;
     .reg .f32 %f<32>;
 
-    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r6, %ntid.y;
+    mov.u32 %r7, %tid.y;
+    mad.lo.u32 %r1, %r1, %r6, %r7; // b = ctaid.x * ntid.y + tid.y
     mov.u32 %r2, %tid.x;           // j
     cvt.u64.u32 %rd1, %r1;
     cvt.u64.u32 %rd2, %r2;
@@ -4810,7 +4841,11 @@ RQB_DONE:
     add.u64 %rd10, %rd10, %rd8;
     ld.global.f32 %f1, [%rd10];
 GQF_H0_SET:
+    cvt.u64.u32 %rd12, %r7;
+    mul.lo.u64 %rd12, %rd12, %rd5;
+    shl.b64 %rd12, %rd12, 2;
     mov.u64 %rd11, smem_gqf;
+    add.u64 %rd11, %rd11, %rd12;
     shl.b64 %rd12, %rd2, 2;
     add.u64 %rd13, %rd11, %rd12;
     st.shared.f32 [%rd13], %f1;
@@ -5011,13 +5046,16 @@ GQF_DONE:
     .param .u32 p_dir
 )
 {
-    .shared .f32 smem_gqb[768];
+    .shared .f32 smem_gqb[3072];
     .reg .pred %p<5>;
-    .reg .b32 %r<4>;
+    .reg .b32 %r<8>;
     .reg .b64 %rd<28>;
     .reg .f32 %f<30>;
 
-    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r6, %ntid.y;
+    mov.u32 %r7, %tid.y;
+    mad.lo.u32 %r1, %r1, %r6, %r7; // b = ctaid.x * ntid.y + tid.y
     mov.u32 %r2, %tid.x;           // j
     cvt.u64.u32 %rd1, %r1;
     cvt.u64.u32 %rd2, %r2;
@@ -5033,7 +5071,11 @@ GQF_DONE:
     shl.b64 %rd8, %rd7, 2;
     shl.b64 %rd9, %rd5, 2;         // h_bytes
     mul.lo.u64 %rd10, %rd5, 3;     // h3 = 3 * h
+    cvt.u64.u32 %rd12, %r7;
+    mul.lo.u64 %rd12, %rd12, %rd10;
+    shl.b64 %rd12, %rd12, 2;
     mov.u64 %rd11, smem_gqb;
+    add.u64 %rd11, %rd11, %rd12;   // &smem_gqb[tid.y * 3h]
     shl.b64 %rd12, %rd2, 2;
     add.u64 %rd13, %rd11, %rd12;   // &smem[j]
 
@@ -5227,13 +5269,16 @@ GQB_DONE:
     .param .u32 p_save_cache
 )
 {
-    .shared .f32 smem_lqf[256];
+    .shared .f32 smem_lqf[1024];
     .reg .pred %p<6>;
-    .reg .b32 %r<5>;
+    .reg .b32 %r<8>;
     .reg .b64 %rd<28>;
     .reg .f32 %f<34>;
 
-    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r6, %ntid.y;
+    mov.u32 %r7, %tid.y;
+    mad.lo.u32 %r1, %r1, %r6, %r7; // b = ctaid.x * ntid.y + tid.y
     mov.u32 %r2, %tid.x;           // j
     cvt.u64.u32 %rd1, %r1;
     cvt.u64.u32 %rd2, %r2;
@@ -5263,7 +5308,11 @@ LQF_H0_SET:
     add.u64 %rd10, %rd10, %rd8;
     ld.global.f32 %f2, [%rd10];
 LQF_C0_SET:
+    cvt.u64.u32 %rd12, %r7;
+    mul.lo.u64 %rd12, %rd12, %rd5;
+    shl.b64 %rd12, %rd12, 2;
     mov.u64 %rd11, smem_lqf;
+    add.u64 %rd11, %rd11, %rd12;
     shl.b64 %rd12, %rd2, 2;
     add.u64 %rd13, %rd11, %rd12;
     st.shared.f32 [%rd13], %f1;
@@ -5506,13 +5555,16 @@ LQF_DONE:
     .param .u32 p_dir
 )
 {
-    .shared .f32 smem_lqb[1024];
+    .shared .f32 smem_lqb[4096];
     .reg .pred %p<6>;
-    .reg .b32 %r<4>;
+    .reg .b32 %r<8>;
     .reg .b64 %rd<28>;
     .reg .f32 %f<30>;
 
-    mov.u32 %r1, %ctaid.x;         // b
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r6, %ntid.y;
+    mov.u32 %r7, %tid.y;
+    mad.lo.u32 %r1, %r1, %r6, %r7; // b = ctaid.x * ntid.y + tid.y
     mov.u32 %r2, %tid.x;           // j
     cvt.u64.u32 %rd1, %r1;
     cvt.u64.u32 %rd2, %r2;
@@ -5528,7 +5580,11 @@ LQF_DONE:
     shl.b64 %rd8, %rd7, 2;
     shl.b64 %rd9, %rd5, 2;         // h_bytes
     shl.b64 %rd10, %rd5, 2;        // h4 = 4 * h elements
+    cvt.u64.u32 %rd12, %r7;
+    mul.lo.u64 %rd12, %rd12, %rd10;
+    shl.b64 %rd12, %rd12, 2;
     mov.u64 %rd11, smem_lqb;
+    add.u64 %rd11, %rd11, %rd12;   // &smem_lqb[tid.y * 4h]
     shl.b64 %rd12, %rd2, 2;
     add.u64 %rd13, %rd11, %rd12;   // &smem[j]
 
@@ -8670,6 +8726,42 @@ fn launch_grid_async(
     Ok(())
 }
 
+fn launch_seq_2d_async(
+    rt: &CudaNnRuntime,
+    func: CuFunction,
+    batch: usize,
+    h: usize,
+    params: &mut [*mut c_void],
+) -> OchreResult<()> {
+    if batch == 0 || h == 0 {
+        return Ok(());
+    }
+    let b_tile = seq_b_tile(batch, h);
+    let grid_x = (batch / b_tile) as u32;
+    // SAFETY: Caller supplies kernel parameters matching `func`'s PTX signature on the bound context.
+    let rc = unsafe {
+        (rt.cu_launch_kernel)(
+            func,
+            grid_x,
+            1,
+            1,
+            h as u32,
+            b_tile as u32,
+            1,
+            0,
+            std::ptr::null_mut(),
+            params.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != CUDA_SUCCESS {
+        return Err(OchreError::DeviceError(format!(
+            "CUDA cuLaunchKernel (2D seq) failed with code {rc} ( >_< )"
+        )));
+    }
+    Ok(())
+}
+
 fn launch_1d_async(
     rt: &CudaNnRuntime,
     func: CuFunction,
@@ -11074,7 +11166,7 @@ impl<'a> CudaVramSession<'a> {
             (&mut hb_u32 as *mut u32).cast(),
             (&mut sc_u32 as *mut u32).cast(),
         ];
-        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+        launch_seq_2d_async(self.rt, func, batch, h, &mut params)
     }
 
     /// Persistent full-sequence Elman RNN backward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
@@ -11118,7 +11210,7 @@ impl<'a> CudaVramSession<'a> {
             (&mut dir_u32 as *mut u32).cast(),
             (&mut nonlin_u32 as *mut u32).cast(),
         ];
-        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+        launch_seq_2d_async(self.rt, func, batch, h, &mut params)
     }
 
     /// Persistent full-sequence GRU forward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
@@ -11172,7 +11264,7 @@ impl<'a> CudaVramSession<'a> {
             (&mut dir_u32 as *mut u32).cast(),
             (&mut sc_u32 as *mut u32).cast(),
         ];
-        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+        launch_seq_2d_async(self.rt, func, batch, h, &mut params)
     }
 
     /// Persistent full-sequence GRU backward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
@@ -11221,7 +11313,7 @@ impl<'a> CudaVramSession<'a> {
             (&mut doff_u64 as *mut u64).cast(),
             (&mut dir_u32 as *mut u32).cast(),
         ];
-        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+        launch_seq_2d_async(self.rt, func, batch, h, &mut params)
     }
 
     /// Persistent full-sequence LSTM forward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
@@ -11283,7 +11375,7 @@ impl<'a> CudaVramSession<'a> {
             (&mut dir_u32 as *mut u32).cast(),
             (&mut sc_u32 as *mut u32).cast(),
         ];
-        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+        launch_seq_2d_async(self.rt, func, batch, h, &mut params)
     }
 
     /// Persistent full-sequence LSTM backward kernel (`H <= 256`, 1 launch for all `seq_len` steps).
@@ -11336,21 +11428,28 @@ impl<'a> CudaVramSession<'a> {
             (&mut doff_u64 as *mut u64).cast(),
             (&mut dir_u32 as *mut u32).cast(),
         ];
-        launch_grid_async(self.rt, func, batch as u32, h as u32, &mut params)
+        launch_seq_2d_async(self.rt, func, batch, h, &mut params)
     }
 }
 
-/// Fast dual-64-bit content hash over an `f32` slice for VRAM weight caching.
+/// Fast dual-64-bit content hash over an `f32` slice for VRAM weight caching (4 floats/iter).
 #[inline]
 fn hash_f32_slice(src: &[f32]) -> (usize, u64, u64) {
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x9e3779b97f4a7c15;
-    for &v in src {
+    let (chunks, rem) = src.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        let w0 = (a.to_bits() as u64) | ((b.to_bits() as u64) << 32);
+        let w1 = (c.to_bits() as u64) | ((d.to_bits() as u64) << 32);
+        h1 = (h1 ^ w0).wrapping_mul(0x100000001b3);
+        h2 = (h2 ^ w1).wrapping_mul(0x94d049bb133111eb);
+        h1 = h1.rotate_left(23);
+        h2 = h2.rotate_left(29);
+    }
+    for &v in rem {
         let bits = v.to_bits() as u64;
-        h1 ^= bits;
-        h1 = h1.wrapping_mul(0x100000001b3);
+        h1 = (h1 ^ bits).wrapping_mul(0x100000001b3);
         h2 = h2.wrapping_add(bits.wrapping_mul(0xbf58476d1ce4e5b9));
-        h2 = h2.rotate_left(27).wrapping_mul(0x94d049bb133111eb);
     }
     (src.len(), h1, h2)
 }
