@@ -40,6 +40,121 @@ fn with_tls_scratch<R>(
     })
 }
 
+/// Specialized branch-free `im2col` for `3x3, stride=1, padding=1, dilation=1` into `[in_c * 9, h * w]`.
+fn im2col_3x3_s1_p1_chw(x_sample: &[f32], in_c: usize, h: usize, w: usize, col: &mut [f32]) {
+    let plane = h * w;
+    for ic in 0..in_c {
+        let x_c = &x_sample[ic * plane..(ic + 1) * plane];
+        let base_row = ic * 9;
+        for ky in 0..3usize {
+            for kx in 0..3usize {
+                let col_row = &mut col
+                    [(base_row + ky * 3 + kx) * plane..(base_row + ky * 3 + kx + 1) * plane];
+                let (oh_start, oh_end) = match ky {
+                    0 => {
+                        col_row[..w].fill(0.0);
+                        (1, h)
+                    }
+                    1 => (0, h),
+                    _ => {
+                        col_row[(h - 1) * w..plane].fill(0.0);
+                        (0, h - 1)
+                    }
+                };
+                if kx == 1 {
+                    let iy_start = oh_start + ky - 1;
+                    let len = (oh_end - oh_start) * w;
+                    if len > 0 {
+                        col_row[oh_start * w..oh_end * w]
+                            .copy_from_slice(&x_c[iy_start * w..iy_start * w + len]);
+                    }
+                } else if kx == 0 {
+                    for oh in oh_start..oh_end {
+                        let iy = oh + ky - 1;
+                        let dst = &mut col_row[oh * w..(oh + 1) * w];
+                        let src = &x_c[iy * w..(iy + 1) * w];
+                        dst[0] = 0.0;
+                        if w > 1 {
+                            dst[1..w].copy_from_slice(&src[0..w - 1]);
+                        }
+                    }
+                } else {
+                    for oh in oh_start..oh_end {
+                        let iy = oh + ky - 1;
+                        let dst = &mut col_row[oh * w..(oh + 1) * w];
+                        let src = &x_c[iy * w..(iy + 1) * w];
+                        if w > 1 {
+                            dst[0..w - 1].copy_from_slice(&src[1..w]);
+                        }
+                        dst[w - 1] = 0.0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Specialized single-write-pass `col2im` for `3x3, stride=1, padding=1, dilation=1`
+/// writing `[in_c, h, w]` directly without pre-zeroing `dx_sample` (9x less write traffic).
+fn col2im_3x3_s1_p1_chw(dcol: &[f32], in_c: usize, h: usize, w: usize, dx_sample: &mut [f32]) {
+    let plane = h * w;
+    for ic in 0..in_c {
+        let dx_c = &mut dx_sample[ic * plane..(ic + 1) * plane];
+        let base_row = ic * 9;
+        let r = |k: usize| &dcol[(base_row + k) * plane..(base_row + k + 1) * plane];
+        let (r0, r1, r2) = (r(0), r(1), r(2));
+        let (r3, r4, r5) = (r(3), r(4), r(5));
+        let (r6, r7, r8) = (r(6), r(7), r(8));
+
+        for iy in 0..h {
+            let dst = &mut dx_c[iy * w..(iy + 1) * w];
+            // Center tap (ky=1, kx=1): overwrites `dst` directly (no zero-fill needed).
+            let off_mid = iy * w;
+            dst.copy_from_slice(&r4[off_mid..off_mid + w]);
+            if w > 1 {
+                let s3 = &r3[off_mid + 1..off_mid + w];
+                for (d, &s) in dst[0..w - 1].iter_mut().zip(s3.iter()) {
+                    *d += s;
+                }
+                let s5 = &r5[off_mid..off_mid + w - 1];
+                for (d, &s) in dst[1..w].iter_mut().zip(s5.iter()) {
+                    *d += s;
+                }
+            }
+            // ky=0 contributes from oh = iy + 1.
+            if iy + 1 < h {
+                let off_dn = (iy + 1) * w;
+                for (d, &s) in dst.iter_mut().zip(&r1[off_dn..off_dn + w]) {
+                    *d += s;
+                }
+                if w > 1 {
+                    for (d, &s) in dst[0..w - 1].iter_mut().zip(&r0[off_dn + 1..off_dn + w]) {
+                        *d += s;
+                    }
+                    for (d, &s) in dst[1..w].iter_mut().zip(&r2[off_dn..off_dn + w - 1]) {
+                        *d += s;
+                    }
+                }
+            }
+            // ky=2 contributes from oh = iy - 1.
+            if iy > 0 {
+                let off_up = (iy - 1) * w;
+                for (d, &s) in dst.iter_mut().zip(&r7[off_up..off_up + w]) {
+                    *d += s;
+                }
+                if w > 1 {
+                    for (d, &s) in dst[0..w - 1].iter_mut().zip(&r6[off_up + 1..off_up + w]) {
+                        *d += s;
+                    }
+                    for (d, &s) in dst[1..w].iter_mut().zip(&r8[off_up..off_up + w - 1]) {
+                        *d += s;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Per-sample `im2col` writing `[in_c * kh * kw, out_h * out_w]` layout directly into `col`.
 #[allow(clippy::too_many_arguments)]
 fn im2col_sample_chw(
@@ -56,6 +171,19 @@ fn im2col_sample_chw(
     out_w: usize,
     col: &mut [f32],
 ) {
+    if kh == 3
+        && kw == 3
+        && stride == (1, 1)
+        && padding == (1, 1)
+        && dilation == (1, 1)
+        && in_h == out_h
+        && in_w == out_w
+        && in_h > 0
+        && in_w > 0
+    {
+        im2col_3x3_s1_p1_chw(x_sample, in_c, in_h, in_w, col);
+        return;
+    }
     let in_plane = in_h * in_w;
     let spatial_out = out_h * out_w;
     let (sh, sw) = stride;
@@ -146,6 +274,19 @@ fn col2im_sample_chw(
     out_w: usize,
     dx_sample: &mut [f32],
 ) {
+    if kh == 3
+        && kw == 3
+        && stride == (1, 1)
+        && padding == (1, 1)
+        && dilation == (1, 1)
+        && in_h == out_h
+        && in_w == out_w
+        && in_h > 0
+        && in_w > 0
+    {
+        col2im_3x3_s1_p1_chw(dcol, in_c, in_h, in_w, dx_sample);
+        return;
+    }
     let in_plane = in_h * in_w;
     let spatial_out = out_h * out_w;
     let (sh, sw) = stride;
@@ -1078,120 +1219,6 @@ impl Conv2d {
     }
 }
 
-#[inline]
-fn dot_contiguous_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let (a4, a_rem) = a.as_chunks::<4>();
-    let (b4, b_rem) = b.as_chunks::<4>();
-    for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in a4.iter().zip(b4.iter()) {
-        s0 += a0 * b0;
-        s1 += a1 * b1;
-        s2 += a2 * b2;
-        s3 += a3 * b3;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    for (&av, &bv) in a_rem.iter().zip(b_rem.iter()) {
-        sum += av * bv;
-    }
-    sum
-}
-
-#[inline]
-fn axpy_contiguous_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
-    if alpha == 0.0 {
-        return;
-    }
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d += alpha * s;
-    }
-}
-
-/// Zero-`im2col` direct 3x3 (`stride=1, padding=1, dilation=1`) weight gradient accumulation
-/// for one sample: keeps `x_g` and `dy_g` L1-resident with contiguous SIMD row dot products.
-#[allow(clippy::too_many_arguments)]
-fn conv2d_3x3_s1_p1_dw_sample(
-    x_g: &[f32],
-    dy_g: &[f32],
-    in_per_g: usize,
-    out_per_g: usize,
-    h: usize,
-    w: usize,
-    dw_g: &mut [f32],
-) {
-    let plane = h * w;
-    let patch_per_g = in_per_g * 9;
-    for oc in 0..out_per_g {
-        let dy_oc = &dy_g[oc * plane..(oc + 1) * plane];
-        let dw_oc = &mut dw_g[oc * patch_per_g..(oc + 1) * patch_per_g];
-        for ic in 0..in_per_g {
-            let x_ic = &x_g[ic * plane..(ic + 1) * plane];
-            let dw_pair = &mut dw_oc[ic * 9..(ic + 1) * 9];
-            let mut acc = [0.0f32; 9];
-            for y in 0..h {
-                let dy_row = &dy_oc[y * w..(y + 1) * w];
-                for ky in 0..3usize {
-                    let iy = y as isize + ky as isize - 1;
-                    if iy < 0 || iy >= h as isize {
-                        continue;
-                    }
-                    let x_row = &x_ic[(iy as usize) * w..(iy as usize + 1) * w];
-                    let base = ky * 3;
-                    if w > 1 {
-                        acc[base] += dot_contiguous_f32(&dy_row[1..w], &x_row[0..w - 1]);
-                        acc[base + 2] += dot_contiguous_f32(&dy_row[0..w - 1], &x_row[1..w]);
-                    }
-                    acc[base + 1] += dot_contiguous_f32(dy_row, x_row);
-                }
-            }
-            for (d, &a) in dw_pair.iter_mut().zip(acc.iter()) {
-                *d += a;
-            }
-        }
-    }
-}
-
-/// Zero-`col2im` direct 3x3 (`stride=1, padding=1, dilation=1`) input gradient for one sample.
-#[allow(clippy::too_many_arguments)]
-fn conv2d_3x3_s1_p1_dx_sample(
-    dy_g: &[f32],
-    w_g: &[f32],
-    in_per_g: usize,
-    out_per_g: usize,
-    h: usize,
-    w: usize,
-    dx_g: &mut [f32],
-) {
-    let plane = h * w;
-    let patch_per_g = in_per_g * 9;
-    dx_g[..in_per_g * plane].fill(0.0);
-    for ic in 0..in_per_g {
-        let dx_ic = &mut dx_g[ic * plane..(ic + 1) * plane];
-        for oc in 0..out_per_g {
-            let dy_oc = &dy_g[oc * plane..(oc + 1) * plane];
-            let w_pair = &w_g[oc * patch_per_g + ic * 9..oc * patch_per_g + (ic + 1) * 9];
-            for y in 0..h {
-                let dy_row = &dy_oc[y * w..(y + 1) * w];
-                for ky in 0..3usize {
-                    let iy = y as isize + ky as isize - 1;
-                    if iy < 0 || iy >= h as isize {
-                        continue;
-                    }
-                    let dx_row = &mut dx_ic[(iy as usize) * w..(iy as usize + 1) * w];
-                    let base = ky * 3;
-                    if w > 1 {
-                        axpy_contiguous_f32(&mut dx_row[0..w - 1], &dy_row[1..w], w_pair[base]);
-                        axpy_contiguous_f32(&mut dx_row[1..w], &dy_row[0..w - 1], w_pair[base + 2]);
-                    }
-                    axpy_contiguous_f32(dx_row, dy_row, w_pair[base + 1]);
-                }
-            }
-        }
-    }
-}
-
 /// Fast CPU backward pass for `Conv2d`: writes directly into caller-provided `dx`, `dw`, `db`
 /// slices with zero `dx` allocation and pre-packed `w_g^T` for `dx` across batches.
 #[allow(clippy::too_many_arguments)]
@@ -1228,10 +1255,6 @@ fn conv2d_backward_cpu_into(
     let db_len = if need_db { out_c } else { 0 };
     let is_1x1_unit =
         kh == 1 && kw == 1 && stride == (1, 1) && padding == (0, 0) && dilation == (1, 1);
-    let is_3x3_s1_p1 =
-        kh == 3 && kw == 3 && stride == (1, 1) && padding == (1, 1) && dilation == (1, 1);
-    let use_direct_3x3_dw = is_3x3_s1_p1 && out_per_g <= 64 && in_per_g <= 64;
-    let use_direct_3x3_dx = is_3x3_s1_p1 && out_per_g <= 32 && in_per_g <= 32;
 
     let total_flops = batch
         .saturating_mul(out_c)
@@ -1240,7 +1263,7 @@ fn conv2d_backward_cpu_into(
     let use_par_batch =
         batch >= 2 && total_flops >= CONV_PAR_FLOPS_THRESHOLD && rayon::current_num_threads() > 1;
 
-    let packed_wt: Option<Vec<PackedA>> = if need_dx && batch >= 2 && !use_direct_3x3_dx {
+    let packed_wt: Option<Vec<PackedA>> = if need_dx && batch >= 2 {
         let mut pw = Vec::with_capacity(groups);
         for g in 0..groups {
             let w_off = g * out_per_g * patch_per_g;
@@ -1311,8 +1334,6 @@ fn conv2d_backward_cpu_into(
                             1.0,
                         )?;
                     }
-                } else if use_direct_3x3_dw {
-                    conv2d_3x3_s1_p1_dw_sample(x_g, dy_g, in_per_g, out_per_g, in_h, in_w, dw_g);
                 } else {
                     with_tls_scratch(&IM2COL_SCRATCH, patch_per_g * spatial_out, |col_n| {
                         im2col_sample_chw(
@@ -1381,8 +1402,6 @@ fn conv2d_backward_cpu_into(
                             0.0,
                         )?;
                     }
-                } else if use_direct_3x3_dx {
-                    conv2d_3x3_s1_p1_dx_sample(dy_g, w_g, in_per_g, out_per_g, in_h, in_w, dx_g);
                 } else {
                     with_tls_scratch(&DCOL_SCRATCH, patch_per_g * spatial_out, |dcol_n| {
                         if let Some(ref pw) = packed_wt {
@@ -2304,9 +2323,59 @@ impl MaxPool2d {
                 "MaxPool2d::backward_raw dy and argmax length mismatch ( >_< )".to_string(),
             ));
         }
+        if matches!(device, DeviceType::Cpu) {
+            dx.fill(0.0);
+            for (&g, &idx) in dy.iter().zip(argmax.iter()) {
+                if idx < dx.len() {
+                    dx[idx] += g;
+                }
+            }
+            return Ok(());
+        }
         let res = get_backend(device).max_pool2d_bwd_f32(dy, argmax, dx.len());
         dx.copy_from_slice(&res);
         Ok(())
+    }
+
+    /// Zero-alloc parallel NCHW backward pass scattering `dy` directly into `dx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_raw_nchw(
+        &self,
+        dy: &[f32],
+        argmax: &[usize],
+        bc_total: usize,
+        in_plane: usize,
+        out_plane: usize,
+        dx: &mut [f32],
+        device: &DeviceType,
+    ) -> OchreResult<()> {
+        if dy.len() != argmax.len() {
+            return Err(OchreError::InvalidParameter(
+                "MaxPool2d::backward_raw dy and argmax length mismatch ( >_< )".to_string(),
+            ));
+        }
+        if matches!(device, DeviceType::Cpu)
+            && dx.len() == bc_total * in_plane
+            && dy.len() == bc_total * out_plane
+            && dx.len() >= PAR_ELEMS_THRESHOLD
+            && bc_total >= 2
+        {
+            dx.par_chunks_mut(in_plane)
+                .enumerate()
+                .for_each(|(bc, dx_p)| {
+                    dx_p.fill(0.0);
+                    let base_in = bc * in_plane;
+                    let dy_p = &dy[bc * out_plane..(bc + 1) * out_plane];
+                    let arg_p = &argmax[bc * out_plane..(bc + 1) * out_plane];
+                    for (&g, &idx) in dy_p.iter().zip(arg_p.iter()) {
+                        if idx >= base_in && idx < base_in + in_plane {
+                            dx_p[idx - base_in] += g;
+                        }
+                    }
+                });
+            return Ok(());
+        }
+        self.backward_raw(dy, argmax, dx, device)
     }
 
     /// Autograd-compatible forward pass on an NCHW `Tensor`.

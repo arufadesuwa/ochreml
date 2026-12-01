@@ -15846,26 +15846,30 @@ fn cuda_seq_forward_vram_inner(
         }
 
         // Tier 1: Optional dynamic cuDNN VRAM-resident inference (warm weightSpace cache).
-        if let Some(cudnn_res) = crate::backends::cudnn::try_cudnn_seq_forward_vram(
-            sess,
-            gpu_id,
-            kind,
-            x,
-            x_vram,
-            h0,
-            c0,
-            weight_ih,
-            weight_hh,
-            bias_ih,
-            bias_hh,
-            batch,
-            seq_len,
-            input_size,
-            hidden_size,
-            num_layers,
-            bidirectional,
-            dtype,
-        ) {
+        // Skip cuDNN when single-CTA persistent PTX is active (Elman RNN H <= 128), which already
+        // warmed the session weight/transpose cache during `train_steps` and runs in ~0.25 ms.
+        if !use_persistent
+            && let Some(cudnn_res) = crate::backends::cudnn::try_cudnn_seq_forward_vram(
+                sess,
+                gpu_id,
+                kind,
+                x,
+                x_vram,
+                h0,
+                c0,
+                weight_ih,
+                weight_hh,
+                bias_ih,
+                bias_hh,
+                batch,
+                seq_len,
+                input_size,
+                hidden_size,
+                num_layers,
+                bidirectional,
+                dtype,
+            )
+        {
             return cudnn_res;
         }
 

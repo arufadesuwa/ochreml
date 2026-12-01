@@ -37,13 +37,27 @@ const CUDNN_LINEAR_INPUT: i32 = 0;
 const CUDNN_RNN_DATA_LAYOUT_BATCH_MAJOR_UNPACKED: i32 = 2;
 const CUDNN_FWD_MODE_INFERENCE: i32 = 0;
 const CUDNN_FWD_MODE_TRAINING: i32 = 1;
-const CUDNN_WGRAD_MODE_SET: i32 = 1;
-const CUDNN_RNN_PADDED_IO_ENABLED: u32 = 2;
+const CUDNN_WGRAD_MODE_ADD: i32 = 0;
+const CUDNN_RNN_PADDED_IO_ENABLED: u32 = 1;
 
 const CUDNN_WEIGHT_CACHE_MAX_ENTRIES: usize = 64;
 
+fn cudnn_debug_enabled() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var("OCHREML_DEBUG").is_ok_and(|v| v == "1"))
+}
+
+macro_rules! cudnn_dbg {
+    ($($arg:tt)*) => {
+        if cudnn_debug_enabled() {
+            eprintln!("[ochreml::cudnn] {}", format_args!($($arg)*));
+        }
+    };
+}
+
 type FnCudnnCreate = unsafe extern "C" fn(*mut CudnnHandle) -> i32;
 type FnCudnnDestroy = unsafe extern "C" fn(CudnnHandle) -> i32;
+type FnCudnnDropoutGetStatesSize = unsafe extern "C" fn(CudnnHandle, *mut usize) -> i32;
 type FnCudnnCreateDropoutDesc = unsafe extern "C" fn(*mut CudnnDropoutDesc) -> i32;
 type FnCudnnDestroyDropoutDesc = unsafe extern "C" fn(CudnnDropoutDesc) -> i32;
 type FnCudnnSetDropoutDesc =
@@ -165,6 +179,7 @@ type FnCudnnRnnBackwardWeightsV8 = unsafe extern "C" fn(
 struct CudnnHandleGuard {
     handle: CudnnHandle,
     destroy: FnCudnnDestroy,
+    dropout_states: Option<CudaDeviceBuf>,
 }
 
 // SAFETY: Access is serialized per GPU device through `CudnnRuntime::handles` Mutex.
@@ -186,6 +201,7 @@ struct CudnnRuntime {
     _libs: Vec<Library>,
     create: FnCudnnCreate,
     destroy: FnCudnnDestroy,
+    dropout_get_states_size: Option<FnCudnnDropoutGetStatesSize>,
     create_dropout_desc: FnCudnnCreateDropoutDesc,
     destroy_dropout_desc: FnCudnnDestroyDropoutDesc,
     set_dropout_desc: FnCudnnSetDropoutDesc,
@@ -216,59 +232,98 @@ unsafe impl Sync for CudnnRuntime {}
 
 static CUDNN_RUNTIME: OnceLock<Option<CudnnRuntime>> = OnceLock::new();
 
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, p: PathBuf) {
+    if p.is_dir() && !dirs.iter().any(|existing| existing == &p) {
+        dirs.push(p);
+    }
+}
+
 fn candidate_cudnn_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(path) = std::env::var("CUDNN_LIBRARY_PATH") {
         let p = PathBuf::from(path);
         if p.is_dir() {
-            dirs.push(p);
+            push_unique_dir(&mut dirs, p);
         } else if let Some(parent) = p.parent() {
-            dirs.push(parent.to_path_buf());
+            push_unique_dir(&mut dirs, parent.to_path_buf());
+        }
+    }
+    // Discover directories of any `libcudnn*.so*` already mapped in this process (e.g., loaded by PyTorch).
+    #[cfg(target_os = "linux")]
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            if let Some(path_idx) = line.find('/') {
+                let mapped = line[path_idx..].trim();
+                if mapped.contains("libcudnn")
+                    && let Some(parent) = Path::new(mapped).parent()
+                {
+                    push_unique_dir(&mut dirs, parent.to_path_buf());
+                }
+            }
         }
     }
     for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
         if let Ok(base) = std::env::var(env_var) {
             for py in ["python3.13", "python3.12", "python3.11", "python3.10"] {
-                let p = Path::new(&base)
-                    .join("lib")
-                    .join(py)
-                    .join("site-packages/nvidia/cudnn/lib");
-                if p.is_dir() {
-                    dirs.push(p);
-                }
+                push_unique_dir(
+                    &mut dirs,
+                    Path::new(&base)
+                        .join("lib")
+                        .join(py)
+                        .join("site-packages/nvidia/cudnn/lib"),
+                );
             }
         }
     }
     for base in [
+        "/usr/local/lib/python3.13/dist-packages/nvidia/cudnn/lib",
         "/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib",
         "/usr/local/lib/python3.11/dist-packages/nvidia/cudnn/lib",
         "/usr/local/lib/python3.10/dist-packages/nvidia/cudnn/lib",
+        "/usr/local/lib/python3.12/site-packages/nvidia/cudnn/lib",
+        "/usr/local/lib/python3.11/site-packages/nvidia/cudnn/lib",
+        "/opt/conda/lib/python3.12/site-packages/nvidia/cudnn/lib",
+        "/opt/conda/lib/python3.11/site-packages/nvidia/cudnn/lib",
+        "/opt/conda/lib/python3.10/site-packages/nvidia/cudnn/lib",
         "/usr/local/cuda/lib64",
         "/usr/lib/x86_64-linux-gnu",
     ] {
-        let p = Path::new(base);
-        if p.is_dir() {
-            dirs.push(p.to_path_buf());
-        }
+        push_unique_dir(&mut dirs, PathBuf::from(base));
     }
     dirs
 }
 
+fn open_shared_lib<P: AsRef<std::ffi::OsStr>>(path: P) -> Result<Library, libloading::Error> {
+    #[cfg(unix)]
+    {
+        // RTLD_GLOBAL ensures `libcudnn_ops.so.9` symbols are visible to `libcudnn_adv.so.9`
+        // even when loaded from an explicit pip `nvidia/cudnn/lib` directory outside LD_LIBRARY_PATH.
+        let flags = libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL;
+        // SAFETY: Dynamic library loading via standard POSIX `dlopen`.
+        unsafe { libloading::os::unix::Library::open(Some(path), flags).map(Library::from) }
+    }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: Dynamic library loading via standard OS loader.
+        unsafe { Library::new(path) }
+    }
+}
+
 fn try_open_lib(names: &[&str], search_dirs: &[PathBuf]) -> Option<Library> {
     for &name in names {
-        // SAFETY: Dynamic library loading via standard OS loader.
-        if let Ok(lib) = unsafe { Library::new(name) } {
+        if let Ok(lib) = open_shared_lib(name) {
+            cudnn_dbg!("loaded {name} via default loader");
             return Some(lib);
         }
     }
     for dir in search_dirs {
         for &name in names {
             let full = dir.join(name);
-            if full.is_file() {
-                // SAFETY: Dynamic library loading from verified existing file path.
-                if let Ok(lib) = unsafe { Library::new(&full) } {
-                    return Some(lib);
-                }
+            if full.is_file()
+                && let Ok(lib) = open_shared_lib(&full)
+            {
+                cudnn_dbg!("loaded {}", full.display());
+                return Some(lib);
             }
         }
     }
@@ -307,6 +362,7 @@ fn init_cudnn_runtime() -> Option<CudnnRuntime> {
     unsafe {
         let create = resolve_sym(&libs, b"cudnnCreate\0")?;
         let destroy = resolve_sym(&libs, b"cudnnDestroy\0")?;
+        let dropout_get_states_size = resolve_sym(&libs, b"cudnnDropoutGetStatesSize\0");
         let create_dropout_desc = resolve_sym(&libs, b"cudnnCreateDropoutDescriptor\0")?;
         let destroy_dropout_desc = resolve_sym(&libs, b"cudnnDestroyDropoutDescriptor\0")?;
         let set_dropout_desc = resolve_sym(&libs, b"cudnnSetDropoutDescriptor\0")?;
@@ -326,10 +382,15 @@ fn init_cudnn_runtime() -> Option<CudnnRuntime> {
         let rnn_backward_data_v8 = resolve_sym(&libs, b"cudnnRNNBackwardData_v8\0")?;
         let rnn_backward_weights_v8 = resolve_sym(&libs, b"cudnnRNNBackwardWeights_v8\0")?;
 
+        cudnn_dbg!(
+            "initialized cuDNN runtime with {} library handle(s)",
+            libs.len()
+        );
         Some(CudnnRuntime {
             _libs: libs,
             create,
             destroy,
+            dropout_get_states_size,
             create_dropout_desc,
             destroy_dropout_desc,
             set_dropout_desc,
@@ -407,6 +468,8 @@ impl<'a> RnnDescriptors<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         rt: &'a CudnnRuntime,
+        sess: &CudaVramSession<'_>,
+        gpu_id: usize,
         handle: CudnnHandle,
         kind: SeqCellKind,
         bias_mode: i32,
@@ -446,29 +509,64 @@ impl<'a> RnnDescriptors<'a> {
 
         // SAFETY: All descriptor pointers are valid output pointers; status is checked after every call.
         unsafe {
-            if (rt.create_dropout_desc)(&mut d.dropout) != CUDNN_STATUS_SUCCESS
-                || (rt.set_dropout_desc)(d.dropout, handle, 0.0, std::ptr::null_mut(), 0, 0)
-                    != CUDNN_STATUS_SUCCESS
-                || (rt.create_rnn_desc)(&mut d.rnn) != CUDNN_STATUS_SUCCESS
-                || (rt.set_rnn_desc_v8)(
-                    d.rnn,
-                    CUDNN_RNN_ALGO_STANDARD,
-                    cell_mode,
-                    bias_mode,
-                    dir_mode,
-                    CUDNN_LINEAR_INPUT,
-                    CUDNN_DATA_FLOAT,
-                    CUDNN_DATA_FLOAT,
-                    CUDNN_DEFAULT_MATH,
-                    input_size as i32,
-                    hidden_size as i32,
-                    hidden_size as i32,
-                    num_layers as i32,
+            let rc_cd = (rt.create_dropout_desc)(&mut d.dropout);
+            if rc_cd != CUDNN_STATUS_SUCCESS {
+                cudnn_dbg!("cudnnCreateDropoutDescriptor failed: rc={rc_cd}");
+                return None;
+            }
+            let rc_sd = (rt.set_dropout_desc)(d.dropout, handle, 0.0, std::ptr::null_mut(), 0, 0);
+            if rc_sd != CUDNN_STATUS_SUCCESS {
+                // Some cuDNN builds require a non-null dropout state buffer even when dropout == 0.0.
+                let Some((st_ptr, st_bytes)) =
+                    get_or_alloc_dropout_states(rt, sess, gpu_id, handle)
+                else {
+                    cudnn_dbg!(
+                        "cudnnSetDropoutDescriptor(NULL, 0) failed (rc={rc_sd}) and state alloc failed"
+                    );
+                    return None;
+                };
+                let rc_sd2 = (rt.set_dropout_desc)(
                     d.dropout,
-                    CUDNN_RNN_PADDED_IO_ENABLED,
-                ) != CUDNN_STATUS_SUCCESS
-                || (rt.create_rnn_data_desc)(&mut d.x_data) != CUDNN_STATUS_SUCCESS
-                || (rt.set_rnn_data_desc)(
+                    handle,
+                    0.0,
+                    st_ptr as *mut c_void,
+                    st_bytes,
+                    0,
+                );
+                if rc_sd2 != CUDNN_STATUS_SUCCESS {
+                    cudnn_dbg!("cudnnSetDropoutDescriptor(states) failed: rc={rc_sd2}");
+                    return None;
+                }
+            }
+            let rc_cr = (rt.create_rnn_desc)(&mut d.rnn);
+            if rc_cr != CUDNN_STATUS_SUCCESS {
+                cudnn_dbg!("cudnnCreateRNNDescriptor failed: rc={rc_cr}");
+                return None;
+            }
+            let rc_sr = (rt.set_rnn_desc_v8)(
+                d.rnn,
+                CUDNN_RNN_ALGO_STANDARD,
+                cell_mode,
+                bias_mode,
+                dir_mode,
+                CUDNN_LINEAR_INPUT,
+                CUDNN_DATA_FLOAT,
+                CUDNN_DATA_FLOAT,
+                CUDNN_DEFAULT_MATH,
+                input_size as i32,
+                hidden_size as i32,
+                hidden_size as i32,
+                num_layers as i32,
+                d.dropout,
+                CUDNN_RNN_PADDED_IO_ENABLED,
+            );
+            if rc_sr != CUDNN_STATUS_SUCCESS {
+                cudnn_dbg!("cudnnSetRNNDescriptor_v8 failed: rc={rc_sr}");
+                return None;
+            }
+            let rc_x1 = (rt.create_rnn_data_desc)(&mut d.x_data);
+            let rc_x2 = if rc_x1 == CUDNN_STATUS_SUCCESS {
+                (rt.set_rnn_data_desc)(
                     d.x_data,
                     CUDNN_DATA_FLOAT,
                     CUDNN_RNN_DATA_LAYOUT_BATCH_MAJOR_UNPACKED,
@@ -477,9 +575,17 @@ impl<'a> RnnDescriptors<'a> {
                     input_size as i32,
                     host_seq_lens.as_ptr(),
                     (&mut pad_fill as *mut f32).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (rt.create_rnn_data_desc)(&mut d.y_data) != CUDNN_STATUS_SUCCESS
-                || (rt.set_rnn_data_desc)(
+                )
+            } else {
+                rc_x1
+            };
+            if rc_x2 != CUDNN_STATUS_SUCCESS {
+                cudnn_dbg!("cudnnSetRNNDataDescriptor(x) failed: rc={rc_x2}");
+                return None;
+            }
+            let rc_y1 = (rt.create_rnn_data_desc)(&mut d.y_data);
+            let rc_y2 = if rc_y1 == CUDNN_STATUS_SUCCESS {
+                (rt.set_rnn_data_desc)(
                     d.y_data,
                     CUDNN_DATA_FLOAT,
                     CUDNN_RNN_DATA_LAYOUT_BATCH_MAJOR_UNPACKED,
@@ -488,8 +594,15 @@ impl<'a> RnnDescriptors<'a> {
                     (hidden_size * dirs) as i32,
                     host_seq_lens.as_ptr(),
                     (&mut pad_fill as *mut f32).cast(),
-                ) != CUDNN_STATUS_SUCCESS
-                || (rt.create_tensor_desc)(&mut d.h_desc) != CUDNN_STATUS_SUCCESS
+                )
+            } else {
+                rc_y1
+            };
+            if rc_y2 != CUDNN_STATUS_SUCCESS {
+                cudnn_dbg!("cudnnSetRNNDataDescriptor(y) failed: rc={rc_y2}");
+                return None;
+            }
+            if (rt.create_tensor_desc)(&mut d.h_desc) != CUDNN_STATUS_SUCCESS
                 || (rt.set_tensor_nd_desc)(
                     d.h_desc,
                     CUDNN_DATA_FLOAT,
@@ -500,6 +613,7 @@ impl<'a> RnnDescriptors<'a> {
                 || (rt.create_tensor_desc)(&mut d.tmp_m_desc) != CUDNN_STATUS_SUCCESS
                 || (rt.create_tensor_desc)(&mut d.tmp_b_desc) != CUDNN_STATUS_SUCCESS
             {
+                cudnn_dbg!("tensor descriptor creation failed");
                 return None;
             }
         }
@@ -525,6 +639,7 @@ fn get_or_create_handle(rt: &CudnnRuntime, gpu_id: usize) -> Option<CudnnHandle>
     // SAFETY: Caller holds bound CUDA context via `CudaVramSession`.
     let rc = unsafe { (rt.create)(&mut handle) };
     if rc != CUDNN_STATUS_SUCCESS || handle.is_null() {
+        cudnn_dbg!("cudnnCreate failed on gpu {gpu_id}: rc={rc}");
         return None;
     }
     map.insert(
@@ -532,9 +647,34 @@ fn get_or_create_handle(rt: &CudnnRuntime, gpu_id: usize) -> Option<CudnnHandle>
         CudnnHandleGuard {
             handle,
             destroy: rt.destroy,
+            dropout_states: None,
         },
     );
     Some(handle)
+}
+
+fn get_or_alloc_dropout_states(
+    rt: &CudnnRuntime,
+    sess: &CudaVramSession<'_>,
+    gpu_id: usize,
+    handle: CudnnHandle,
+) -> Option<(CuDevicePtr, usize)> {
+    let mut map = rt.handles.lock().ok()?;
+    let guard = map.get_mut(&gpu_id)?;
+    if let Some(ref buf) = guard.dropout_states {
+        return Some((buf.ptr(), buf.byte_len()));
+    }
+    let get_sz = rt.dropout_get_states_size?;
+    let mut sz = 0usize;
+    // SAFETY: Queries required dropout RNG state buffer size for valid `handle`.
+    let rc = unsafe { get_sz(handle, &mut sz) };
+    if rc != CUDNN_STATUS_SUCCESS || sz == 0 {
+        return None;
+    }
+    let buf = sess.alloc_bytes(sz).ok()?;
+    let ptr = buf.ptr();
+    guard.dropout_states = Some(buf);
+    Some((ptr, sz))
 }
 
 fn hash_seq_weights(
@@ -790,6 +930,8 @@ pub(crate) fn try_cudnn_seq_forward_vram(
     let bias_mode = resolve_bias_mode(has_b_ih, has_b_hh);
     let descs = RnnDescriptors::new(
         rt,
+        sess,
+        gpu_id,
         handle,
         kind,
         bias_mode,
@@ -954,6 +1096,7 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         )
     };
     if rc != CUDNN_STATUS_SUCCESS {
+        cudnn_dbg!("cudnnRNNForward(inference) failed: rc={rc}");
         return None;
     }
     if let Err(e) = sess.sync() {
@@ -1008,6 +1151,8 @@ pub(crate) fn try_cudnn_seq_train_steps(
     let bias_mode = resolve_bias_mode(has_b_ih, has_b_hh);
     let descs = RnnDescriptors::new(
         rt,
+        sess,
+        gpu_id,
         handle,
         kind,
         bias_mode,
@@ -1206,6 +1351,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
             )
         };
         if rc_fwd != CUDNN_STATUS_SUCCESS {
+            cudnn_dbg!("cudnnRNNForward(training) failed: rc={rc_fwd}");
             return None;
         }
         if let Err(e) = sess.mse_grad_dev_f32(
@@ -1247,14 +1393,19 @@ pub(crate) fn try_cudnn_seq_train_steps(
             )
         };
         if rc_bwd_d != CUDNN_STATUS_SUCCESS {
+            cudnn_dbg!("cudnnRNNBackwardData_v8 failed: rc={rc_bwd_d}");
             return None;
         }
-        // SAFETY: Validated cuDNN backward weights call overwriting `d_dws` (`CUDNN_WGRAD_MODE_SET`).
+        // cuDNN `cudnnRNNBackwardWeights_v8` only supports `CUDNN_WGRAD_MODE_ADD`; zero `d_dws` first.
+        if let Err(e) = sess.fill_f32(d_dws.ptr(), 0.0, ws_elems) {
+            return Some(Err(e));
+        }
+        // SAFETY: Validated cuDNN backward weights call accumulating into zeroed `d_dws`.
         let rc_bwd_w = unsafe {
             (rt.rnn_backward_weights_v8)(
                 handle,
                 descs.rnn,
-                CUDNN_WGRAD_MODE_SET,
+                CUDNN_WGRAD_MODE_ADD,
                 d_seq_lens.ptr() as *const i32,
                 descs.x_data,
                 d_x.ptr() as *const c_void,
@@ -1271,6 +1422,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
             )
         };
         if rc_bwd_w != CUDNN_STATUS_SUCCESS {
+            cudnn_dbg!("cudnnRNNBackwardWeights_v8 failed: rc={rc_bwd_w}");
             return None;
         }
         if let Some(max_norm) = grad_clip

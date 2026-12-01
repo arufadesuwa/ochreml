@@ -1904,9 +1904,7 @@ fn backward_layer_raw(
         SequentialLayer::ReLU => {
             // Note: y_act > 0.0 <=> x_act > 0.0, so this works identically for both fused Linear+ReLU and unfused ReLU.
             if let Some(dx) = dx_slice {
-                for ((dst, &g), &yv) in dx.iter_mut().zip(dy_slice.iter()).zip(y_act.iter()) {
-                    *dst = if yv > 0.0 { g } else { 0.0 };
-                }
+                simd_relu_bwd_into(dy_slice, y_act, dx);
             }
             Ok(())
         }
@@ -1986,7 +1984,17 @@ fn backward_layer_raw(
         }
         SequentialLayer::MaxPool2d(pool) => {
             if let Some(dx) = dx_slice {
-                pool.backward_raw(dy_slice, &scratch.argmax, dx, device)?;
+                let (c, in_h, in_w) = in_st.require_nchw("MaxPool2d")?;
+                let (_, out_h, out_w) = out_st.require_nchw("MaxPool2d")?;
+                pool.backward_raw_nchw(
+                    dy_slice,
+                    &scratch.argmax,
+                    bs * c,
+                    in_h * in_w,
+                    out_h * out_w,
+                    dx,
+                    device,
+                )?;
             }
             Ok(())
         }
