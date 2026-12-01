@@ -1078,6 +1078,120 @@ impl Conv2d {
     }
 }
 
+#[inline]
+fn dot_contiguous_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let (a4, a_rem) = a.as_chunks::<4>();
+    let (b4, b_rem) = b.as_chunks::<4>();
+    for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in a4.iter().zip(b4.iter()) {
+        s0 += a0 * b0;
+        s1 += a1 * b1;
+        s2 += a2 * b2;
+        s3 += a3 * b3;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&av, &bv) in a_rem.iter().zip(b_rem.iter()) {
+        sum += av * bv;
+    }
+    sum
+}
+
+#[inline]
+fn axpy_contiguous_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
+    if alpha == 0.0 {
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += alpha * s;
+    }
+}
+
+/// Zero-`im2col` direct 3x3 (`stride=1, padding=1, dilation=1`) weight gradient accumulation
+/// for one sample: keeps `x_g` and `dy_g` L1-resident with contiguous SIMD row dot products.
+#[allow(clippy::too_many_arguments)]
+fn conv2d_3x3_s1_p1_dw_sample(
+    x_g: &[f32],
+    dy_g: &[f32],
+    in_per_g: usize,
+    out_per_g: usize,
+    h: usize,
+    w: usize,
+    dw_g: &mut [f32],
+) {
+    let plane = h * w;
+    let patch_per_g = in_per_g * 9;
+    for oc in 0..out_per_g {
+        let dy_oc = &dy_g[oc * plane..(oc + 1) * plane];
+        let dw_oc = &mut dw_g[oc * patch_per_g..(oc + 1) * patch_per_g];
+        for ic in 0..in_per_g {
+            let x_ic = &x_g[ic * plane..(ic + 1) * plane];
+            let dw_pair = &mut dw_oc[ic * 9..(ic + 1) * 9];
+            let mut acc = [0.0f32; 9];
+            for y in 0..h {
+                let dy_row = &dy_oc[y * w..(y + 1) * w];
+                for ky in 0..3usize {
+                    let iy = y as isize + ky as isize - 1;
+                    if iy < 0 || iy >= h as isize {
+                        continue;
+                    }
+                    let x_row = &x_ic[(iy as usize) * w..(iy as usize + 1) * w];
+                    let base = ky * 3;
+                    if w > 1 {
+                        acc[base] += dot_contiguous_f32(&dy_row[1..w], &x_row[0..w - 1]);
+                        acc[base + 2] += dot_contiguous_f32(&dy_row[0..w - 1], &x_row[1..w]);
+                    }
+                    acc[base + 1] += dot_contiguous_f32(dy_row, x_row);
+                }
+            }
+            for (d, &a) in dw_pair.iter_mut().zip(acc.iter()) {
+                *d += a;
+            }
+        }
+    }
+}
+
+/// Zero-`col2im` direct 3x3 (`stride=1, padding=1, dilation=1`) input gradient for one sample.
+#[allow(clippy::too_many_arguments)]
+fn conv2d_3x3_s1_p1_dx_sample(
+    dy_g: &[f32],
+    w_g: &[f32],
+    in_per_g: usize,
+    out_per_g: usize,
+    h: usize,
+    w: usize,
+    dx_g: &mut [f32],
+) {
+    let plane = h * w;
+    let patch_per_g = in_per_g * 9;
+    dx_g[..in_per_g * plane].fill(0.0);
+    for ic in 0..in_per_g {
+        let dx_ic = &mut dx_g[ic * plane..(ic + 1) * plane];
+        for oc in 0..out_per_g {
+            let dy_oc = &dy_g[oc * plane..(oc + 1) * plane];
+            let w_pair = &w_g[oc * patch_per_g + ic * 9..oc * patch_per_g + (ic + 1) * 9];
+            for y in 0..h {
+                let dy_row = &dy_oc[y * w..(y + 1) * w];
+                for ky in 0..3usize {
+                    let iy = y as isize + ky as isize - 1;
+                    if iy < 0 || iy >= h as isize {
+                        continue;
+                    }
+                    let dx_row = &mut dx_ic[(iy as usize) * w..(iy as usize + 1) * w];
+                    let base = ky * 3;
+                    if w > 1 {
+                        axpy_contiguous_f32(&mut dx_row[0..w - 1], &dy_row[1..w], w_pair[base]);
+                        axpy_contiguous_f32(&mut dx_row[1..w], &dy_row[0..w - 1], w_pair[base + 2]);
+                    }
+                    axpy_contiguous_f32(dx_row, dy_row, w_pair[base + 1]);
+                }
+            }
+        }
+    }
+}
+
 /// Fast CPU backward pass for `Conv2d`: writes directly into caller-provided `dx`, `dw`, `db`
 /// slices with zero `dx` allocation and pre-packed `w_g^T` for `dx` across batches.
 #[allow(clippy::too_many_arguments)]
@@ -1114,6 +1228,10 @@ fn conv2d_backward_cpu_into(
     let db_len = if need_db { out_c } else { 0 };
     let is_1x1_unit =
         kh == 1 && kw == 1 && stride == (1, 1) && padding == (0, 0) && dilation == (1, 1);
+    let is_3x3_s1_p1 =
+        kh == 3 && kw == 3 && stride == (1, 1) && padding == (1, 1) && dilation == (1, 1);
+    let use_direct_3x3_dw = is_3x3_s1_p1 && out_per_g <= 64 && in_per_g <= 64;
+    let use_direct_3x3_dx = is_3x3_s1_p1 && out_per_g <= 32 && in_per_g <= 32;
 
     let total_flops = batch
         .saturating_mul(out_c)
@@ -1122,7 +1240,7 @@ fn conv2d_backward_cpu_into(
     let use_par_batch =
         batch >= 2 && total_flops >= CONV_PAR_FLOPS_THRESHOLD && rayon::current_num_threads() > 1;
 
-    let packed_wt: Option<Vec<PackedA>> = if need_dx && batch >= 2 {
+    let packed_wt: Option<Vec<PackedA>> = if need_dx && batch >= 2 && !use_direct_3x3_dx {
         let mut pw = Vec::with_capacity(groups);
         for g in 0..groups {
             let w_off = g * out_per_g * patch_per_g;
@@ -1193,6 +1311,8 @@ fn conv2d_backward_cpu_into(
                             1.0,
                         )?;
                     }
+                } else if use_direct_3x3_dw {
+                    conv2d_3x3_s1_p1_dw_sample(x_g, dy_g, in_per_g, out_per_g, in_h, in_w, dw_g);
                 } else {
                     with_tls_scratch(&IM2COL_SCRATCH, patch_per_g * spatial_out, |col_n| {
                         im2col_sample_chw(
@@ -1261,6 +1381,8 @@ fn conv2d_backward_cpu_into(
                             0.0,
                         )?;
                     }
+                } else if use_direct_3x3_dx {
+                    conv2d_3x3_s1_p1_dx_sample(dy_g, w_g, in_per_g, out_per_g, in_h, in_w, dx_g);
                 } else {
                     with_tls_scratch(&DCOL_SCRATCH, patch_per_g * spatial_out, |dcol_n| {
                         if let Some(ref pw) = packed_wt {

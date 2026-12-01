@@ -7,6 +7,8 @@ pub mod cuda;
 pub mod cuda_nn;
 #[cfg(feature = "cuda-dynamic")]
 pub mod cuda_primitives;
+#[cfg(feature = "cuda-dynamic")]
+pub mod cudnn;
 
 #[cfg(feature = "wgpu-backend")]
 pub mod wgpu_gpu;

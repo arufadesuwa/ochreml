@@ -652,326 +652,347 @@ pub(crate) fn flash_attention_forward_strided_into(
         sgemm
     };
 
-    // For GQA (group_size >= 2) with multi-token queries, pre-pack K and V tiles ONCE per
-    // (batch, kv_head) so all `group_size` query heads reuse PackedB without redundant packing.
     let num_kv_tiles = kv_len.div_ceil(FLASH_BC);
     let total_kv_heads = batch * num_kv_heads;
-    let prepacked_kv: Option<Vec<Vec<(PackedB, PackedB)>>> =
-        if group_size >= 2 && q_len > 1 && total_heads >= 2 {
-            let packed_res: OchreResult<Vec<Vec<(PackedB, PackedB)>>> = (0..total_kv_heads)
-                .into_par_iter()
-                .map(|bkv| -> OchreResult<Vec<(PackedB, PackedB)>> {
-                    let kv_base = bkv * kv_head_stride;
-                    let k_head = &k[kv_base..kv_base + kv_len * head_dim];
-                    let v_head = &v[kv_base..kv_base + kv_len * head_dim];
-                    let mut tiles = Vec::with_capacity(num_kv_tiles);
-                    let mut j_start = 0usize;
-                    while j_start < kv_len {
-                        let bc = (kv_len - j_start).min(FLASH_BC);
-                        let k_tile = &k_head[j_start * head_dim..(j_start + bc) * head_dim];
-                        let v_tile = &v_head[j_start * head_dim..(j_start + bc) * head_dim];
-                        let pk = PackedB::pack(k_tile, bc, head_dim, true)?;
-                        let pv = PackedB::pack(v_tile, head_dim, bc, false)?;
-                        tiles.push((pk, pv));
-                        j_start += FLASH_BC;
-                    }
-                    Ok(tiles)
-                })
-                .collect();
-            Some(packed_res?)
-        } else {
-            None
-        };
+    let use_kv_group_par = group_size >= 2 && q_len > 1 && total_kv_heads >= 2;
 
-    let run_head =
-        |bh: usize, out_head: &mut [f32], mut lse_head: Option<&mut [f32]>| -> OchreResult<()> {
-            let b = bh / num_heads;
-            let h = bh % num_heads;
-            let kv_h = h / group_size;
-            let bkv = b * num_kv_heads + kv_h;
-            let q_head = &q[bh * q_head_stride..(bh + 1) * q_head_stride];
-            let kv_base = bkv * kv_head_stride;
-            let k_head = &k[kv_base..kv_base + kv_len * head_dim];
-            let v_head = &v[kv_base..kv_base + kv_len * head_dim];
-            let kv_packed_tiles = prepacked_kv.as_deref().map(|all| all[bkv].as_slice());
+    let run_head = |bh: usize,
+                    out_head: &mut [f32],
+                    mut lse_head: Option<&mut [f32]>,
+                    kv_packed_tiles: Option<&[(PackedB, PackedB)]>|
+     -> OchreResult<()> {
+        let b = bh / num_heads;
+        let h = bh % num_heads;
+        let kv_h = h / group_size;
+        let bkv = b * num_kv_heads + kv_h;
+        let q_head = &q[bh * q_head_stride..(bh + 1) * q_head_stride];
+        let kv_base = bkv * kv_head_stride;
+        let k_head = &k[kv_base..kv_base + kv_len * head_dim];
+        let v_head = &v[kv_base..kv_base + kv_len * head_dim];
 
-            // Fast path for single-token decode (q_len == 1): zero SGEMM packing overhead,
-            // 4-way unrolled dot/axpy with online softmax tiled over DECODE_BC keys.
-            if q_len == 1 {
-                let valid_kv = if causal {
-                    (kv_offset + 1).min(kv_len)
-                } else {
-                    kv_len
-                };
-                if valid_kv == 0 {
-                    out_head.fill(0.0);
-                    if let Some(lse_h) = lse_head {
-                        lse_h[0] = f32::NEG_INFINITY;
-                    }
-                    return Ok(());
-                }
+        // Fast path for single-token decode (q_len == 1): zero SGEMM packing overhead,
+        // 4-way unrolled dot/axpy with online softmax tiled over DECODE_BC keys.
+        if q_len == 1 {
+            let valid_kv = if causal {
+                (kv_offset + 1).min(kv_len)
+            } else {
+                kv_len
+            };
+            if valid_kv == 0 {
                 out_head.fill(0.0);
-                let mut m_i = f32::NEG_INFINITY;
-                let mut l_i = 0.0f32;
-                let mut scores = [0.0f32; DECODE_BC];
-                let mut probs = [0.0f32; DECODE_BC];
-
-                let mut j_start = 0usize;
-                while j_start < valid_kv {
-                    let bc = (valid_kv - j_start).min(DECODE_BC);
-                    let mut row_max = f32::NEG_INFINITY;
-                    for (c, score_slot) in scores[..bc].iter_mut().enumerate() {
-                        let kj = j_start + c;
-                        let k_row = &k_head[kj * head_dim..(kj + 1) * head_dim];
-                        let s = dot_f32(q_head, k_row) * scale;
-                        *score_slot = s;
-                        if s > row_max {
-                            row_max = s;
-                        }
-                    }
-                    let m_new = m_i.max(row_max);
-                    let alpha = if m_i.is_finite() {
-                        (m_i - m_new).exp()
-                    } else {
-                        0.0
-                    };
-                    if alpha == 0.0 {
-                        out_head.fill(0.0);
-                    } else if alpha != 1.0 {
-                        for ov in out_head.iter_mut() {
-                            *ov *= alpha;
-                        }
-                    }
-                    simd_exp_sub_scalar_into(&scores[..bc], m_new, &mut probs[..bc]);
-                    let row_sum: f32 = probs[..bc].iter().copied().sum();
-                    for (c, &p) in probs[..bc].iter().enumerate() {
-                        if p != 0.0 {
-                            let kj = j_start + c;
-                            let v_row = &v_head[kj * head_dim..(kj + 1) * head_dim];
-                            axpy_f32(out_head, v_row, p);
-                        }
-                    }
-                    l_i = l_i * alpha + row_sum;
-                    m_i = m_new;
-                    j_start += DECODE_BC;
-                }
-
-                if l_i > 0.0 {
-                    let inv_l = 1.0f32 / l_i;
-                    for ov in out_head.iter_mut() {
-                        *ov *= inv_l;
-                    }
-                    if let Some(lse_h) = lse_head {
-                        lse_h[0] = m_i + l_i.ln();
-                    }
-                } else {
-                    out_head.fill(0.0);
-                    if let Some(lse_h) = lse_head {
-                        lse_h[0] = f32::NEG_INFINITY;
-                    }
+                if let Some(lse_h) = lse_head {
+                    lse_h[0] = f32::NEG_INFINITY;
                 }
                 return Ok(());
             }
+            out_head.fill(0.0);
+            let mut m_i = f32::NEG_INFINITY;
+            let mut l_i = 0.0f32;
+            let mut scores = [0.0f32; DECODE_BC];
+            let mut probs = [0.0f32; DECODE_BC];
 
-            // GEMM-backed FlashAttention-2 tiled forward with thread-local scratchpad
-            // (zero heap allocations inside Rayon tasks, O(Br*Bc + Br*D) memory).
-            FLASH_SCRATCH.with(|cell| -> OchreResult<()> {
-                let mut scratch = cell.borrow_mut();
-                ensure_len(&mut scratch.o_tile, FLASH_BR * head_dim);
-                ensure_len(&mut scratch.scores, FLASH_BR * FLASH_BC);
-                ensure_len(&mut scratch.probs, FLASH_BR * FLASH_BC);
-
-                let FlashScratch {
-                    o_tile,
-                    scores,
-                    probs,
-                    ..
-                } = &mut *scratch;
-
-                let mut m_i = [f32::NEG_INFINITY; FLASH_BR];
-                let mut l_i = [0.0f32; FLASH_BR];
-
-                let mut i_start = 0usize;
-                while i_start < q_len {
-                    let br = (q_len - i_start).min(FLASH_BR);
-                    m_i[..br].fill(f32::NEG_INFINITY);
-                    l_i[..br].fill(0.0);
-                    o_tile[..br * head_dim].fill(0.0);
-
-                    let q_tile = &q_head[i_start * head_dim..(i_start + br) * head_dim];
-                    let max_allowed_k = if causal {
-                        kv_offset + i_start + br - 1
-                    } else {
-                        usize::MAX
-                    };
-
-                    let mut j_start = 0usize;
-                    let mut tile_idx = 0usize;
-                    while j_start < kv_len {
-                        if causal && j_start > max_allowed_k {
-                            break;
-                        }
-                        let bc = (kv_len - j_start).min(FLASH_BC);
-                        let k_tile = &k_head[j_start * head_dim..(j_start + bc) * head_dim];
-                        let v_tile = &v_head[j_start * head_dim..(j_start + bc) * head_dim];
-
-                        // S_tile[br x bc] = scale * Q_tile[br x D] @ K_tile[bc x D]^T
-                        if let Some(tiles) = kv_packed_tiles {
-                            sgemm_prepacked_b(
-                                br,
-                                bc,
-                                head_dim,
-                                q_tile,
-                                &tiles[tile_idx].0,
-                                &mut scores[..br * bc],
-                                false,
-                                scale,
-                                0.0,
-                                false,
-                            )?;
-                        } else {
-                            tile_gemm(
-                                br,
-                                bc,
-                                head_dim,
-                                q_tile,
-                                k_tile,
-                                &mut scores[..br * bc],
-                                false,
-                                true,
-                                scale,
-                                0.0,
-                            )?;
-                        }
-
-                        // Apply causal mask only on tiles that cross the diagonal.
-                        if causal && j_start + bc > kv_offset + i_start + 1 {
-                            for r in 0..br {
-                                let qi = i_start + r;
-                                let max_valid_c = (kv_offset + qi + 1).saturating_sub(j_start);
-                                if max_valid_c < bc {
-                                    scores[r * bc + max_valid_c..(r + 1) * bc]
-                                        .fill(f32::NEG_INFINITY);
-                                }
-                            }
-                        }
-
-                        // Online softmax update per query row in tile
-                        for r in 0..br {
-                            let score_row = &scores[r * bc..(r + 1) * bc];
-                            let mut row_max = f32::NEG_INFINITY;
-                            for &s in score_row {
-                                if s > row_max {
-                                    row_max = s;
-                                }
-                            }
-                            let prob_row = &mut probs[r * bc..(r + 1) * bc];
-                            if row_max == f32::NEG_INFINITY {
-                                prob_row.fill(0.0);
-                                continue;
-                            }
-
-                            let m_prev = m_i[r];
-                            let m_new = m_prev.max(row_max);
-                            let alpha = if m_prev.is_finite() {
-                                (m_prev - m_new).exp()
-                            } else {
-                                0.0
-                            };
-
-                            simd_exp_sub_scalar_into(score_row, m_new, prob_row);
-                            let row_sum: f32 = prob_row.iter().copied().sum();
-
-                            let o_row = &mut o_tile[r * head_dim..(r + 1) * head_dim];
-                            if alpha == 0.0 {
-                                o_row.fill(0.0);
-                            } else if alpha != 1.0 {
-                                for ov in o_row.iter_mut() {
-                                    *ov *= alpha;
-                                }
-                            }
-
-                            l_i[r] = l_i[r] * alpha + row_sum;
-                            m_i[r] = m_new;
-                        }
-
-                        // O_tile[br x D] += P_tile[br x bc] @ V_tile[bc x D]
-                        if let Some(tiles) = kv_packed_tiles {
-                            sgemm_prepacked_b(
-                                br,
-                                head_dim,
-                                bc,
-                                &probs[..br * bc],
-                                &tiles[tile_idx].1,
-                                &mut o_tile[..br * head_dim],
-                                false,
-                                1.0,
-                                1.0,
-                                false,
-                            )?;
-                        } else {
-                            tile_gemm(
-                                br,
-                                head_dim,
-                                bc,
-                                &probs[..br * bc],
-                                v_tile,
-                                &mut o_tile[..br * head_dim],
-                                false,
-                                false,
-                                1.0,
-                                1.0,
-                            )?;
-                        }
-
-                        j_start += FLASH_BC;
-                        tile_idx += 1;
+            let mut j_start = 0usize;
+            while j_start < valid_kv {
+                let bc = (valid_kv - j_start).min(DECODE_BC);
+                let mut row_max = f32::NEG_INFINITY;
+                for (c, score_slot) in scores[..bc].iter_mut().enumerate() {
+                    let kj = j_start + c;
+                    let k_row = &k_head[kj * head_dim..(kj + 1) * head_dim];
+                    let s = dot_f32(q_head, k_row) * scale;
+                    *score_slot = s;
+                    if s > row_max {
+                        row_max = s;
                     }
-
-                    // Normalize output tile and store logsumexp L_i
-                    for r in 0..br {
-                        let qi = i_start + r;
-                        let dst_row = &mut out_head[qi * head_dim..(qi + 1) * head_dim];
-                        let li = l_i[r];
-                        if li > 0.0 {
-                            let inv_l = 1.0f32 / li;
-                            let src_row = &o_tile[r * head_dim..(r + 1) * head_dim];
-                            for (dst, &src) in dst_row.iter_mut().zip(src_row.iter()) {
-                                *dst = src * inv_l;
-                            }
-                            if let Some(ref mut lse_h) = lse_head {
-                                lse_h[qi] = m_i[r] + li.ln();
-                            }
-                        } else {
-                            dst_row.fill(0.0);
-                            if let Some(ref mut lse_h) = lse_head {
-                                lse_h[qi] = f32::NEG_INFINITY;
-                            }
-                        }
-                    }
-
-                    i_start += FLASH_BR;
                 }
-                Ok(())
-            })
-        };
+                let m_new = m_i.max(row_max);
+                let alpha = if m_i.is_finite() {
+                    (m_i - m_new).exp()
+                } else {
+                    0.0
+                };
+                if alpha == 0.0 {
+                    out_head.fill(0.0);
+                } else if alpha != 1.0 {
+                    for ov in out_head.iter_mut() {
+                        *ov *= alpha;
+                    }
+                }
+                simd_exp_sub_scalar_into(&scores[..bc], m_new, &mut probs[..bc]);
+                let row_sum: f32 = probs[..bc].iter().copied().sum();
+                for (c, &p) in probs[..bc].iter().enumerate() {
+                    if p != 0.0 {
+                        let kj = j_start + c;
+                        let v_row = &v_head[kj * head_dim..(kj + 1) * head_dim];
+                        axpy_f32(out_head, v_row, p);
+                    }
+                }
+                l_i = l_i * alpha + row_sum;
+                m_i = m_new;
+                j_start += DECODE_BC;
+            }
 
-    if total_heads >= 2 {
+            if l_i > 0.0 {
+                let inv_l = 1.0f32 / l_i;
+                for ov in out_head.iter_mut() {
+                    *ov *= inv_l;
+                }
+                if let Some(lse_h) = lse_head {
+                    lse_h[0] = m_i + l_i.ln();
+                }
+            } else {
+                out_head.fill(0.0);
+                if let Some(lse_h) = lse_head {
+                    lse_h[0] = f32::NEG_INFINITY;
+                }
+            }
+            return Ok(());
+        }
+
+        // GEMM-backed FlashAttention-2 tiled forward with thread-local scratchpad
+        // (zero heap allocations inside Rayon tasks, O(Br*Bc + Br*D) memory).
+        FLASH_SCRATCH.with(|cell| -> OchreResult<()> {
+            let mut scratch = cell.borrow_mut();
+            ensure_len(&mut scratch.o_tile, FLASH_BR * head_dim);
+            ensure_len(&mut scratch.scores, FLASH_BR * FLASH_BC);
+            ensure_len(&mut scratch.probs, FLASH_BR * FLASH_BC);
+
+            let FlashScratch {
+                o_tile,
+                scores,
+                probs,
+                ..
+            } = &mut *scratch;
+
+            let mut m_i = [f32::NEG_INFINITY; FLASH_BR];
+            let mut l_i = [0.0f32; FLASH_BR];
+
+            let mut i_start = 0usize;
+            while i_start < q_len {
+                let br = (q_len - i_start).min(FLASH_BR);
+                m_i[..br].fill(f32::NEG_INFINITY);
+                l_i[..br].fill(0.0);
+                o_tile[..br * head_dim].fill(0.0);
+
+                let q_tile = &q_head[i_start * head_dim..(i_start + br) * head_dim];
+                let max_allowed_k = if causal {
+                    kv_offset + i_start + br - 1
+                } else {
+                    usize::MAX
+                };
+
+                let mut j_start = 0usize;
+                let mut tile_idx = 0usize;
+                while j_start < kv_len {
+                    if causal && j_start > max_allowed_k {
+                        break;
+                    }
+                    let bc = (kv_len - j_start).min(FLASH_BC);
+                    let k_tile = &k_head[j_start * head_dim..(j_start + bc) * head_dim];
+                    let v_tile = &v_head[j_start * head_dim..(j_start + bc) * head_dim];
+
+                    // S_tile[br x bc] = scale * Q_tile[br x D] @ K_tile[bc x D]^T
+                    if let Some(tiles) = kv_packed_tiles {
+                        sgemm_prepacked_b(
+                            br,
+                            bc,
+                            head_dim,
+                            q_tile,
+                            &tiles[tile_idx].0,
+                            &mut scores[..br * bc],
+                            false,
+                            scale,
+                            0.0,
+                            false,
+                        )?;
+                    } else {
+                        tile_gemm(
+                            br,
+                            bc,
+                            head_dim,
+                            q_tile,
+                            k_tile,
+                            &mut scores[..br * bc],
+                            false,
+                            true,
+                            scale,
+                            0.0,
+                        )?;
+                    }
+
+                    // Apply causal mask only on tiles that cross the diagonal.
+                    if causal && j_start + bc > kv_offset + i_start + 1 {
+                        for r in 0..br {
+                            let qi = i_start + r;
+                            let max_valid_c = (kv_offset + qi + 1).saturating_sub(j_start);
+                            if max_valid_c < bc {
+                                scores[r * bc + max_valid_c..(r + 1) * bc].fill(f32::NEG_INFINITY);
+                            }
+                        }
+                    }
+
+                    // Online softmax update per query row in tile
+                    for r in 0..br {
+                        let score_row = &scores[r * bc..(r + 1) * bc];
+                        let mut row_max = f32::NEG_INFINITY;
+                        for &s in score_row {
+                            if s > row_max {
+                                row_max = s;
+                            }
+                        }
+                        let prob_row = &mut probs[r * bc..(r + 1) * bc];
+                        if row_max == f32::NEG_INFINITY {
+                            prob_row.fill(0.0);
+                            continue;
+                        }
+
+                        let m_prev = m_i[r];
+                        let m_new = m_prev.max(row_max);
+                        let alpha = if m_prev.is_finite() {
+                            (m_prev - m_new).exp()
+                        } else {
+                            0.0
+                        };
+
+                        simd_exp_sub_scalar_into(score_row, m_new, prob_row);
+                        let row_sum: f32 = prob_row.iter().copied().sum();
+
+                        let o_row = &mut o_tile[r * head_dim..(r + 1) * head_dim];
+                        if alpha == 0.0 {
+                            o_row.fill(0.0);
+                        } else if alpha != 1.0 {
+                            for ov in o_row.iter_mut() {
+                                *ov *= alpha;
+                            }
+                        }
+
+                        l_i[r] = l_i[r] * alpha + row_sum;
+                        m_i[r] = m_new;
+                    }
+
+                    // O_tile[br x D] += P_tile[br x bc] @ V_tile[bc x D]
+                    if let Some(tiles) = kv_packed_tiles {
+                        sgemm_prepacked_b(
+                            br,
+                            head_dim,
+                            bc,
+                            &probs[..br * bc],
+                            &tiles[tile_idx].1,
+                            &mut o_tile[..br * head_dim],
+                            false,
+                            1.0,
+                            1.0,
+                            false,
+                        )?;
+                    } else {
+                        tile_gemm(
+                            br,
+                            head_dim,
+                            bc,
+                            &probs[..br * bc],
+                            v_tile,
+                            &mut o_tile[..br * head_dim],
+                            false,
+                            false,
+                            1.0,
+                            1.0,
+                        )?;
+                    }
+
+                    j_start += FLASH_BC;
+                    tile_idx += 1;
+                }
+
+                // Normalize output tile and store logsumexp L_i
+                for r in 0..br {
+                    let qi = i_start + r;
+                    let dst_row = &mut out_head[qi * head_dim..(qi + 1) * head_dim];
+                    let li = l_i[r];
+                    if li > 0.0 {
+                        let inv_l = 1.0f32 / li;
+                        let src_row = &o_tile[r * head_dim..(r + 1) * head_dim];
+                        for (dst, &src) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *dst = src * inv_l;
+                        }
+                        if let Some(ref mut lse_h) = lse_head {
+                            lse_h[qi] = m_i[r] + li.ln();
+                        }
+                    } else {
+                        dst_row.fill(0.0);
+                        if let Some(ref mut lse_h) = lse_head {
+                            lse_h[qi] = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+
+                i_start += FLASH_BR;
+            }
+            Ok(())
+        })
+    };
+
+    if use_kv_group_par {
+        let pack_kv_tiles = |bkv: usize| -> OchreResult<Vec<(PackedB, PackedB)>> {
+            let kv_base = bkv * kv_head_stride;
+            let k_head = &k[kv_base..kv_base + kv_len * head_dim];
+            let v_head = &v[kv_base..kv_base + kv_len * head_dim];
+            let mut tiles = Vec::with_capacity(num_kv_tiles);
+            let mut j_start = 0usize;
+            while j_start < kv_len {
+                let bc = (kv_len - j_start).min(FLASH_BC);
+                let k_tile = &k_head[j_start * head_dim..(j_start + bc) * head_dim];
+                let v_tile = &v_head[j_start * head_dim..(j_start + bc) * head_dim];
+                let pk = PackedB::pack(k_tile, bc, head_dim, true)?;
+                let pv = PackedB::pack(v_tile, head_dim, bc, false)?;
+                tiles.push((pk, pv));
+                j_start += FLASH_BC;
+            }
+            Ok(tiles)
+        };
+        let q_grp_stride = group_size * q_head_stride;
+        let lse_grp_stride = group_size * q_len;
+        match lse {
+            Some(lse_buf) => out
+                .par_chunks_mut(q_grp_stride)
+                .zip(lse_buf.par_chunks_mut(lse_grp_stride))
+                .enumerate()
+                .try_for_each(|(bkv, (out_grp, lse_grp))| -> OchreResult<()> {
+                    let tiles = pack_kv_tiles(bkv)?;
+                    let base_bh = bkv * group_size;
+                    for g in 0..group_size {
+                        let o_h = &mut out_grp[g * q_head_stride..(g + 1) * q_head_stride];
+                        let l_h = &mut lse_grp[g * q_len..(g + 1) * q_len];
+                        run_head(base_bh + g, o_h, Some(l_h), Some(tiles.as_slice()))?;
+                    }
+                    Ok(())
+                })?,
+            None => out.par_chunks_mut(q_grp_stride).enumerate().try_for_each(
+                |(bkv, out_grp)| -> OchreResult<()> {
+                    let tiles = pack_kv_tiles(bkv)?;
+                    let base_bh = bkv * group_size;
+                    for g in 0..group_size {
+                        let o_h = &mut out_grp[g * q_head_stride..(g + 1) * q_head_stride];
+                        run_head(base_bh + g, o_h, None, Some(tiles.as_slice()))?;
+                    }
+                    Ok(())
+                },
+            )?,
+        }
+    } else if total_heads >= 2 {
         match lse {
             Some(lse_buf) => out
                 .par_chunks_mut(q_head_stride)
                 .zip(lse_buf.par_chunks_mut(q_len))
                 .enumerate()
                 .try_for_each(|(bh, (out_head, lse_head))| {
-                    run_head(bh, out_head, Some(lse_head))
+                    run_head(bh, out_head, Some(lse_head), None)
                 })?,
             None => out
                 .par_chunks_mut(q_head_stride)
                 .enumerate()
-                .try_for_each(|(bh, out_head)| run_head(bh, out_head, None))?,
+                .try_for_each(|(bh, out_head)| run_head(bh, out_head, None, None))?,
         }
     } else {
-        run_head(0, out, lse)?;
+        run_head(0, out, lse, None)?;
     }
 
     Ok(())
@@ -1218,27 +1239,19 @@ pub(crate) fn flash_attention_backward_into(
     let use_serial = (group_size == 1 && batch * num_heads >= 2) || (batch * num_kv_heads >= 2);
     let tile_gemm = if use_serial { sgemm_serial } else { sgemm };
 
-    let backward_one_head = |bh: usize,
-                             dq_head: &mut [f32],
+    let backward_kv_group = |b_kv: usize,
+                             dq_grp: &mut [f32],
                              dk_head: &mut [f32],
                              dv_head: &mut [f32]|
      -> OchreResult<()> {
-        let b = bh / num_heads;
-        let h = bh % num_heads;
-        let kv_h = h / group_size;
-
-        let q_head = &q[bh * q_head_stride..(bh + 1) * q_head_stride];
-        let do_head = &d_out[bh * q_head_stride..(bh + 1) * q_head_stride];
-        let out_head = &out[bh * q_head_stride..(bh + 1) * q_head_stride];
-        let lse_head = &lse[bh * q_len..(bh + 1) * q_len];
-
-        let kv_off = (b * num_kv_heads + kv_h) * kv_head_stride;
+        let base_bh = b_kv * group_size;
+        let kv_off = b_kv * kv_head_stride;
         let k_head = &k[kv_off..kv_off + kv_head_stride];
         let v_head = &v[kv_off..kv_off + kv_head_stride];
 
         FLASH_SCRATCH.with(|cell| -> OchreResult<()> {
             let mut scratch = cell.borrow_mut();
-            ensure_len(&mut scratch.d_row, q_len);
+            ensure_len(&mut scratch.d_row, group_size * q_len);
             ensure_len(&mut scratch.scores, FLASH_BR * FLASH_BC);
             ensure_len(&mut scratch.dp_tile, FLASH_BR * FLASH_BC);
             ensure_len(&mut scratch.probs, FLASH_BR * FLASH_BC);
@@ -1253,11 +1266,17 @@ pub(crate) fn flash_attention_backward_into(
                 ..
             } = &mut *scratch;
 
-            // D_i = sum_d dO[i, d] * O[i, d] (O(S) per head)
-            for (i, d_slot) in d_row[..q_len].iter_mut().enumerate() {
-                let o_r = &out_head[i * head_dim..(i + 1) * head_dim];
-                let do_r = &do_head[i * head_dim..(i + 1) * head_dim];
-                *d_slot = dot_f32(o_r, do_r);
+            // Precompute D_i = sum_d dO[i, d] * O[i, d] once for every query head in this KV group.
+            for g in 0..group_size {
+                let bh = base_bh + g;
+                let do_head = &d_out[bh * q_head_stride..(bh + 1) * q_head_stride];
+                let out_head = &out[bh * q_head_stride..(bh + 1) * q_head_stride];
+                let d_slice = &mut d_row[g * q_len..(g + 1) * q_len];
+                for (i, d_slot) in d_slice.iter_mut().enumerate() {
+                    let o_r = &out_head[i * head_dim..(i + 1) * head_dim];
+                    let do_r = &do_head[i * head_dim..(i + 1) * head_dim];
+                    *d_slot = dot_f32(o_r, do_r);
+                }
             }
 
             let mut j_start = 0usize;
@@ -1268,119 +1287,136 @@ pub(crate) fn flash_attention_backward_into(
                 let dk_tile = &mut dk_head[j_start * head_dim..(j_start + bc) * head_dim];
                 let dv_tile = &mut dv_head[j_start * head_dim..(j_start + bc) * head_dim];
 
-                let mut i_start = if causal {
+                // Pack K^T, V^T, and K ONCE per (b_kv, j_tile) and reuse across all `group_size`
+                // query heads and all `i_start` tiles (up to 16x less packing in GQA backward).
+                let pk_t = PackedB::pack(k_tile, bc, head_dim, true)?;
+                let pv_t = PackedB::pack(v_tile, bc, head_dim, true)?;
+                let pk_nt = PackedB::pack(k_tile, head_dim, bc, false)?;
+
+                let first_i = if causal {
                     j_start.saturating_sub(kv_offset)
                 } else {
                     0
                 };
-                while i_start < q_len {
-                    let br = (q_len - i_start).min(FLASH_BR);
-                    let q_tile = &q_head[i_start * head_dim..(i_start + br) * head_dim];
-                    let do_tile = &do_head[i_start * head_dim..(i_start + br) * head_dim];
-                    let dq_tile = &mut dq_head[i_start * head_dim..(i_start + br) * head_dim];
 
-                    // S_tile[br x bc] = scale * Q_tile[br x D] @ K_tile[bc x D]^T
-                    tile_gemm(
-                        br,
-                        bc,
-                        head_dim,
-                        q_tile,
-                        k_tile,
-                        &mut scores[..br * bc],
-                        false,
-                        true,
-                        scale,
-                        0.0,
-                    )?;
+                for g in 0..group_size {
+                    let bh = base_bh + g;
+                    let q_head = &q[bh * q_head_stride..(bh + 1) * q_head_stride];
+                    let do_head = &d_out[bh * q_head_stride..(bh + 1) * q_head_stride];
+                    let lse_head = &lse[bh * q_len..(bh + 1) * q_len];
+                    let dq_head = &mut dq_grp[g * q_head_stride..(g + 1) * q_head_stride];
+                    let d_slice = &d_row[g * q_len..(g + 1) * q_len];
 
-                    // dP_tile[br x bc] = dO_tile[br x D] @ V_tile[bc x D]^T
-                    tile_gemm(
-                        br,
-                        bc,
-                        head_dim,
-                        do_tile,
-                        v_tile,
-                        &mut dp_tile[..br * bc],
-                        false,
-                        true,
-                        1.0,
-                        0.0,
-                    )?;
+                    let mut i_start = first_i;
+                    while i_start < q_len {
+                        let br = (q_len - i_start).min(FLASH_BR);
+                        let q_tile = &q_head[i_start * head_dim..(i_start + br) * head_dim];
+                        let do_tile = &do_head[i_start * head_dim..(i_start + br) * head_dim];
+                        let dq_tile = &mut dq_head[i_start * head_dim..(i_start + br) * head_dim];
 
-                    // Elementwise P = exp(S - lse) and dS_scaled = P * (dP - D) * scale
-                    let check_causal = causal && j_start + bc > kv_offset + i_start + 1;
-                    for r in 0..br {
-                        let qi = i_start + r;
-                        let lse_i = lse_head[qi];
-                        let di = d_row[qi];
-                        let row_off = r * bc;
-                        let p_row = &mut probs[row_off..row_off + bc];
-                        let ds_row = &mut ds_tile[row_off..row_off + bc];
-                        if !lse_i.is_finite() {
-                            p_row.fill(0.0);
-                            ds_row.fill(0.0);
-                            continue;
+                        // S_tile[br x bc] = scale * Q_tile[br x D] @ K_tile[bc x D]^T
+                        sgemm_prepacked_b(
+                            br,
+                            bc,
+                            head_dim,
+                            q_tile,
+                            &pk_t,
+                            &mut scores[..br * bc],
+                            false,
+                            scale,
+                            0.0,
+                            false,
+                        )?;
+
+                        // dP_tile[br x bc] = dO_tile[br x D] @ V_tile[bc x D]^T
+                        sgemm_prepacked_b(
+                            br,
+                            bc,
+                            head_dim,
+                            do_tile,
+                            &pv_t,
+                            &mut dp_tile[..br * bc],
+                            false,
+                            1.0,
+                            0.0,
+                            false,
+                        )?;
+
+                        // Elementwise P = exp(S - lse) and dS_scaled = P * (dP - D) * scale
+                        let check_causal = causal && j_start + bc > kv_offset + i_start + 1;
+                        for r in 0..br {
+                            let qi = i_start + r;
+                            let lse_i = lse_head[qi];
+                            let di = d_slice[qi];
+                            let row_off = r * bc;
+                            let p_row = &mut probs[row_off..row_off + bc];
+                            let ds_row = &mut ds_tile[row_off..row_off + bc];
+                            if !lse_i.is_finite() {
+                                p_row.fill(0.0);
+                                ds_row.fill(0.0);
+                                continue;
+                            }
+                            let valid_c = if check_causal {
+                                (kv_offset + qi + 1).saturating_sub(j_start).min(bc)
+                            } else {
+                                bc
+                            };
+                            let s_row = &scores[row_off..row_off + valid_c];
+                            let dp_row = &dp_tile[row_off..row_off + valid_c];
+                            simd_exp_sub_scalar_into(s_row, lse_i, &mut p_row[..valid_c]);
+                            for c in 0..valid_c {
+                                ds_row[c] = p_row[c] * (dp_row[c] - di) * scale;
+                            }
+                            if valid_c < bc {
+                                p_row[valid_c..].fill(0.0);
+                                ds_row[valid_c..].fill(0.0);
+                            }
                         }
-                        let valid_c = if check_causal {
-                            (kv_offset + qi + 1).saturating_sub(j_start).min(bc)
-                        } else {
-                            bc
-                        };
-                        let s_row = &scores[row_off..row_off + valid_c];
-                        let dp_row = &dp_tile[row_off..row_off + valid_c];
-                        simd_exp_sub_scalar_into(s_row, lse_i, &mut p_row[..valid_c]);
-                        for c in 0..valid_c {
-                            ds_row[c] = p_row[c] * (dp_row[c] - di) * scale;
-                        }
-                        if valid_c < bc {
-                            p_row[valid_c..].fill(0.0);
-                            ds_row[valid_c..].fill(0.0);
-                        }
+
+                        // dV_tile[bc x D] += P_tile[br x bc]^T @ dO_tile[br x D]
+                        tile_gemm(
+                            bc,
+                            head_dim,
+                            br,
+                            &probs[..br * bc],
+                            do_tile,
+                            dv_tile,
+                            true,
+                            false,
+                            1.0,
+                            1.0,
+                        )?;
+
+                        // dK_tile[bc x D] += dS_scaled[br x bc]^T @ Q_tile[br x D]
+                        tile_gemm(
+                            bc,
+                            head_dim,
+                            br,
+                            &ds_tile[..br * bc],
+                            q_tile,
+                            dk_tile,
+                            true,
+                            false,
+                            1.0,
+                            1.0,
+                        )?;
+
+                        // dQ_tile[br x D] += dS_scaled[br x bc] @ K_tile[bc x D]
+                        sgemm_prepacked_b(
+                            br,
+                            head_dim,
+                            bc,
+                            &ds_tile[..br * bc],
+                            &pk_nt,
+                            dq_tile,
+                            false,
+                            1.0,
+                            1.0,
+                            false,
+                        )?;
+
+                        i_start += FLASH_BR;
                     }
-
-                    // dV_tile[bc x D] += P_tile[br x bc]^T @ dO_tile[br x D]
-                    tile_gemm(
-                        bc,
-                        head_dim,
-                        br,
-                        &probs[..br * bc],
-                        do_tile,
-                        dv_tile,
-                        true,
-                        false,
-                        1.0,
-                        1.0,
-                    )?;
-
-                    // dK_tile[bc x D] += dS_scaled[br x bc]^T @ Q_tile[br x D]
-                    tile_gemm(
-                        bc,
-                        head_dim,
-                        br,
-                        &ds_tile[..br * bc],
-                        q_tile,
-                        dk_tile,
-                        true,
-                        false,
-                        1.0,
-                        1.0,
-                    )?;
-
-                    // dQ_tile[br x D] += dS_scaled[br x bc] @ K_tile[bc x D]
-                    tile_gemm(
-                        br,
-                        head_dim,
-                        bc,
-                        &ds_tile[..br * bc],
-                        k_tile,
-                        dq_tile,
-                        false,
-                        false,
-                        1.0,
-                        1.0,
-                    )?;
-
-                    i_start += FLASH_BR;
                 }
                 j_start += FLASH_BC;
             }
@@ -1388,42 +1424,21 @@ pub(crate) fn flash_attention_backward_into(
         })
     };
 
-    if group_size == 1 && batch * num_heads >= 2 {
-        dq.par_chunks_mut(q_head_stride)
-            .zip(dk.par_chunks_mut(kv_head_stride))
-            .zip(dv.par_chunks_mut(kv_head_stride))
-            .enumerate()
-            .try_for_each(|(bh, ((dq_h, dk_h), dv_h))| backward_one_head(bh, dq_h, dk_h, dv_h))?;
-    } else if batch * num_kv_heads >= 2 {
-        let q_group_stride = group_size * q_head_stride;
+    let q_group_stride = group_size * q_head_stride;
+    if batch * num_kv_heads >= 2 {
         dq.par_chunks_mut(q_group_stride)
             .zip(dk.par_chunks_mut(kv_head_stride))
             .zip(dv.par_chunks_mut(kv_head_stride))
             .enumerate()
-            .try_for_each(|(b_kv, ((dq_grp, dk_h), dv_h))| -> OchreResult<()> {
-                let b = b_kv / num_kv_heads;
-                let kv_h = b_kv % num_kv_heads;
-                for g in 0..group_size {
-                    let h = kv_h * group_size + g;
-                    let bh = b * num_heads + h;
-                    let dq_h = &mut dq_grp[g * q_head_stride..(g + 1) * q_head_stride];
-                    backward_one_head(bh, dq_h, dk_h, dv_h)?;
-                }
-                Ok(())
+            .try_for_each(|(b_kv, ((dq_grp, dk_h), dv_h))| {
+                backward_kv_group(b_kv, dq_grp, dk_h, dv_h)
             })?;
     } else {
-        for b in 0..batch {
-            for kv_h in 0..num_kv_heads {
-                let kv_off = (b * num_kv_heads + kv_h) * kv_head_stride;
-                let dk_h = &mut dk[kv_off..kv_off + kv_head_stride];
-                let dv_h = &mut dv[kv_off..kv_off + kv_head_stride];
-                for g in 0..group_size {
-                    let h = kv_h * group_size + g;
-                    let bh = b * num_heads + h;
-                    let dq_h = &mut dq[bh * q_head_stride..(bh + 1) * q_head_stride];
-                    backward_one_head(bh, dq_h, dk_h, dv_h)?;
-                }
-            }
+        for b_kv in 0..(batch * num_kv_heads) {
+            let dq_grp = &mut dq[b_kv * q_group_stride..(b_kv + 1) * q_group_stride];
+            let dk_h = &mut dk[b_kv * kv_head_stride..(b_kv + 1) * kv_head_stride];
+            let dv_h = &mut dv[b_kv * kv_head_stride..(b_kv + 1) * kv_head_stride];
+            backward_kv_group(b_kv, dq_grp, dk_h, dv_h)?;
         }
     }
 

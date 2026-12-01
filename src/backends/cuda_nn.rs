@@ -341,6 +341,9 @@ struct NnPtxFuncs {
     gru_seq_bwd_f32: CuFunction,
     lstm_seq_fwd_f32: CuFunction,
     lstm_seq_bwd_f32: CuFunction,
+    // Cooperative persistent shared-memory-pinned W_hh forward kernels (H <= 128, 1 launch, 0 L2 reload)
+    gru_coop_fwd_f32: CuFunction,
+    lstm_coop_fwd_f32: CuFunction,
     rope_fwd_bwd_f32: CuFunction,
     swiglu_fwd_f32: CuFunction,
     swiglu_bwd_f32: CuFunction,
@@ -400,6 +403,34 @@ type FnCuGraphInstantiateV2 =
 type FnCuGraphLaunch = unsafe extern "C" fn(CuGraphExec, CuStream) -> i32;
 type FnCuGraphExecDestroy = unsafe extern "C" fn(CuGraphExec) -> i32;
 type FnCuGraphDestroy = unsafe extern "C" fn(CuGraph) -> i32;
+
+const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
+const CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH: i32 = 95;
+
+type FnCuDeviceGet = unsafe extern "C" fn(*mut i32, i32) -> i32;
+type FnCuDeviceGetAttribute = unsafe extern "C" fn(*mut i32, i32, i32) -> i32;
+type FnCuOccupancyMaxActiveBlocksPerSm =
+    unsafe extern "C" fn(*mut i32, CuFunction, i32, usize) -> i32;
+type FnCuLaunchCooperativeKernel = unsafe extern "C" fn(
+    CuFunction,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    CuStream,
+    *mut *mut c_void,
+) -> i32;
+
+#[derive(Clone, Copy)]
+struct CudaCoopApi {
+    cu_device_get: FnCuDeviceGet,
+    cu_device_get_attribute: FnCuDeviceGetAttribute,
+    cu_occupancy_max_active_blocks: FnCuOccupancyMaxActiveBlocksPerSm,
+    cu_launch_cooperative_kernel: FnCuLaunchCooperativeKernel,
+}
 
 #[derive(Clone, Copy)]
 struct CudaGraphApi {
@@ -485,6 +516,7 @@ struct CudaNnRuntime {
     cu_launch_kernel: FnCuLaunchKernel,
     cu_ctx_synchronize: FnCuCtxSynchronize,
     graph_api: Option<CudaGraphApi>,
+    coop_api: Option<CudaCoopApi>,
     contexts: Mutex<HashMap<usize, Box<Mutex<CudaNnCtxState>>>>,
 }
 
@@ -5842,6 +5874,672 @@ LQB_DONE:
     ret;
 }
 
+.visible .entry ochre_gru_coop_fwd_f32(
+    .param .u64 p_gi_all,
+    .param .u64 p_w_hh,
+    .param .u64 p_biases,
+    .param .u64 p_h0,
+    .param .u64 p_h_a,
+    .param .u64 p_h_b,
+    .param .u64 p_bar,
+    .param .u64 p_all_h,
+    .param .u64 p_hn,
+    .param .u64 p_layer_out,
+    .param .u64 p_r_all,
+    .param .u64 p_z_all,
+    .param .u64 p_n_all,
+    .param .u64 p_ghn_all,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir,
+    .param .u32 p_save_cache
+)
+{
+    .shared .f32 smem_w_gc[1536];
+    .reg .pred %p<7>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<30>;
+    .reg .f32 %f<32>;
+
+    mov.u32 %r1, %ctaid.x;         // c = 0..h/4-1
+    mov.u32 %r2, %tid.x;           // tid = b * 4 + jl
+    mov.u32 %r3, %ntid.x;          // block_x = batch * 4
+    mov.u32 %r4, %nctaid.x;        // grid_x = h / 4
+    shr.u32 %r5, %r2, 2;           // b
+    and.b32 %r6, %r2, 3;           // jl
+    shl.b32 %r7, %r1, 2;           // j_base = c * 4
+    add.u32 %r8, %r7, %r6;         // j = c * 4 + jl
+
+    cvt.u64.u32 %rd1, %r5;         // b
+    cvt.u64.u32 %rd2, %r8;         // j
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+
+    // Cooperatively load W_hh rows for our 4 hidden indices (3 gates * 4 * h) into smem_w_gc
+    mul.lo.u64 %rd6, %rd5, 12;     // total_w = 12 * h
+    cvt.u64.u32 %rd7, %r2;         // idx = tid
+    cvt.u64.u32 %rd8, %r3;         // stride = block_x
+    cvt.u64.u32 %rd9, %r7;         // j_base
+    mov.u64 %rd10, smem_w_gc;
+    ld.param.u64 %rd11, [p_w_hh];
+GC_LOAD_W:
+    setp.ge.u64 %p1, %rd7, %rd6;
+    @%p1 bra GC_LOAD_W_DONE;
+    div.u64 %rd12, %rd7, %rd5;     // row_local = 0..11
+    rem.u64 %rd13, %rd7, %rd5;     // k = 0..h-1
+    shr.u64 %rd14, %rd12, 2;       // gate = 0..2
+    and.b64 %rd15, %rd12, 3;       // jl_w = 0..3
+    mul.lo.u64 %rd16, %rd14, %rd5;
+    add.u64 %rd16, %rd16, %rd9;
+    add.u64 %rd16, %rd16, %rd15;   // global_row = gate * h + j_base + jl_w
+    mul.lo.u64 %rd16, %rd16, %rd5;
+    add.u64 %rd16, %rd16, %rd13;
+    shl.b64 %rd16, %rd16, 2;
+    add.u64 %rd16, %rd11, %rd16;
+    ld.global.nc.f32 %f1, [%rd16];
+    shl.b64 %rd17, %rd7, 2;
+    add.u64 %rd17, %rd10, %rd17;
+    st.shared.f32 [%rd17], %f1;
+    add.u64 %rd7, %rd7, %rd8;
+    bra GC_LOAD_W;
+GC_LOAD_W_DONE:
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh = batch * h
+    mul.lo.u64 %rd7, %rd1, %rd5;   // b * h
+    add.u64 %rd8, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd9, %rd8, 2;         // idx * 4
+    shl.b64 %rd11, %rd5, 2;        // h_bytes = h * 4
+
+    // Initialize h_cur from h0 (or 0.0) into p_h_a[idx]
+    mov.f32 %f1, 0f00000000;
+    ld.param.u64 %rd12, [p_h0];
+    setp.eq.u64 %p2, %rd12, 0;
+    @%p2 bra GC_H0_SET;
+    add.u64 %rd12, %rd12, %rd9;
+    ld.global.f32 %f1, [%rd12];
+GC_H0_SET:
+    ld.param.u64 %rd13, [p_h_a];   // h_in
+    ld.param.u64 %rd14, [p_h_b];   // h_out
+    add.u64 %rd15, %rd13, %rd9;
+    st.global.f32 [%rd15], %f1;
+
+    ld.param.u32 %r9, [p_save_cache];
+    setp.eq.u32 %p3, %r9, 0;
+    @%p3 bra GC_NO_H0_SAVE;
+    ld.param.u64 %rd15, [p_all_h];
+    add.u64 %rd15, %rd15, %rd9;
+    st.global.f32 [%rd15], %f1;
+GC_NO_H0_SAVE:
+
+    // Initial cooperative grid barrier so all CTAs see initialized h_a
+    ld.param.u64 %rd29, [p_bar];
+    mov.u32 %r10, %r4;             // bar_target = grid_x
+    bar.sync 0;
+    setp.ne.u32 %p4, %r2, 0;
+    @%p4 bra GC_BAR0_DONE;
+    membar.gl;
+    atom.global.add.u32 %r11, [%rd29], 1;
+GC_BAR0_SPIN:
+    ld.volatile.global.u32 %r11, [%rd29];
+    setp.lt.u32 %p5, %r11, %r10;
+    @%p5 bra GC_BAR0_SPIN;
+    membar.gl;
+GC_BAR0_DONE:
+    bar.sync 0;
+
+    // Preload packed biases [br_sum, bz_sum, bi_n, bh_n] for column j
+    shl.b64 %rd15, %rd2, 2;        // j * 4
+    ld.param.u64 %rd16, [p_biases];
+    add.u64 %rd16, %rd16, %rd15;
+    ld.global.f32 %f2, [%rd16];    // br_sum
+    add.u64 %rd16, %rd16, %rd11;
+    ld.global.f32 %f3, [%rd16];    // bz_sum
+    add.u64 %rd16, %rd16, %rd11;
+    ld.global.f32 %f4, [%rd16];    // bi_n
+    add.u64 %rd16, %rd16, %rd11;
+    ld.global.f32 %f5, [%rd16];    // bh_n
+
+    // Precompute shared-memory base pointers for this thread's jl across gates 0, 1, 2
+    cvt.u64.u32 %rd15, %r6;        // jl
+    mul.lo.u64 %rd15, %rd15, %rd5;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd16, %rd10, %rd15;   // &smem_w_gc[(0*4 + jl)*h]
+    shl.b64 %rd17, %rd11, 2;       // 4 * h * 4 bytes (gate stride)
+    add.u64 %rd18, %rd16, %rd17;   // &smem_w_gc[(1*4 + jl)*h]
+    add.u64 %rd19, %rd18, %rd17;   // &smem_w_gc[(2*4 + jl)*h]
+
+    mov.f32 %f20, 0fC2A00000;      // -80.0
+    mov.f32 %f21, 0f42A00000;      // +80.0
+    mov.f32 %f22, 0fC2200000;      // -40.0
+    mov.f32 %f23, 0f42200000;      // +40.0
+    mov.f32 %f24, 0f3FB8AA3B;      // log2(e)
+    mov.f32 %f25, 0f3F800000;      // 1.0
+
+    ld.param.u32 %r9, [p_dir];
+    mov.u64 %rd20, 0;              // step
+GC_STEP:
+    setp.ge.u64 %p1, %rd20, %rd4;
+    @%p1 bra GC_FINISH;
+
+    setp.eq.u32 %p4, %r9, 0;
+    sub.u64 %rd21, %rd4, 1;
+    sub.u64 %rd21, %rd21, %rd20;
+    selp.u64 %rd21, %rd20, %rd21, %p4; // t
+
+    // Dot product against shared-memory-pinned W_hh (zero global weight reads!)
+    mov.f32 %f6, 0f00000000;       // gh_r
+    mov.f32 %f7, 0f00000000;       // gh_z
+    mov.f32 %f8, 0f00000000;       // gh_n
+    shl.b64 %rd22, %rd7, 2;        // b * h * 4
+    add.u64 %rd22, %rd13, %rd22;   // &h_in[b * h]
+    mov.u64 %rd23, 0;              // k_bytes = 0
+GC_DOT:
+    setp.ge.u64 %p5, %rd23, %rd11;
+    @%p5 bra GC_DOT_END;
+    add.u64 %rd24, %rd22, %rd23;
+    ld.global.f32 %f9, [%rd24];
+    add.u64 %rd25, %rd16, %rd23;
+    ld.shared.f32 %f10, [%rd25];
+    fma.rn.f32 %f6, %f9, %f10, %f6;
+    add.u64 %rd25, %rd18, %rd23;
+    ld.shared.f32 %f10, [%rd25];
+    fma.rn.f32 %f7, %f9, %f10, %f7;
+    add.u64 %rd25, %rd19, %rd23;
+    ld.shared.f32 %f10, [%rd25];
+    fma.rn.f32 %f8, %f9, %f10, %f8;
+    add.u64 %rd23, %rd23, 4;
+    bra GC_DOT;
+GC_DOT_END:
+
+    // bt = b * seq_len + t, gi_all[bt * 3h + j]
+    mul.lo.u64 %rd22, %rd1, %rd4;
+    add.u64 %rd22, %rd22, %rd21;   // bt
+    mul.lo.u64 %rd23, %rd5, 3;
+    mul.lo.u64 %rd23, %rd22, %rd23;
+    add.u64 %rd23, %rd23, %rd2;
+    shl.b64 %rd23, %rd23, 2;
+    ld.param.u64 %rd24, [p_gi_all];
+    add.u64 %rd24, %rd24, %rd23;
+
+    // r = sigmoid(gi_r + gh_r + br_sum)
+    ld.global.f32 %f11, [%rd24];
+    add.f32 %f11, %f11, %f6;
+    add.f32 %f11, %f11, %f2;
+    neg.f32 %f11, %f11;
+    max.f32 %f11, %f11, %f20;
+    min.f32 %f11, %f11, %f21;
+    mul.f32 %f11, %f11, %f24;
+    ex2.approx.f32 %f11, %f11;
+    add.f32 %f11, %f25, %f11;
+    div.rn.f32 %f26, %f25, %f11;   // r
+
+    // z = sigmoid(gi_z + gh_z + bz_sum)
+    add.u64 %rd24, %rd24, %rd11;
+    ld.global.f32 %f11, [%rd24];
+    add.f32 %f11, %f11, %f7;
+    add.f32 %f11, %f11, %f3;
+    neg.f32 %f11, %f11;
+    max.f32 %f11, %f11, %f20;
+    min.f32 %f11, %f11, %f21;
+    mul.f32 %f11, %f11, %f24;
+    ex2.approx.f32 %f11, %f11;
+    add.f32 %f11, %f25, %f11;
+    div.rn.f32 %f27, %f25, %f11;   // z
+
+    // ghn = gh_n + bh_n; n = tanh(gi_n + bi_n + r * ghn)
+    add.u64 %rd24, %rd24, %rd11;
+    ld.global.f32 %f11, [%rd24];
+    add.f32 %f28, %f8, %f5;        // ghn
+    add.f32 %f11, %f11, %f4;
+    fma.rn.f32 %f11, %f26, %f28, %f11;
+    add.f32 %f12, %f11, %f11;
+    max.f32 %f12, %f12, %f22;
+    min.f32 %f12, %f12, %f23;
+    mul.f32 %f12, %f12, %f24;
+    ex2.approx.f32 %f12, %f12;
+    sub.f32 %f13, %f12, %f25;
+    add.f32 %f14, %f12, %f25;
+    div.rn.f32 %f29, %f13, %f14;   // n
+
+    // h_cur = (1 - z) * n + z * h_prev
+    sub.f32 %f15, %f25, %f27;
+    mul.f32 %f30, %f15, %f29;
+    fma.rn.f32 %f1, %f27, %f1, %f30;
+
+    // Write layer_out and h_out
+    ld.param.u64 %rd23, [p_out_dim];
+    ld.param.u64 %rd24, [p_dir_off];
+    mul.lo.u64 %rd25, %rd22, %rd23;
+    add.u64 %rd25, %rd25, %rd24;
+    add.u64 %rd25, %rd25, %rd2;
+    shl.b64 %rd25, %rd25, 2;
+    ld.param.u64 %rd24, [p_layer_out];
+    add.u64 %rd24, %rd24, %rd25;
+    st.global.f32 [%rd24], %f1;
+
+    add.u64 %rd25, %rd14, %rd9;
+    st.global.f32 [%rd25], %f1;
+
+    @%p3 bra GC_NEXT;
+    mul.lo.u64 %rd23, %rd20, %rd6;
+    add.u64 %rd23, %rd23, %rd8;
+    shl.b64 %rd23, %rd23, 2;
+    ld.param.u64 %rd24, [p_r_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f26;
+    ld.param.u64 %rd24, [p_z_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f27;
+    ld.param.u64 %rd24, [p_n_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f29;
+    ld.param.u64 %rd24, [p_ghn_all];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f28;
+    shl.b64 %rd25, %rd6, 2;
+    add.u64 %rd23, %rd23, %rd25;
+    ld.param.u64 %rd24, [p_all_h];
+    add.u64 %rd24, %rd24, %rd23;
+    st.global.f32 [%rd24], %f1;
+
+GC_NEXT:
+    add.u64 %rd20, %rd20, 1;
+    setp.ge.u64 %p6, %rd20, %rd4;
+    @%p6 bra GC_FINISH;
+
+    // Cooperative grid barrier before next timestep
+    add.u32 %r10, %r10, %r4;
+    bar.sync 0;
+    setp.ne.u32 %p4, %r2, 0;
+    @%p4 bra GC_BAR_DONE;
+    membar.gl;
+    atom.global.add.u32 %r11, [%rd29], 1;
+GC_BAR_SPIN:
+    ld.volatile.global.u32 %r11, [%rd29];
+    setp.lt.u32 %p5, %r11, %r10;
+    @%p5 bra GC_BAR_SPIN;
+    membar.gl;
+GC_BAR_DONE:
+    bar.sync 0;
+
+    // Swap h_in (%rd13) <-> h_out (%rd14)
+    mov.u64 %rd26, %rd13;
+    mov.u64 %rd13, %rd14;
+    mov.u64 %rd14, %rd26;
+    bra GC_STEP;
+
+GC_FINISH:
+    ld.param.u64 %rd12, [p_hn];
+    setp.eq.u64 %p2, %rd12, 0;
+    @%p2 bra GC_DONE;
+    add.u64 %rd12, %rd12, %rd9;
+    st.global.f32 [%rd12], %f1;
+GC_DONE:
+    ret;
+}
+
+.visible .entry ochre_lstm_coop_fwd_f32(
+    .param .u64 p_gi_all,
+    .param .u64 p_w_hh,
+    .param .u64 p_b_total,
+    .param .u64 p_h0,
+    .param .u64 p_c0,
+    .param .u64 p_h_a,
+    .param .u64 p_h_b,
+    .param .u64 p_bar,
+    .param .u64 p_all_h,
+    .param .u64 p_all_c,
+    .param .u64 p_hn,
+    .param .u64 p_cn,
+    .param .u64 p_layer_out,
+    .param .u64 p_i_all,
+    .param .u64 p_f_all,
+    .param .u64 p_g_all,
+    .param .u64 p_o_all,
+    .param .u64 p_tc_all,
+    .param .u64 p_batch,
+    .param .u64 p_seq_len,
+    .param .u64 p_h,
+    .param .u64 p_out_dim,
+    .param .u64 p_dir_off,
+    .param .u32 p_dir,
+    .param .u32 p_save_cache
+)
+{
+    .shared .f32 smem_w_lc[2048];
+    .reg .pred %p<7>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<32>;
+    .reg .f32 %f<34>;
+
+    mov.u32 %r1, %ctaid.x;         // c = 0..h/4-1
+    mov.u32 %r2, %tid.x;           // tid = b * 4 + jl
+    mov.u32 %r3, %ntid.x;          // block_x = batch * 4
+    mov.u32 %r4, %nctaid.x;        // grid_x = h / 4
+    shr.u32 %r5, %r2, 2;           // b
+    and.b32 %r6, %r2, 3;           // jl
+    shl.b32 %r7, %r1, 2;           // j_base = c * 4
+    add.u32 %r8, %r7, %r6;         // j = c * 4 + jl
+
+    cvt.u64.u32 %rd1, %r5;         // b
+    cvt.u64.u32 %rd2, %r8;         // j
+    ld.param.u64 %rd3, [p_batch];
+    ld.param.u64 %rd4, [p_seq_len];
+    ld.param.u64 %rd5, [p_h];
+
+    // Cooperatively load W_hh rows for our 4 hidden indices (4 gates * 4 * h) into smem_w_lc
+    shl.b64 %rd6, %rd5, 4;         // total_w = 16 * h
+    cvt.u64.u32 %rd7, %r2;         // idx = tid
+    cvt.u64.u32 %rd8, %r3;         // stride = block_x
+    cvt.u64.u32 %rd9, %r7;         // j_base
+    mov.u64 %rd10, smem_w_lc;
+    ld.param.u64 %rd11, [p_w_hh];
+LC_LOAD_W:
+    setp.ge.u64 %p1, %rd7, %rd6;
+    @%p1 bra LC_LOAD_W_DONE;
+    div.u64 %rd12, %rd7, %rd5;     // row_local = 0..15
+    rem.u64 %rd13, %rd7, %rd5;     // k = 0..h-1
+    shr.u64 %rd14, %rd12, 2;       // gate = 0..3
+    and.b64 %rd15, %rd12, 3;       // jl_w = 0..3
+    mul.lo.u64 %rd16, %rd14, %rd5;
+    add.u64 %rd16, %rd16, %rd9;
+    add.u64 %rd16, %rd16, %rd15;
+    mul.lo.u64 %rd16, %rd16, %rd5;
+    add.u64 %rd16, %rd16, %rd13;
+    shl.b64 %rd16, %rd16, 2;
+    add.u64 %rd16, %rd11, %rd16;
+    ld.global.nc.f32 %f1, [%rd16];
+    shl.b64 %rd17, %rd7, 2;
+    add.u64 %rd17, %rd10, %rd17;
+    st.shared.f32 [%rd17], %f1;
+    add.u64 %rd7, %rd7, %rd8;
+    bra LC_LOAD_W;
+LC_LOAD_W_DONE:
+
+    mul.lo.u64 %rd6, %rd3, %rd5;   // bh
+    mul.lo.u64 %rd7, %rd1, %rd5;   // b * h
+    add.u64 %rd8, %rd7, %rd2;      // idx = b * h + j
+    shl.b64 %rd9, %rd8, 2;         // idx * 4
+    shl.b64 %rd11, %rd5, 2;        // h_bytes = h * 4
+
+    mov.f32 %f1, 0f00000000;       // h_cur
+    ld.param.u64 %rd12, [p_h0];
+    setp.eq.u64 %p2, %rd12, 0;
+    @%p2 bra LC_H0_SET;
+    add.u64 %rd12, %rd12, %rd9;
+    ld.global.f32 %f1, [%rd12];
+LC_H0_SET:
+    mov.f32 %f2, 0f00000000;       // c_cur (kept in register!)
+    ld.param.u64 %rd12, [p_c0];
+    setp.eq.u64 %p2, %rd12, 0;
+    @%p2 bra LC_C0_SET;
+    add.u64 %rd12, %rd12, %rd9;
+    ld.global.f32 %f2, [%rd12];
+LC_C0_SET:
+    ld.param.u64 %rd13, [p_h_a];   // h_in
+    ld.param.u64 %rd14, [p_h_b];   // h_out
+    add.u64 %rd15, %rd13, %rd9;
+    st.global.f32 [%rd15], %f1;
+
+    ld.param.u32 %r9, [p_save_cache];
+    setp.eq.u32 %p3, %r9, 0;
+    @%p3 bra LC_NO_INIT_SAVE;
+    ld.param.u64 %rd15, [p_all_h];
+    add.u64 %rd15, %rd15, %rd9;
+    st.global.f32 [%rd15], %f1;
+    ld.param.u64 %rd15, [p_all_c];
+    add.u64 %rd15, %rd15, %rd9;
+    st.global.f32 [%rd15], %f2;
+LC_NO_INIT_SAVE:
+
+    // Initial cooperative grid barrier
+    ld.param.u64 %rd31, [p_bar];
+    mov.u32 %r10, %r4;
+    bar.sync 0;
+    setp.ne.u32 %p4, %r2, 0;
+    @%p4 bra LC_BAR0_DONE;
+    membar.gl;
+    atom.global.add.u32 %r11, [%rd31], 1;
+LC_BAR0_SPIN:
+    ld.volatile.global.u32 %r11, [%rd31];
+    setp.lt.u32 %p5, %r11, %r10;
+    @%p5 bra LC_BAR0_SPIN;
+    membar.gl;
+LC_BAR0_DONE:
+    bar.sync 0;
+
+    // Preload biases [bi, bf, bg, bo]
+    shl.b64 %rd15, %rd2, 2;
+    ld.param.u64 %rd16, [p_b_total];
+    add.u64 %rd16, %rd16, %rd15;
+    ld.global.f32 %f3, [%rd16];    // bi
+    add.u64 %rd16, %rd16, %rd11;
+    ld.global.f32 %f4, [%rd16];    // bf
+    add.u64 %rd16, %rd16, %rd11;
+    ld.global.f32 %f5, [%rd16];    // bg
+    add.u64 %rd16, %rd16, %rd11;
+    ld.global.f32 %f6, [%rd16];    // bo
+
+    // Precompute shared-memory base pointers for gates 0, 1, 2, 3
+    cvt.u64.u32 %rd15, %r6;        // jl
+    mul.lo.u64 %rd15, %rd15, %rd5;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd16, %rd10, %rd15;   // gate 0 (i)
+    shl.b64 %rd17, %rd11, 2;       // 4 * h * 4 bytes
+    add.u64 %rd18, %rd16, %rd17;   // gate 1 (f)
+    add.u64 %rd19, %rd18, %rd17;   // gate 2 (g)
+    add.u64 %rd20, %rd19, %rd17;   // gate 3 (o)
+
+    mov.f32 %f20, 0fC2A00000;      // -80.0
+    mov.f32 %f21, 0f42A00000;      // +80.0
+    mov.f32 %f22, 0fC2200000;      // -40.0
+    mov.f32 %f23, 0f42200000;      // +40.0
+    mov.f32 %f24, 0f3FB8AA3B;      // log2(e)
+    mov.f32 %f25, 0f3F800000;      // 1.0
+
+    ld.param.u32 %r9, [p_dir];
+    mov.u64 %rd21, 0;              // step
+LC_STEP:
+    setp.ge.u64 %p1, %rd21, %rd4;
+    @%p1 bra LC_FINISH;
+
+    setp.eq.u32 %p4, %r9, 0;
+    sub.u64 %rd22, %rd4, 1;
+    sub.u64 %rd22, %rd22, %rd21;
+    selp.u64 %rd22, %rd21, %rd22, %p4; // t
+
+    // Dot product against shared-memory-pinned W_hh (zero global weight reads!)
+    mov.f32 %f7, 0f00000000;       // gh_i
+    mov.f32 %f8, 0f00000000;       // gh_f
+    mov.f32 %f9, 0f00000000;       // gh_g
+    mov.f32 %f10, 0f00000000;      // gh_o
+    shl.b64 %rd23, %rd7, 2;        // b * h * 4
+    add.u64 %rd23, %rd13, %rd23;   // &h_in[b * h]
+    mov.u64 %rd24, 0;              // k_bytes
+LC_DOT:
+    setp.ge.u64 %p5, %rd24, %rd11;
+    @%p5 bra LC_DOT_END;
+    add.u64 %rd25, %rd23, %rd24;
+    ld.global.f32 %f11, [%rd25];
+    add.u64 %rd26, %rd16, %rd24;
+    ld.shared.f32 %f12, [%rd26];
+    fma.rn.f32 %f7, %f11, %f12, %f7;
+    add.u64 %rd26, %rd18, %rd24;
+    ld.shared.f32 %f12, [%rd26];
+    fma.rn.f32 %f8, %f11, %f12, %f8;
+    add.u64 %rd26, %rd19, %rd24;
+    ld.shared.f32 %f12, [%rd26];
+    fma.rn.f32 %f9, %f11, %f12, %f9;
+    add.u64 %rd26, %rd20, %rd24;
+    ld.shared.f32 %f12, [%rd26];
+    fma.rn.f32 %f10, %f11, %f12, %f10;
+    add.u64 %rd24, %rd24, 4;
+    bra LC_DOT;
+LC_DOT_END:
+
+    // bt = b * seq_len + t, gi_all[bt * 4h + j]
+    mul.lo.u64 %rd23, %rd1, %rd4;
+    add.u64 %rd23, %rd23, %rd22;   // bt
+    shl.b64 %rd24, %rd5, 2;        // 4h elements
+    mul.lo.u64 %rd24, %rd23, %rd24;
+    add.u64 %rd24, %rd24, %rd2;
+    shl.b64 %rd24, %rd24, 2;
+    ld.param.u64 %rd25, [p_gi_all];
+    add.u64 %rd25, %rd25, %rd24;
+
+    // i = sigmoid(gi_i + gh_i + bi)
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f7;
+    add.f32 %f13, %f13, %f3;
+    neg.f32 %f13, %f13;
+    max.f32 %f13, %f13, %f20;
+    min.f32 %f13, %f13, %f21;
+    mul.f32 %f13, %f13, %f24;
+    ex2.approx.f32 %f13, %f13;
+    add.f32 %f13, %f25, %f13;
+    div.rn.f32 %f26, %f25, %f13;   // iv
+
+    // f = sigmoid(gi_f + gh_f + bf)
+    add.u64 %rd25, %rd25, %rd11;
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f8;
+    add.f32 %f13, %f13, %f4;
+    neg.f32 %f13, %f13;
+    max.f32 %f13, %f13, %f20;
+    min.f32 %f13, %f13, %f21;
+    mul.f32 %f13, %f13, %f24;
+    ex2.approx.f32 %f13, %f13;
+    add.f32 %f13, %f25, %f13;
+    div.rn.f32 %f27, %f25, %f13;   // fv
+
+    // g = tanh(gi_g + gh_g + bg)
+    add.u64 %rd25, %rd25, %rd11;
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f9;
+    add.f32 %f13, %f13, %f5;
+    add.f32 %f14, %f13, %f13;
+    max.f32 %f14, %f14, %f22;
+    min.f32 %f14, %f14, %f23;
+    mul.f32 %f14, %f14, %f24;
+    ex2.approx.f32 %f14, %f14;
+    sub.f32 %f15, %f14, %f25;
+    add.f32 %f16, %f14, %f25;
+    div.rn.f32 %f28, %f15, %f16;   // gv
+
+    // o = sigmoid(gi_o + gh_o + bo)
+    add.u64 %rd25, %rd25, %rd11;
+    ld.global.f32 %f13, [%rd25];
+    add.f32 %f13, %f13, %f10;
+    add.f32 %f13, %f13, %f6;
+    neg.f32 %f13, %f13;
+    max.f32 %f13, %f13, %f20;
+    min.f32 %f13, %f13, %f21;
+    mul.f32 %f13, %f13, %f24;
+    ex2.approx.f32 %f13, %f13;
+    add.f32 %f13, %f25, %f13;
+    div.rn.f32 %f29, %f25, %f13;   // ov
+
+    // c_new = fv * c_prev + iv * gv; tc = tanh(c_new); h_new = ov * tc
+    mul.f32 %f2, %f27, %f2;
+    fma.rn.f32 %f2, %f26, %f28, %f2;
+    add.f32 %f14, %f2, %f2;
+    max.f32 %f14, %f14, %f22;
+    min.f32 %f14, %f14, %f23;
+    mul.f32 %f14, %f14, %f24;
+    ex2.approx.f32 %f14, %f14;
+    sub.f32 %f15, %f14, %f25;
+    add.f32 %f16, %f14, %f25;
+    div.rn.f32 %f30, %f15, %f16;   // tc
+    mul.f32 %f1, %f29, %f30;       // h_new
+
+    // Write layer_out and h_out
+    ld.param.u64 %rd24, [p_out_dim];
+    ld.param.u64 %rd25, [p_dir_off];
+    mul.lo.u64 %rd26, %rd23, %rd24;
+    add.u64 %rd26, %rd26, %rd25;
+    add.u64 %rd26, %rd26, %rd2;
+    shl.b64 %rd26, %rd26, 2;
+    ld.param.u64 %rd27, [p_layer_out];
+    add.u64 %rd27, %rd27, %rd26;
+    st.global.f32 [%rd27], %f1;
+
+    add.u64 %rd26, %rd14, %rd9;
+    st.global.f32 [%rd26], %f1;
+
+    @%p3 bra LC_NEXT;
+    mul.lo.u64 %rd24, %rd21, %rd6;
+    add.u64 %rd24, %rd24, %rd8;
+    shl.b64 %rd24, %rd24, 2;
+    ld.param.u64 %rd25, [p_i_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f26;
+    ld.param.u64 %rd25, [p_f_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f27;
+    ld.param.u64 %rd25, [p_g_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f28;
+    ld.param.u64 %rd25, [p_o_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f29;
+    ld.param.u64 %rd25, [p_tc_all];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f30;
+    shl.b64 %rd26, %rd6, 2;
+    add.u64 %rd24, %rd24, %rd26;
+    ld.param.u64 %rd25, [p_all_h];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f1;
+    ld.param.u64 %rd25, [p_all_c];
+    add.u64 %rd25, %rd25, %rd24;
+    st.global.f32 [%rd25], %f2;
+
+LC_NEXT:
+    add.u64 %rd21, %rd21, 1;
+    setp.ge.u64 %p6, %rd21, %rd4;
+    @%p6 bra LC_FINISH;
+
+    // Cooperative grid barrier before next timestep
+    add.u32 %r10, %r10, %r4;
+    bar.sync 0;
+    setp.ne.u32 %p4, %r2, 0;
+    @%p4 bra LC_BAR_DONE;
+    membar.gl;
+    atom.global.add.u32 %r11, [%rd31], 1;
+LC_BAR_SPIN:
+    ld.volatile.global.u32 %r11, [%rd31];
+    setp.lt.u32 %p5, %r11, %r10;
+    @%p5 bra LC_BAR_SPIN;
+    membar.gl;
+LC_BAR_DONE:
+    bar.sync 0;
+
+    // Swap h_in (%rd13) <-> h_out (%rd14)
+    mov.u64 %rd28, %rd13;
+    mov.u64 %rd13, %rd14;
+    mov.u64 %rd14, %rd28;
+    bra LC_STEP;
+
+LC_FINISH:
+    ld.param.u64 %rd12, [p_hn];
+    setp.eq.u64 %p2, %rd12, 0;
+    @%p2 bra LC_CN;
+    add.u64 %rd12, %rd12, %rd9;
+    st.global.f32 [%rd12], %f1;
+LC_CN:
+    ld.param.u64 %rd12, [p_cn];
+    setp.eq.u64 %p2, %rd12, 0;
+    @%p2 bra LC_DONE;
+    add.u64 %rd12, %rd12, %rd9;
+    st.global.f32 [%rd12], %f2;
+LC_DONE:
+    ret;
+}
+
 .visible .entry ochre_rope_fwd_bwd_f32(
     .param .u64 p_data,
     .param .u64 p_cos,
@@ -7458,6 +8156,33 @@ fn init_nn_runtime() -> Option<CudaNnRuntime> {
             })
         })();
 
+        let coop_api = (|| -> Option<CudaCoopApi> {
+            let cu_device_get = *driver
+                ._cuda_lib
+                .get::<FnCuDeviceGet>(b"cuDeviceGet\0")
+                .ok()?;
+            let cu_device_get_attribute = *driver
+                ._cuda_lib
+                .get::<FnCuDeviceGetAttribute>(b"cuDeviceGetAttribute\0")
+                .ok()?;
+            let cu_occupancy_max_active_blocks = *driver
+                ._cuda_lib
+                .get::<FnCuOccupancyMaxActiveBlocksPerSm>(
+                    b"cuOccupancyMaxActiveBlocksPerMultiprocessor\0",
+                )
+                .ok()?;
+            let cu_launch_cooperative_kernel = *driver
+                ._cuda_lib
+                .get::<FnCuLaunchCooperativeKernel>(b"cuLaunchCooperativeKernel\0")
+                .ok()?;
+            Some(CudaCoopApi {
+                cu_device_get,
+                cu_device_get_attribute,
+                cu_occupancy_max_active_blocks,
+                cu_launch_cooperative_kernel,
+            })
+        })();
+
         Some(CudaNnRuntime {
             _cublas_lib: cublas_lib,
             cublas_create,
@@ -7470,6 +8195,7 @@ fn init_nn_runtime() -> Option<CudaNnRuntime> {
             cu_launch_kernel,
             cu_ctx_synchronize,
             graph_api,
+            coop_api,
             contexts: Mutex::new(HashMap::new()),
         })
     }
@@ -7559,6 +8285,8 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         gru_seq_bwd_f32: get_fn("ochre_gru_seq_bwd_f32")?,
         lstm_seq_fwd_f32: get_fn("ochre_lstm_seq_fwd_f32")?,
         lstm_seq_bwd_f32: get_fn("ochre_lstm_seq_bwd_f32")?,
+        gru_coop_fwd_f32: get_fn("ochre_gru_coop_fwd_f32")?,
+        lstm_coop_fwd_f32: get_fn("ochre_lstm_coop_fwd_f32")?,
         rope_fwd_bwd_f32: get_fn("ochre_rope_fwd_bwd_f32")?,
         swiglu_fwd_f32: get_fn("ochre_swiglu_fwd_f32")?,
         swiglu_bwd_f32: get_fn("ochre_swiglu_bwd_f32")?,
@@ -9124,6 +9852,40 @@ impl<'a> CudaVramSession<'a> {
     /// Copies a device `f32` buffer back to host `dst` (implicitly synchronizes default stream).
     pub fn dtoh_f32(&self, dst: &mut [f32], src: &CudaDeviceBuf) -> OchreResult<()> {
         dtoh_f32(self.driver, dst, src.ptr())
+    }
+
+    /// Uploads raw bytes into an existing device buffer.
+    pub fn htod_bytes(&self, dst: &CudaDeviceBuf, src: &[u8]) -> OchreResult<()> {
+        htod_bytes(self.driver, dst.ptr(), src)
+    }
+
+    /// Downloads raw bytes from a device buffer back to host `dst`.
+    pub fn dtoh_bytes(&self, dst: &mut [u8], src: &CudaDeviceBuf) -> OchreResult<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `dst` has valid writable length `dst.len()`; `src` is a valid device pointer.
+        let rc =
+            unsafe { (self.driver.cu_memcpy_dtoh)(dst.as_mut_ptr().cast(), src.ptr(), dst.len()) };
+        if rc != CUDA_SUCCESS {
+            return Err(OchreError::DeviceError(format!(
+                "CUDA cuMemcpyDtoH (bytes) failed with code {rc} (´；ω；`)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Allocates and uploads an `i32` slice to VRAM.
+    pub fn upload_i32(&self, src: &[i32]) -> OchreResult<CudaDeviceBuf> {
+        let buf = self.alloc_bytes(src.len().saturating_mul(4))?;
+        if !src.is_empty() {
+            // SAFETY: `i32` has valid contiguous byte representation with no padding.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), std::mem::size_of_val(src))
+            };
+            htod_bytes(self.driver, buf.ptr(), bytes)?;
+        }
+        Ok(buf)
     }
 
     /// Synchronizes the default stream on the bound CUDA context.
@@ -11696,11 +12458,224 @@ impl<'a> CudaVramSession<'a> {
         ];
         launch_seq_2d_async(self.rt, func, batch, h, &mut params)
     }
+
+    fn try_launch_cooperative(
+        &self,
+        gpu_id: usize,
+        func: CuFunction,
+        grid_x: u32,
+        block_x: u32,
+        params: &mut [*mut c_void],
+    ) -> bool {
+        let Some(api) = self.rt.coop_api else {
+            return false;
+        };
+        if grid_x == 0 || block_x == 0 {
+            return false;
+        }
+        let mut dev: i32 = 0;
+        let mut coop_ok: i32 = 0;
+        let mut num_sms: i32 = 0;
+        let mut blocks_per_sm: i32 = 0;
+        // SAFETY: Queries device attributes and occupancy for `func` on bound CUDA context.
+        unsafe {
+            if (api.cu_device_get)(&mut dev, gpu_id as i32) != CUDA_SUCCESS
+                || (api.cu_device_get_attribute)(
+                    &mut coop_ok,
+                    CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
+                    dev,
+                ) != CUDA_SUCCESS
+                || coop_ok == 0
+                || (api.cu_device_get_attribute)(
+                    &mut num_sms,
+                    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                    dev,
+                ) != CUDA_SUCCESS
+                || (api.cu_occupancy_max_active_blocks)(&mut blocks_per_sm, func, block_x as i32, 0)
+                    != CUDA_SUCCESS
+                || num_sms <= 0
+                || blocks_per_sm <= 0
+            {
+                return false;
+            }
+            let max_grid = (num_sms as u64).saturating_mul(blocks_per_sm as u64);
+            if (grid_x as u64) > max_grid {
+                return false;
+            }
+            let stream = ACTIVE_CAPTURE_STREAM.with(std::cell::Cell::get);
+            (api.cu_launch_cooperative_kernel)(
+                func,
+                grid_x,
+                1,
+                1,
+                block_x,
+                1,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+            ) == CUDA_SUCCESS
+        }
+    }
+
+    /// Cooperative persistent GRU forward (`H <= 128`, `H % 4 == 0`, `batch * 4 <= 512`):
+    /// pins `W_hh` in shared memory (0 L2 reloads across timesteps, 1 launch).
+    /// Returns `Ok(true)` if launched cooperatively, `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_gru_coop_fwd_dev(
+        &self,
+        gpu_id: usize,
+        mut d_gi_all: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_biases: CuDevicePtr,
+        mut d_h0: CuDevicePtr,
+        mut d_h_a: CuDevicePtr,
+        mut d_h_b: CuDevicePtr,
+        mut d_bar: CuDevicePtr,
+        mut d_all_h: CuDevicePtr,
+        mut d_hn: CuDevicePtr,
+        mut d_layer_out: CuDevicePtr,
+        mut d_r_all: CuDevicePtr,
+        mut d_z_all: CuDevicePtr,
+        mut d_n_all: CuDevicePtr,
+        mut d_ghn_all: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+        save_cache: bool,
+    ) -> OchreResult<bool> {
+        if h == 0 || h > 128 || !h.is_multiple_of(4) || batch < 8 || batch * 4 > 512 {
+            return Ok(false);
+        }
+        let func = self.ptx()?.gru_coop_fwd_f32;
+        self.fill_f32(d_bar, 0.0, 1)?;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut sc_u32 = u32::from(save_cache);
+        let mut params: [*mut c_void; 21] = [
+            (&mut d_gi_all as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_biases as *mut CuDevicePtr).cast(),
+            (&mut d_h0 as *mut CuDevicePtr).cast(),
+            (&mut d_h_a as *mut CuDevicePtr).cast(),
+            (&mut d_h_b as *mut CuDevicePtr).cast(),
+            (&mut d_bar as *mut CuDevicePtr).cast(),
+            (&mut d_all_h as *mut CuDevicePtr).cast(),
+            (&mut d_hn as *mut CuDevicePtr).cast(),
+            (&mut d_layer_out as *mut CuDevicePtr).cast(),
+            (&mut d_r_all as *mut CuDevicePtr).cast(),
+            (&mut d_z_all as *mut CuDevicePtr).cast(),
+            (&mut d_n_all as *mut CuDevicePtr).cast(),
+            (&mut d_ghn_all as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+            (&mut sc_u32 as *mut u32).cast(),
+        ];
+        Ok(self.try_launch_cooperative(
+            gpu_id,
+            func,
+            (h / 4) as u32,
+            (batch * 4) as u32,
+            &mut params,
+        ))
+    }
+
+    /// Cooperative persistent LSTM forward (`H <= 128`, `H % 4 == 0`, `batch * 4 <= 512`):
+    /// pins `W_hh` in shared memory (0 L2 reloads across timesteps, 1 launch).
+    /// Returns `Ok(true)` if launched cooperatively, `Ok(false)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_lstm_coop_fwd_dev(
+        &self,
+        gpu_id: usize,
+        mut d_gi_all: CuDevicePtr,
+        mut d_w_hh: CuDevicePtr,
+        mut d_b_total: CuDevicePtr,
+        mut d_h0: CuDevicePtr,
+        mut d_c0: CuDevicePtr,
+        mut d_h_a: CuDevicePtr,
+        mut d_h_b: CuDevicePtr,
+        mut d_bar: CuDevicePtr,
+        mut d_all_h: CuDevicePtr,
+        mut d_all_c: CuDevicePtr,
+        mut d_hn: CuDevicePtr,
+        mut d_cn: CuDevicePtr,
+        mut d_layer_out: CuDevicePtr,
+        mut d_i_all: CuDevicePtr,
+        mut d_f_all: CuDevicePtr,
+        mut d_g_all: CuDevicePtr,
+        mut d_o_all: CuDevicePtr,
+        mut d_tc_all: CuDevicePtr,
+        batch: usize,
+        seq_len: usize,
+        h: usize,
+        out_dim: usize,
+        dir_off: usize,
+        dir: usize,
+        save_cache: bool,
+    ) -> OchreResult<bool> {
+        if h == 0 || h > 128 || !h.is_multiple_of(4) || batch < 8 || batch * 4 > 512 {
+            return Ok(false);
+        }
+        let func = self.ptx()?.lstm_coop_fwd_f32;
+        self.fill_f32(d_bar, 0.0, 1)?;
+        let mut b_u64 = batch as u64;
+        let mut s_u64 = seq_len as u64;
+        let mut h_u64 = h as u64;
+        let mut od_u64 = out_dim as u64;
+        let mut doff_u64 = dir_off as u64;
+        let mut dir_u32 = dir as u32;
+        let mut sc_u32 = u32::from(save_cache);
+        let mut params: [*mut c_void; 25] = [
+            (&mut d_gi_all as *mut CuDevicePtr).cast(),
+            (&mut d_w_hh as *mut CuDevicePtr).cast(),
+            (&mut d_b_total as *mut CuDevicePtr).cast(),
+            (&mut d_h0 as *mut CuDevicePtr).cast(),
+            (&mut d_c0 as *mut CuDevicePtr).cast(),
+            (&mut d_h_a as *mut CuDevicePtr).cast(),
+            (&mut d_h_b as *mut CuDevicePtr).cast(),
+            (&mut d_bar as *mut CuDevicePtr).cast(),
+            (&mut d_all_h as *mut CuDevicePtr).cast(),
+            (&mut d_all_c as *mut CuDevicePtr).cast(),
+            (&mut d_hn as *mut CuDevicePtr).cast(),
+            (&mut d_cn as *mut CuDevicePtr).cast(),
+            (&mut d_layer_out as *mut CuDevicePtr).cast(),
+            (&mut d_i_all as *mut CuDevicePtr).cast(),
+            (&mut d_f_all as *mut CuDevicePtr).cast(),
+            (&mut d_g_all as *mut CuDevicePtr).cast(),
+            (&mut d_o_all as *mut CuDevicePtr).cast(),
+            (&mut d_tc_all as *mut CuDevicePtr).cast(),
+            (&mut b_u64 as *mut u64).cast(),
+            (&mut s_u64 as *mut u64).cast(),
+            (&mut h_u64 as *mut u64).cast(),
+            (&mut od_u64 as *mut u64).cast(),
+            (&mut doff_u64 as *mut u64).cast(),
+            (&mut dir_u32 as *mut u32).cast(),
+            (&mut sc_u32 as *mut u32).cast(),
+        ];
+        Ok(self.try_launch_cooperative(
+            gpu_id,
+            func,
+            (h / 4) as u32,
+            (batch * 4) as u32,
+            &mut params,
+        ))
+    }
 }
 
 /// Fast dual-64-bit content hash over an `f32` slice for VRAM weight caching (4 floats/iter).
 #[inline]
-fn hash_f32_slice(src: &[f32]) -> (usize, u64, u64) {
+pub(crate) fn hash_f32_slice(src: &[f32]) -> (usize, u64, u64) {
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x9e3779b97f4a7c15;
     let (chunks, rem) = src.as_chunks::<4>();
@@ -13699,7 +14674,7 @@ pub fn cuda_lstm_backward(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SeqCellKind {
+pub(crate) enum SeqCellKind {
     Rnn { is_relu: bool },
     Gru,
     Lstm,
@@ -13707,7 +14682,7 @@ enum SeqCellKind {
 
 impl SeqCellKind {
     #[inline]
-    fn gate_mult(self) -> usize {
+    pub(crate) fn gate_mult(self) -> usize {
         match self {
             Self::Rnn { .. } => 1,
             Self::Gru => 3,
@@ -14414,6 +15389,37 @@ fn cuda_seq_train_steps_inner(
     let rows = batch * seq_len;
 
     with_vram_session(gpu_id, |sess| {
+        // Tier 1: Optional dynamic cuDNN for GRU/LSTM multi-step training (0-byte wheel overhead,
+        // keeps Elman RNN on OchreML's 30x-58x single-CTA persistent PTX kernel).
+        if matches!(kind, SeqCellKind::Gru | SeqCellKind::Lstm)
+            && let Some(cudnn_res) = crate::backends::cudnn::try_cudnn_seq_train_steps(
+                sess,
+                gpu_id,
+                kind,
+                x,
+                target,
+                h0,
+                c0,
+                weight_ih,
+                weight_hh,
+                bias_ih,
+                bias_hh,
+                batch,
+                seq_len,
+                input_size,
+                hidden_size,
+                num_layers,
+                bidirectional,
+                dtype,
+                steps,
+                lr,
+                weight_decay,
+                grad_clip,
+            )
+        {
+            return cudnn_res;
+        }
+
         // 1. Upload inputs, targets, initial states, and weights ONCE.
         let d_x = sess.upload_f32(x)?;
         let d_target = sess.upload_f32(target)?;
@@ -14838,6 +15844,31 @@ fn cuda_seq_forward_vram_inner(
                 "CUDA sequence VRAM input length mismatch ( >_< )".to_string(),
             ));
         }
+
+        // Tier 1: Optional dynamic cuDNN VRAM-resident inference (warm weightSpace cache).
+        if let Some(cudnn_res) = crate::backends::cudnn::try_cudnn_seq_forward_vram(
+            sess,
+            gpu_id,
+            kind,
+            x,
+            x_vram,
+            h0,
+            c0,
+            weight_ih,
+            weight_hh,
+            bias_ih,
+            bias_hh,
+            batch,
+            seq_len,
+            input_size,
+            hidden_size,
+            num_layers,
+            bidirectional,
+            dtype,
+        ) {
+            return cudnn_res;
+        }
+
         let mut d_w_ih = Vec::with_capacity(units);
         let mut d_w_hh = Vec::with_capacity(units);
         let mut d_w_hh_t = Vec::with_capacity(units);
@@ -14935,6 +15966,12 @@ fn cuda_seq_forward_vram_inner(
         } else {
             None
         };
+        let d_coop_bar = if !use_persistent && matches!(kind, SeqCellKind::Gru | SeqCellKind::Lstm)
+        {
+            Some(sess.alloc_f32(1)?)
+        } else {
+            None
+        };
 
         let mut cur_buf: Option<CudaDeviceBuf> = None;
         for layer in 0..num_layers {
@@ -15029,50 +16066,25 @@ fn cuda_seq_forward_vram_inner(
                         }
                     }
                 } else {
-                    let gh_ptr = d_gh.as_ref().map_or(0, CudaDeviceBuf::ptr);
-                    let mut h_in = d_h_ping.as_ref().map_or(0, CudaDeviceBuf::ptr);
-                    let mut h_out = d_h_pong.as_ref().map_or(0, CudaDeviceBuf::ptr);
-                    if let Some(ref h0_buf) = d_h0 {
-                        sess.copy_f32(h0_buf.ptr_offset_f32(u * bh), h_in, bh)?;
-                    } else {
-                        sess.fill_f32(h_in, 0.0, bh)?;
-                    }
-                    let mut c_in = d_c_ping.as_ref().map_or(0, CudaDeviceBuf::ptr);
-                    let mut c_out = d_c_pong.as_ref().map_or(0, CudaDeviceBuf::ptr);
-                    if kind == SeqCellKind::Lstm {
-                        if let Some(ref c0_buf) = d_c0 {
-                            sess.copy_f32(c0_buf.ptr_offset_f32(u * bh), c_in, bh)?;
-                        } else {
-                            sess.fill_f32(c_in, 0.0, bh)?;
-                        }
-                    }
-                    for step in 0..seq_len {
-                        let t = if dir == 0 { step } else { seq_len - 1 - step };
-                        sess.sgemm_dev(
-                            batch, gates, h, h_in, d_w_hh[u], gh_ptr, false, true, 1.0, 0.0, dtype,
-                        )?;
+                    let h0_ptr = d_h0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    let c0_ptr = d_c0.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                    let h_a_ptr = d_h_ping.as_ref().map_or(0, CudaDeviceBuf::ptr);
+                    let h_b_ptr = d_h_pong.as_ref().map_or(0, CudaDeviceBuf::ptr);
+                    let bar_ptr = d_coop_bar.as_ref().map_or(0, CudaDeviceBuf::ptr);
+                    // Tier 2 (pure sm_50 PTX): Cooperative Persistent shared-memory-pinned W_hh
+                    let coop_ran = if bar_ptr != 0 {
                         match kind {
-                            SeqCellKind::Rnn { is_relu } => sess.rnn_step_fwd_dev(
+                            SeqCellKind::Gru => sess.try_gru_coop_fwd_dev(
+                                gpu_id,
                                 d_gi_all.ptr(),
-                                gh_ptr,
+                                d_w_hh[u],
                                 d_b[u],
-                                h_out,
-                                d_layer_out.ptr(),
-                                batch,
-                                seq_len,
-                                h,
-                                out_dim,
-                                t,
-                                dir * h,
-                                is_relu,
-                                has_bias_any[u],
-                            )?,
-                            SeqCellKind::Gru => sess.gru_step_fwd_dev(
-                                d_gi_all.ptr(),
-                                gh_ptr,
-                                d_b[u],
-                                h_in,
-                                h_out,
+                                h0_ptr,
+                                h_a_ptr,
+                                h_b_ptr,
+                                bar_ptr,
+                                0,
+                                d_hn.ptr_offset_f32(u * bh),
                                 d_layer_out.ptr(),
                                 0,
                                 0,
@@ -15082,40 +16094,137 @@ fn cuda_seq_forward_vram_inner(
                                 seq_len,
                                 h,
                                 out_dim,
-                                t,
                                 dir * h,
+                                dir,
                                 false,
                             )?,
-                            SeqCellKind::Lstm => sess.lstm_step_fwd_dev(
-                                d_gi_all.ptr(),
-                                gh_ptr,
-                                d_b[u],
-                                c_in,
-                                h_out,
-                                c_out,
-                                d_layer_out.ptr(),
-                                0,
-                                0,
-                                0,
-                                0,
-                                0,
-                                batch,
-                                seq_len,
-                                h,
-                                out_dim,
-                                t,
-                                dir * h,
-                                false,
-                            )?,
+                            SeqCellKind::Lstm => {
+                                let cn_ptr = d_cn.as_ref().map_or(0, |b| b.ptr_offset_f32(u * bh));
+                                sess.try_lstm_coop_fwd_dev(
+                                    gpu_id,
+                                    d_gi_all.ptr(),
+                                    d_w_hh[u],
+                                    d_b[u],
+                                    h0_ptr,
+                                    c0_ptr,
+                                    h_a_ptr,
+                                    h_b_ptr,
+                                    bar_ptr,
+                                    0,
+                                    0,
+                                    d_hn.ptr_offset_f32(u * bh),
+                                    cn_ptr,
+                                    d_layer_out.ptr(),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    batch,
+                                    seq_len,
+                                    h,
+                                    out_dim,
+                                    dir * h,
+                                    dir,
+                                    false,
+                                )?
+                            }
+                            SeqCellKind::Rnn { .. } => false,
                         }
-                        std::mem::swap(&mut h_in, &mut h_out);
+                    } else {
+                        false
+                    };
+                    if !coop_ran {
+                        // Tier 3: cuBLAS sgemm_dev + fused step_fwd_dev fallback
+                        let gh_ptr = d_gh.as_ref().map_or(0, CudaDeviceBuf::ptr);
+                        let mut h_in = h_a_ptr;
+                        let mut h_out = h_b_ptr;
+                        if let Some(ref h0_buf) = d_h0 {
+                            sess.copy_f32(h0_buf.ptr_offset_f32(u * bh), h_in, bh)?;
+                        } else {
+                            sess.fill_f32(h_in, 0.0, bh)?;
+                        }
+                        let mut c_in = d_c_ping.as_ref().map_or(0, CudaDeviceBuf::ptr);
+                        let mut c_out = d_c_pong.as_ref().map_or(0, CudaDeviceBuf::ptr);
                         if kind == SeqCellKind::Lstm {
-                            std::mem::swap(&mut c_in, &mut c_out);
+                            if let Some(ref c0_buf) = d_c0 {
+                                sess.copy_f32(c0_buf.ptr_offset_f32(u * bh), c_in, bh)?;
+                            } else {
+                                sess.fill_f32(c_in, 0.0, bh)?;
+                            }
                         }
-                    }
-                    sess.copy_f32(h_in, d_hn.ptr_offset_f32(u * bh), bh)?;
-                    if let Some(ref cn_buf) = d_cn {
-                        sess.copy_f32(c_in, cn_buf.ptr_offset_f32(u * bh), bh)?;
+                        for step in 0..seq_len {
+                            let t = if dir == 0 { step } else { seq_len - 1 - step };
+                            sess.sgemm_dev(
+                                batch, gates, h, h_in, d_w_hh[u], gh_ptr, false, true, 1.0, 0.0,
+                                dtype,
+                            )?;
+                            match kind {
+                                SeqCellKind::Rnn { is_relu } => sess.rnn_step_fwd_dev(
+                                    d_gi_all.ptr(),
+                                    gh_ptr,
+                                    d_b[u],
+                                    h_out,
+                                    d_layer_out.ptr(),
+                                    batch,
+                                    seq_len,
+                                    h,
+                                    out_dim,
+                                    t,
+                                    dir * h,
+                                    is_relu,
+                                    has_bias_any[u],
+                                )?,
+                                SeqCellKind::Gru => sess.gru_step_fwd_dev(
+                                    d_gi_all.ptr(),
+                                    gh_ptr,
+                                    d_b[u],
+                                    h_in,
+                                    h_out,
+                                    d_layer_out.ptr(),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    batch,
+                                    seq_len,
+                                    h,
+                                    out_dim,
+                                    t,
+                                    dir * h,
+                                    false,
+                                )?,
+                                SeqCellKind::Lstm => sess.lstm_step_fwd_dev(
+                                    d_gi_all.ptr(),
+                                    gh_ptr,
+                                    d_b[u],
+                                    c_in,
+                                    h_out,
+                                    c_out,
+                                    d_layer_out.ptr(),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    batch,
+                                    seq_len,
+                                    h,
+                                    out_dim,
+                                    t,
+                                    dir * h,
+                                    false,
+                                )?,
+                            }
+                            std::mem::swap(&mut h_in, &mut h_out);
+                            if kind == SeqCellKind::Lstm {
+                                std::mem::swap(&mut c_in, &mut c_out);
+                            }
+                        }
+                        sess.copy_f32(h_in, d_hn.ptr_offset_f32(u * bh), bh)?;
+                        if let Some(ref cn_buf) = d_cn {
+                            sess.copy_f32(c_in, cn_buf.ptr_offset_f32(u * bh), bh)?;
+                        }
                     }
                 }
             }
@@ -15481,6 +16590,8 @@ mod tests {
             "ochre_gru_seq_bwd_f32",
             "ochre_lstm_seq_fwd_f32",
             "ochre_lstm_seq_bwd_f32",
+            "ochre_gru_coop_fwd_f32",
+            "ochre_lstm_coop_fwd_f32",
             "ochre_rope_fwd_bwd_f32",
             "ochre_swiglu_fwd_f32",
             "ochre_swiglu_bwd_f32",
