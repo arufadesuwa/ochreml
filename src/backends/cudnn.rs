@@ -11,7 +11,7 @@ use libloading::Library;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type CudnnHandle = *mut c_void;
 type CudnnRnnDesc = *mut c_void;
@@ -41,6 +41,7 @@ const CUDNN_WGRAD_MODE_ADD: i32 = 0;
 const CUDNN_RNN_PADDED_IO_ENABLED: u32 = 1;
 
 const CUDNN_WEIGHT_CACHE_MAX_ENTRIES: usize = 64;
+const CUDNN_PLAN_CACHE_MAX_ENTRIES: usize = 64;
 
 fn cudnn_debug_enabled() -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
@@ -197,6 +198,34 @@ impl Drop for CudnnHandleGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RnnPlanKey {
+    gpu_id: usize,
+    cell_tag: u8,
+    bias_mode: i32,
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+}
+
+struct CachedRnnPlan {
+    descs: RnnDescriptors,
+    weight_space_size: usize,
+    infer_work_size: usize,
+    train_work_size: usize,
+    train_reserve_size: usize,
+    d_seq_lens: CudaDeviceBuf,
+}
+
+// SAFETY: cuDNN descriptors inside `CachedRnnPlan` are immutable after initialization,
+// `d_seq_lens` is read-only device memory, and `CudaVramSession` serializes per-device access.
+unsafe impl Send for CachedRnnPlan {}
+// SAFETY: Immutable after initialization; accessed under serialized per-device CUDA session.
+unsafe impl Sync for CachedRnnPlan {}
+
 struct CudnnRuntime {
     _libs: Vec<Library>,
     create: FnCudnnCreate,
@@ -222,6 +251,7 @@ struct CudnnRuntime {
     rnn_backward_weights_v8: FnCudnnRnnBackwardWeightsV8,
     handles: Mutex<HashMap<usize, CudnnHandleGuard>>,
     weight_cache: Mutex<HashMap<(usize, u64, u64), CudaDeviceBuf>>,
+    plan_cache: Mutex<HashMap<RnnPlanKey, Arc<CachedRnnPlan>>>,
 }
 
 // SAFETY: Dynamic libraries and resolved function pointers are immutable after init;
@@ -411,6 +441,7 @@ fn init_cudnn_runtime() -> Option<CudnnRuntime> {
             rnn_backward_weights_v8,
             handles: Mutex::new(HashMap::new()),
             weight_cache: Mutex::new(HashMap::new()),
+            plan_cache: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -424,8 +455,8 @@ fn get_cudnn_runtime() -> Option<&'static CudnnRuntime> {
     CUDNN_RUNTIME.get_or_init(init_cudnn_runtime).as_ref()
 }
 
-struct RnnDescriptors<'a> {
-    rt: &'a CudnnRuntime,
+struct RnnDescriptors {
+    rt: &'static CudnnRuntime,
     dropout: CudnnDropoutDesc,
     rnn: CudnnRnnDesc,
     x_data: CudnnRnnDataDesc,
@@ -435,7 +466,7 @@ struct RnnDescriptors<'a> {
     tmp_b_desc: CudnnTensorDesc,
 }
 
-impl Drop for RnnDescriptors<'_> {
+impl Drop for RnnDescriptors {
     fn drop(&mut self) {
         // SAFETY: Destroys all non-null cuDNN descriptors allocated during `RnnDescriptors::new`.
         unsafe {
@@ -464,10 +495,10 @@ impl Drop for RnnDescriptors<'_> {
     }
 }
 
-impl<'a> RnnDescriptors<'a> {
+impl RnnDescriptors {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        rt: &'a CudnnRuntime,
+        rt: &'static CudnnRuntime,
         sess: &CudaVramSession<'_>,
         gpu_id: usize,
         handle: CudnnHandle,
@@ -514,29 +545,18 @@ impl<'a> RnnDescriptors<'a> {
                 cudnn_dbg!("cudnnCreateDropoutDescriptor failed: rc={rc_cd}");
                 return None;
             }
-            let rc_sd = (rt.set_dropout_desc)(d.dropout, handle, 0.0, std::ptr::null_mut(), 0, 0);
+            // Always supply a valid per-device dropout state buffer when available: cuDNN accepts
+            // `states = NULL` in `CUDNN_FWD_MODE_INFERENCE` but rejects it in `CUDNN_FWD_MODE_TRAINING`.
+            let rc_sd = if let Some((st_ptr, st_bytes)) =
+                get_or_alloc_dropout_states(rt, sess, gpu_id, handle)
+            {
+                (rt.set_dropout_desc)(d.dropout, handle, 0.0, st_ptr as *mut c_void, st_bytes, 0)
+            } else {
+                (rt.set_dropout_desc)(d.dropout, handle, 0.0, std::ptr::null_mut(), 0, 0)
+            };
             if rc_sd != CUDNN_STATUS_SUCCESS {
-                // Some cuDNN builds require a non-null dropout state buffer even when dropout == 0.0.
-                let Some((st_ptr, st_bytes)) =
-                    get_or_alloc_dropout_states(rt, sess, gpu_id, handle)
-                else {
-                    cudnn_dbg!(
-                        "cudnnSetDropoutDescriptor(NULL, 0) failed (rc={rc_sd}) and state alloc failed"
-                    );
-                    return None;
-                };
-                let rc_sd2 = (rt.set_dropout_desc)(
-                    d.dropout,
-                    handle,
-                    0.0,
-                    st_ptr as *mut c_void,
-                    st_bytes,
-                    0,
-                );
-                if rc_sd2 != CUDNN_STATUS_SUCCESS {
-                    cudnn_dbg!("cudnnSetDropoutDescriptor(states) failed: rc={rc_sd2}");
-                    return None;
-                }
+                cudnn_dbg!("cudnnSetDropoutDescriptor failed: rc={rc_sd}");
+                return None;
             }
             let rc_cr = (rt.create_rnn_desc)(&mut d.rnn);
             if rc_cr != CUDNN_STATUS_SUCCESS {
@@ -722,11 +742,117 @@ struct ParamSliceMapping {
     b_elems: usize,
 }
 
+fn cell_kind_tag(kind: SeqCellKind) -> u8 {
+    match kind {
+        SeqCellKind::Rnn { is_relu: true } => 0,
+        SeqCellKind::Rnn { is_relu: false } => 1,
+        SeqCellKind::Lstm => 2,
+        SeqCellKind::Gru => 3,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_create_rnn_plan(
+    rt: &'static CudnnRuntime,
+    sess: &CudaVramSession<'_>,
+    gpu_id: usize,
+    handle: CudnnHandle,
+    kind: SeqCellKind,
+    bias_mode: i32,
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+) -> Option<Arc<CachedRnnPlan>> {
+    let key = RnnPlanKey {
+        gpu_id,
+        cell_tag: cell_kind_tag(kind),
+        bias_mode,
+        batch,
+        seq_len,
+        input_size,
+        hidden_size,
+        num_layers,
+        bidirectional,
+    };
+    if let Ok(cache) = rt.plan_cache.lock()
+        && let Some(plan) = cache.get(&key)
+    {
+        return Some(Arc::clone(plan));
+    }
+
+    let descs = RnnDescriptors::new(
+        rt,
+        sess,
+        gpu_id,
+        handle,
+        kind,
+        bias_mode,
+        batch,
+        seq_len,
+        input_size,
+        hidden_size,
+        num_layers,
+        bidirectional,
+    )?;
+
+    let mut weight_space_size = 0usize;
+    let mut infer_work_size = 0usize;
+    let mut infer_reserve_unused = 0usize;
+    let mut train_work_size = 0usize;
+    let mut train_reserve_size = 0usize;
+    // SAFETY: Queries cuDNN weight, workspace, and reserve byte sizes using valid handle and descriptors.
+    unsafe {
+        if (rt.get_rnn_weight_space_size)(handle, descs.rnn, &mut weight_space_size)
+            != CUDNN_STATUS_SUCCESS
+            || (rt.get_rnn_temp_space_sizes)(
+                handle,
+                descs.rnn,
+                CUDNN_FWD_MODE_INFERENCE,
+                descs.x_data,
+                &mut infer_work_size,
+                &mut infer_reserve_unused,
+            ) != CUDNN_STATUS_SUCCESS
+            || (rt.get_rnn_temp_space_sizes)(
+                handle,
+                descs.rnn,
+                CUDNN_FWD_MODE_TRAINING,
+                descs.x_data,
+                &mut train_work_size,
+                &mut train_reserve_size,
+            ) != CUDNN_STATUS_SUCCESS
+        {
+            cudnn_dbg!("cudnnGetRNNWeightSpaceSize / TempSpaceSizes failed");
+            return None;
+        }
+    }
+
+    let seq_lens_i32 = vec![seq_len as i32; batch];
+    let d_seq_lens = sess.upload_i32(&seq_lens_i32).ok()?;
+    let plan = Arc::new(CachedRnnPlan {
+        descs,
+        weight_space_size,
+        infer_work_size,
+        train_work_size,
+        train_reserve_size,
+        d_seq_lens,
+    });
+    if let Ok(mut cache) = rt.plan_cache.lock() {
+        if cache.len() >= CUDNN_PLAN_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&plan));
+    }
+    Some(plan)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn query_weight_mappings(
     rt: &CudnnRuntime,
     handle: CudnnHandle,
-    descs: &RnnDescriptors<'_>,
+    descs: &RnnDescriptors,
     kind: SeqCellKind,
     units: usize,
     dirs: usize,
@@ -928,7 +1054,7 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         return None;
     }
     let bias_mode = resolve_bias_mode(has_b_ih, has_b_hh);
-    let descs = RnnDescriptors::new(
+    let plan = get_or_create_rnn_plan(
         rt,
         sess,
         gpu_id,
@@ -942,26 +1068,10 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         num_layers,
         bidirectional,
     )?;
-
-    let mut weight_space_size = 0usize;
-    let mut work_space_size = 0usize;
-    let mut reserve_space_size = 0usize;
-    // SAFETY: Queries cuDNN workspace/weight space sizes using valid handle and descriptors.
-    unsafe {
-        if (rt.get_rnn_weight_space_size)(handle, descs.rnn, &mut weight_space_size)
-            != CUDNN_STATUS_SUCCESS
-            || (rt.get_rnn_temp_space_sizes)(
-                handle,
-                descs.rnn,
-                CUDNN_FWD_MODE_INFERENCE,
-                descs.x_data,
-                &mut work_space_size,
-                &mut reserve_space_size,
-            ) != CUDNN_STATUS_SUCCESS
-        {
-            return None;
-        }
-    }
+    let descs = &plan.descs;
+    let weight_space_size = plan.weight_space_size;
+    let work_space_size = plan.infer_work_size;
+    let d_seq_lens_ptr = plan.d_seq_lens.ptr() as *const i32;
 
     let cache_key = hash_seq_weights(kind, weight_ih, weight_hh, bias_ih, bias_hh);
     let ws_ptr: CuDevicePtr = {
@@ -978,7 +1088,7 @@ pub(crate) fn try_cudnn_seq_forward_vram(
             let mappings = query_weight_mappings(
                 rt,
                 handle,
-                &descs,
+                descs,
                 kind,
                 units,
                 dirs,
@@ -1015,11 +1125,6 @@ pub(crate) fn try_cudnn_seq_forward_vram(
             Ok(p) => p,
             Err(e) => return Some(Err(e)),
         },
-    };
-    let seq_lens_i32 = vec![seq_len as i32; batch];
-    let d_seq_lens = match sess.upload_i32(&seq_lens_i32) {
-        Ok(b) => b,
-        Err(e) => return Some(Err(e)),
     };
     let d_h0 = match h0 {
         Some(hi) => match sess.upload_f32(hi) {
@@ -1067,7 +1172,7 @@ pub(crate) fn try_cudnn_seq_forward_vram(
             handle,
             descs.rnn,
             CUDNN_FWD_MODE_INFERENCE,
-            d_seq_lens.ptr() as *const i32,
+            d_seq_lens_ptr,
             descs.x_data,
             x_ptr as *const c_void,
             descs.y_data,
@@ -1149,7 +1254,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
         return None;
     }
     let bias_mode = resolve_bias_mode(has_b_ih, has_b_hh);
-    let descs = RnnDescriptors::new(
+    let plan = get_or_create_rnn_plan(
         rt,
         sess,
         gpu_id,
@@ -1163,26 +1268,11 @@ pub(crate) fn try_cudnn_seq_train_steps(
         num_layers,
         bidirectional,
     )?;
-
-    let mut weight_space_size = 0usize;
-    let mut work_space_size = 0usize;
-    let mut reserve_space_size = 0usize;
-    // SAFETY: Queries cuDNN workspace, reserve space, and weight space byte sizes.
-    unsafe {
-        if (rt.get_rnn_weight_space_size)(handle, descs.rnn, &mut weight_space_size)
-            != CUDNN_STATUS_SUCCESS
-            || (rt.get_rnn_temp_space_sizes)(
-                handle,
-                descs.rnn,
-                CUDNN_FWD_MODE_TRAINING,
-                descs.x_data,
-                &mut work_space_size,
-                &mut reserve_space_size,
-            ) != CUDNN_STATUS_SUCCESS
-        {
-            return None;
-        }
-    }
+    let descs = &plan.descs;
+    let weight_space_size = plan.weight_space_size;
+    let work_space_size = plan.train_work_size;
+    let reserve_space_size = plan.train_reserve_size;
+    let d_seq_lens_ptr = plan.d_seq_lens.ptr() as *const i32;
     if weight_space_size == 0 || !weight_space_size.is_multiple_of(4) {
         return None;
     }
@@ -1195,7 +1285,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
     let mappings = query_weight_mappings(
         rt,
         handle,
-        &descs,
+        descs,
         kind,
         units,
         dirs,
@@ -1270,11 +1360,6 @@ pub(crate) fn try_cudnn_seq_train_steps(
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    let seq_lens_i32 = vec![seq_len as i32; batch];
-    let d_seq_lens = match sess.upload_i32(&seq_lens_i32) {
-        Ok(b) => b,
-        Err(e) => return Some(Err(e)),
-    };
     let d_h0 = match h0 {
         Some(hi) => match sess.upload_f32(hi) {
             Ok(b) => Some(b),
@@ -1288,6 +1373,18 @@ pub(crate) fn try_cudnn_seq_train_steps(
             Err(e) => return Some(Err(e)),
         },
         None => None,
+    };
+    let d_hn = match sess.alloc_f32(units * batch * hidden_size) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let d_cn = if kind == SeqCellKind::Lstm {
+        match sess.alloc_f32(units * batch * hidden_size) {
+            Ok(b) => Some(b),
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
     };
     let d_work = if work_space_size > 0 {
         match sess.alloc_bytes(work_space_size) {
@@ -1317,6 +1414,9 @@ pub(crate) fn try_cudnn_seq_train_steps(
     let c0_ptr = d_c0
         .as_ref()
         .map_or(std::ptr::null(), |b| b.ptr() as *const c_void);
+    let cn_ptr = d_cn
+        .as_ref()
+        .map_or(std::ptr::null_mut(), |b| b.ptr() as *mut c_void);
     let work_ptr = d_work
         .as_ref()
         .map_or(std::ptr::null_mut(), |b| b.ptr() as *mut c_void);
@@ -1331,17 +1431,17 @@ pub(crate) fn try_cudnn_seq_train_steps(
                 handle,
                 descs.rnn,
                 CUDNN_FWD_MODE_TRAINING,
-                d_seq_lens.ptr() as *const i32,
+                d_seq_lens_ptr,
                 descs.x_data,
                 d_x.ptr() as *const c_void,
                 descs.y_data,
                 d_output.ptr() as *mut c_void,
                 descs.h_desc,
                 h0_ptr,
-                std::ptr::null_mut(),
+                d_hn.ptr() as *mut c_void,
                 c_desc,
                 c0_ptr,
-                std::ptr::null_mut(),
+                cn_ptr,
                 weight_space_size,
                 d_ws.ptr() as *const c_void,
                 work_space_size,
@@ -1370,7 +1470,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
             (rt.rnn_backward_data_v8)(
                 handle,
                 descs.rnn,
-                d_seq_lens.ptr() as *const i32,
+                d_seq_lens_ptr,
                 descs.y_data,
                 d_output.ptr() as *const c_void,
                 d_doutput.ptr() as *const c_void,
@@ -1406,7 +1506,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
                 handle,
                 descs.rnn,
                 CUDNN_WGRAD_MODE_ADD,
-                d_seq_lens.ptr() as *const i32,
+                d_seq_lens_ptr,
                 descs.x_data,
                 d_x.ptr() as *const c_void,
                 descs.h_desc,
