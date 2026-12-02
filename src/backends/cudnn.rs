@@ -34,11 +34,11 @@ const CUDNN_RNN_SINGLE_REC_BIAS: i32 = 3;
 const CUDNN_UNIDIRECTIONAL: i32 = 0;
 const CUDNN_BIDIRECTIONAL: i32 = 1;
 const CUDNN_LINEAR_INPUT: i32 = 0;
-const CUDNN_RNN_DATA_LAYOUT_BATCH_MAJOR_UNPACKED: i32 = 2;
+const CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED: i32 = 0;
 const CUDNN_FWD_MODE_INFERENCE: i32 = 0;
 const CUDNN_FWD_MODE_TRAINING: i32 = 1;
 const CUDNN_WGRAD_MODE_ADD: i32 = 0;
-const CUDNN_RNN_PADDED_IO_ENABLED: u32 = 1;
+const CUDNN_RNN_PADDED_IO_DISABLED: u32 = 0;
 
 const CUDNN_WEIGHT_CACHE_MAX_ENTRIES: usize = 64;
 const CUDNN_PLAN_CACHE_MAX_ENTRIES: usize = 64;
@@ -545,15 +545,23 @@ impl RnnDescriptors {
                 cudnn_dbg!("cudnnCreateDropoutDescriptor failed: rc={rc_cd}");
                 return None;
             }
-            // Always supply a valid per-device dropout state buffer when available: cuDNN accepts
-            // `states = NULL` in `CUDNN_FWD_MODE_INFERENCE` but rejects it in `CUDNN_FWD_MODE_TRAINING`.
-            let rc_sd = if let Some((st_ptr, st_bytes)) =
-                get_or_alloc_dropout_states(rt, sess, gpu_id, handle)
+            // Prefer zero-cost `(NULL, 0)` when `dropout == 0.0` (avoids ~14 ms cuRAND state init);
+            // fall back to a cached per-device state buffer only if this cuDNN build rejects NULL.
+            let mut rc_sd =
+                (rt.set_dropout_desc)(d.dropout, handle, 0.0, std::ptr::null_mut(), 0, 0);
+            if rc_sd != CUDNN_STATUS_SUCCESS
+                && let Some((st_ptr, st_bytes)) =
+                    get_or_alloc_dropout_states(rt, sess, gpu_id, handle)
             {
-                (rt.set_dropout_desc)(d.dropout, handle, 0.0, st_ptr as *mut c_void, st_bytes, 0)
-            } else {
-                (rt.set_dropout_desc)(d.dropout, handle, 0.0, std::ptr::null_mut(), 0, 0)
-            };
+                rc_sd = (rt.set_dropout_desc)(
+                    d.dropout,
+                    handle,
+                    0.0,
+                    st_ptr as *mut c_void,
+                    st_bytes,
+                    0,
+                );
+            }
             if rc_sd != CUDNN_STATUS_SUCCESS {
                 cudnn_dbg!("cudnnSetDropoutDescriptor failed: rc={rc_sd}");
                 return None;
@@ -578,7 +586,7 @@ impl RnnDescriptors {
                 hidden_size as i32,
                 num_layers as i32,
                 d.dropout,
-                CUDNN_RNN_PADDED_IO_ENABLED,
+                CUDNN_RNN_PADDED_IO_DISABLED,
             );
             if rc_sr != CUDNN_STATUS_SUCCESS {
                 cudnn_dbg!("cudnnSetRNNDescriptor_v8 failed: rc={rc_sr}");
@@ -589,7 +597,7 @@ impl RnnDescriptors {
                 (rt.set_rnn_data_desc)(
                     d.x_data,
                     CUDNN_DATA_FLOAT,
-                    CUDNN_RNN_DATA_LAYOUT_BATCH_MAJOR_UNPACKED,
+                    CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED,
                     seq_len as i32,
                     batch as i32,
                     input_size as i32,
@@ -608,7 +616,7 @@ impl RnnDescriptors {
                 (rt.set_rnn_data_desc)(
                     d.y_data,
                     CUDNN_DATA_FLOAT,
-                    CUDNN_RNN_DATA_LAYOUT_BATCH_MAJOR_UNPACKED,
+                    CUDNN_RNN_DATA_LAYOUT_SEQ_MAJOR_UNPACKED,
                     seq_len as i32,
                     batch as i32,
                     (hidden_size * dirs) as i32,
@@ -902,19 +910,31 @@ fn query_weight_mappings(
                 )
             };
             if rc != CUDNN_STATUS_SUCCESS || m_addr.is_null() {
+                cudnn_dbg!(
+                    "cudnnGetRNNWeightParams(u={u}, lid={lid}) failed: rc={rc}, m_addr={:p}",
+                    m_addr
+                );
                 return None;
             }
             let m_ptr = m_addr as usize;
             let base = base_ptr as usize;
             if m_ptr < base || m_ptr - base + m_elems * 4 > weight_space_size {
+                cudnn_dbg!(
+                    "cudnnGetRNNWeightParams(u={u}, lid={lid}) matrix bounds mismatch: m_ptr={m_ptr:#x}, base={base:#x}, bytes={}, ws={weight_space_size}",
+                    m_elems * 4
+                );
                 return None;
             }
             let b_off_bytes = if want_bias {
                 if b_addr.is_null() {
+                    cudnn_dbg!("cudnnGetRNNWeightParams(u={u}, lid={lid}) null b_addr");
                     return None;
                 }
                 let bp = b_addr as usize;
                 if bp < base || bp - base + h * 4 > weight_space_size {
+                    cudnn_dbg!(
+                        "cudnnGetRNNWeightParams(u={u}, lid={lid}) bias bounds mismatch: bp={bp:#x}, base={base:#x}, ws={weight_space_size}"
+                    );
                     return None;
                 }
                 Some(bp - base)
@@ -1141,6 +1161,18 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         None => None,
     };
     let out_dim = hidden_size * dirs;
+    // Transpose `[B, T, I] -> [T, B, I]` so cuDNN runs its fast `SEQ_MAJOR_UNPACKED` unpadded path.
+    let d_x_seq = match sess.alloc_f32(batch * seq_len * input_size) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    if let Err(e) = sess.bshd_to_bhsd_dev(x_ptr, d_x_seq.ptr(), 1, batch, seq_len, input_size) {
+        return Some(Err(e));
+    }
+    let d_out_seq = match sess.alloc_f32(batch * seq_len * out_dim) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
     let d_out = match sess.alloc_f32(batch * seq_len * out_dim) {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
@@ -1174,9 +1206,9 @@ pub(crate) fn try_cudnn_seq_forward_vram(
             CUDNN_FWD_MODE_INFERENCE,
             d_seq_lens_ptr,
             descs.x_data,
-            x_ptr as *const c_void,
+            d_x_seq.ptr() as *const c_void,
             descs.y_data,
-            d_out.ptr() as *mut c_void,
+            d_out_seq.ptr() as *mut c_void,
             descs.h_desc,
             d_h0.as_ref()
                 .map_or(std::ptr::null(), |b| b.ptr() as *const c_void),
@@ -1204,9 +1236,16 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         cudnn_dbg!("cudnnRNNForward(inference) failed: rc={rc}");
         return None;
     }
+    if let Err(e) = sess.bhsd_to_bshd_dev(d_out_seq.ptr(), d_out.ptr(), 1, seq_len, batch, out_dim)
+    {
+        return Some(Err(e));
+    }
     if let Err(e) = sess.sync() {
         return Some(Err(e));
     }
+    cudnn_dbg!(
+        "cudnnRNNForward(inference) ok: B={batch}, T={seq_len}, I={input_size}, H={hidden_size}"
+    );
     Some(Ok((d_out, d_hn, d_cn)))
 }
 
@@ -1328,18 +1367,58 @@ pub(crate) fn try_cudnn_seq_train_steps(
 
     let rows = batch * seq_len;
     let out_dim = hidden_size * dirs;
-    let d_x = match sess.upload_f32(x) {
+    // Transpose `x` and `target` ONCE `[B, T, D] -> [T, B, D]` outside the training loop so every
+    // step executes cuDNN's fast `SEQ_MAJOR_UNPACKED` unpadded path with zero in-loop transposes.
+    let d_x = match sess.alloc_f32(x.len()) {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    {
+        let d_x_raw = match sess.upload_f32(x) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) =
+            sess.bshd_to_bhsd_dev(d_x_raw.ptr(), d_x.ptr(), 1, batch, seq_len, input_size)
+        {
+            return Some(Err(e));
+        }
+    }
     let d_dx = match sess.alloc_f32(x.len()) {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    let d_target = match sess.upload_f32(target) {
+    let d_target = match sess.alloc_f32(target.len()) {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    {
+        let d_target_raw = match sess.upload_f32(target) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) = sess.bshd_to_bhsd_dev(
+            d_target_raw.ptr(),
+            d_target.ptr(),
+            1,
+            batch,
+            seq_len,
+            out_dim,
+        ) {
+            return Some(Err(e));
+        }
+    }
+    {
+        let d_target_raw = match sess.upload_f32(target) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) =
+            sess.bshd_to_bhsd_dev(d_target_raw.ptr(), d_target.ptr(), 1, batch, seq_len, out_dim)
+        {
+            return Some(Err(e));
+        }
+    }
     let d_output = match sess.alloc_f32(rows * out_dim) {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
@@ -1592,6 +1671,9 @@ pub(crate) fn try_cudnn_seq_train_steps(
         cache.insert(new_key, d_ws);
     }
 
+    cudnn_dbg!(
+        "cudnn_seq_train_steps ok: steps={steps}, B={batch}, T={seq_len}, I={input_size}, H={hidden_size}"
+    );
     let _ = OchreError::EmptyData;
     Some(Ok(loss_history))
 }
