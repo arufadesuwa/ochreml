@@ -378,9 +378,9 @@ fn use_persistent_seq(gate_mult: usize, batch: usize, h: usize) -> bool {
     if h == 0 || h > SEQ_PERSISTENT_MAX_H {
         return false;
     }
-    // Register-blocked `B_TILE=4, K_SPLIT=4` persistent PTX covers GRU/LSTM up to `H <= 128`
-    // with 4x `W_hh` reuse and zero cuDNN host/JIT RAM; Elman RNN uses `B_TILE=1` up to `H <= 128`.
-    if h <= crate::backends::cuda_rnn_ptx::RNN_BT4_MAX_H {
+    // Software-pipelined `B_TILE=2, K_SPLIT=4` persistent PTX covers RNN/GRU/LSTM up to `H <= 128`
+    // with zero cuDNN host/JIT RAM and high SM occupancy (`ceil(B/2)` CTAs, 5-17 KB smem).
+    if h <= crate::backends::cuda_rnn_ptx::RNN_BT2_MAX_H {
         return true;
     }
     let w_hh_bytes = gate_mult
@@ -8332,6 +8332,11 @@ fn get_nn_ctx_mutex(
             return None;
         }
         let ptx = load_ptx_funcs(rt);
+        crate::backends::cuda_rnn_ptx::preload_for_ctx(
+            key,
+            rt.cu_module_load_data,
+            rt.cu_module_get_function,
+        );
         let state = CudaNnCtxState {
             handle,
             cublas_destroy: rt.cublas_destroy,
@@ -12236,6 +12241,27 @@ impl<'a> CudaVramSession<'a> {
         has_bias: bool,
         save_cache: bool,
     ) -> OchreResult<()> {
+        if crate::backends::cuda_rnn_ptx::try_launch_rnn_seq_fwd_bt2(
+            self,
+            d_x_proj,
+            d_w_hh,
+            d_bias,
+            d_h0,
+            d_all_h,
+            d_hn,
+            d_layer_out,
+            batch,
+            seq_len,
+            h,
+            out_dim,
+            dir_off,
+            dir,
+            is_relu,
+            has_bias,
+            save_cache,
+        )? {
+            return Ok(());
+        }
         let func = self.ptx()?.rnn_seq_fwd_f32;
         let mut b_u64 = batch as u64;
         let mut s_u64 = seq_len as u64;
@@ -12285,6 +12311,24 @@ impl<'a> CudaVramSession<'a> {
         dir: usize,
         is_relu: bool,
     ) -> OchreResult<()> {
+        if crate::backends::cuda_rnn_ptx::try_launch_rnn_seq_bwd_bt2(
+            self,
+            d_out,
+            d_w_hh,
+            d_all_h,
+            d_dgh_steps,
+            d_dgi_all,
+            d_dh_next_io,
+            batch,
+            seq_len,
+            h,
+            out_dim,
+            dir_off,
+            dir,
+            is_relu,
+        )? {
+            return Ok(());
+        }
         let func = self.ptx()?.rnn_seq_bwd_f32;
         let mut b_u64 = batch as u64;
         let mut s_u64 = seq_len as u64;
@@ -12334,7 +12378,7 @@ impl<'a> CudaVramSession<'a> {
         dir: usize,
         save_cache: bool,
     ) -> OchreResult<()> {
-        if crate::backends::cuda_rnn_ptx::try_launch_gru_seq_fwd_bt4(
+        if crate::backends::cuda_rnn_ptx::try_launch_gru_seq_fwd_bt2(
             self,
             d_gi_all,
             d_w_hh,
@@ -12409,7 +12453,7 @@ impl<'a> CudaVramSession<'a> {
         dir_off: usize,
         dir: usize,
     ) -> OchreResult<()> {
-        if crate::backends::cuda_rnn_ptx::try_launch_gru_seq_bwd_bt4(
+        if crate::backends::cuda_rnn_ptx::try_launch_gru_seq_bwd_bt2(
             self,
             d_out,
             d_w_hh,
@@ -12485,7 +12529,7 @@ impl<'a> CudaVramSession<'a> {
         dir: usize,
         save_cache: bool,
     ) -> OchreResult<()> {
-        if crate::backends::cuda_rnn_ptx::try_launch_lstm_seq_fwd_bt4(
+        if crate::backends::cuda_rnn_ptx::try_launch_lstm_seq_fwd_bt2(
             self,
             d_gi_all,
             d_w_hh,
@@ -12570,7 +12614,7 @@ impl<'a> CudaVramSession<'a> {
         dir_off: usize,
         dir: usize,
     ) -> OchreResult<()> {
-        if crate::backends::cuda_rnn_ptx::try_launch_lstm_seq_bwd_bt4(
+        if crate::backends::cuda_rnn_ptx::try_launch_lstm_seq_bwd_bt2(
             self,
             d_out,
             d_w_hh,
