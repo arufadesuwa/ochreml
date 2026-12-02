@@ -11,6 +11,7 @@ use libloading::Library;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 type CudnnHandle = *mut c_void;
@@ -22,7 +23,9 @@ type CudnnDropoutDesc = *mut c_void;
 const CUDNN_STATUS_SUCCESS: i32 = 0;
 const CUDNN_DATA_FLOAT: i32 = 0;
 const CUDNN_DEFAULT_MATH: i32 = 0;
+const CUDNN_TENSOR_OP_MATH: i32 = 1;
 const CUDNN_RNN_ALGO_STANDARD: i32 = 0;
+const CUDNN_RNN_ALGO_PERSIST_STATIC: i32 = 1;
 const CUDNN_RNN_RELU: i32 = 0;
 const CUDNN_RNN_TANH: i32 = 1;
 const CUDNN_LSTM: i32 = 2;
@@ -201,6 +204,7 @@ impl Drop for CudnnHandleGuard {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RnnPlanKey {
     gpu_id: usize,
+    algo: i32,
     cell_tag: u8,
     bias_mode: i32,
     batch: usize,
@@ -213,6 +217,7 @@ struct RnnPlanKey {
 
 struct CachedRnnPlan {
     descs: RnnDescriptors,
+    algo: i32,
     weight_space_size: usize,
     infer_work_size: usize,
     train_work_size: usize,
@@ -250,8 +255,10 @@ struct CudnnRuntime {
     rnn_backward_data_v8: FnCudnnRnnBackwardDataV8,
     rnn_backward_weights_v8: FnCudnnRnnBackwardWeightsV8,
     handles: Mutex<HashMap<usize, CudnnHandleGuard>>,
-    weight_cache: Mutex<HashMap<(usize, u64, u64), CudaDeviceBuf>>,
+    weight_cache: Mutex<HashMap<(i32, usize, u64, u64), CudaDeviceBuf>>,
     plan_cache: Mutex<HashMap<RnnPlanKey, Arc<CachedRnnPlan>>>,
+    persist_static_unsupported: AtomicBool,
+    null_seq_lens_unsupported: AtomicBool,
 }
 
 // SAFETY: Dynamic libraries and resolved function pointers are immutable after init;
@@ -442,6 +449,8 @@ fn init_cudnn_runtime() -> Option<CudnnRuntime> {
             handles: Mutex::new(HashMap::new()),
             weight_cache: Mutex::new(HashMap::new()),
             plan_cache: Mutex::new(HashMap::new()),
+            persist_static_unsupported: AtomicBool::new(false),
+            null_seq_lens_unsupported: AtomicBool::new(false),
         })
     }
 }
@@ -502,6 +511,7 @@ impl RnnDescriptors {
         sess: &CudaVramSession<'_>,
         gpu_id: usize,
         handle: CudnnHandle,
+        algo: i32,
         kind: SeqCellKind,
         bias_mode: i32,
         batch: usize,
@@ -571,16 +581,16 @@ impl RnnDescriptors {
                 cudnn_dbg!("cudnnCreateRNNDescriptor failed: rc={rc_cr}");
                 return None;
             }
-            let rc_sr = (rt.set_rnn_desc_v8)(
+            let mut rc_sr = (rt.set_rnn_desc_v8)(
                 d.rnn,
-                CUDNN_RNN_ALGO_STANDARD,
+                algo,
                 cell_mode,
                 bias_mode,
                 dir_mode,
                 CUDNN_LINEAR_INPUT,
                 CUDNN_DATA_FLOAT,
                 CUDNN_DATA_FLOAT,
-                CUDNN_DEFAULT_MATH,
+                CUDNN_TENSOR_OP_MATH,
                 input_size as i32,
                 hidden_size as i32,
                 hidden_size as i32,
@@ -589,7 +599,26 @@ impl RnnDescriptors {
                 CUDNN_RNN_PADDED_IO_DISABLED,
             );
             if rc_sr != CUDNN_STATUS_SUCCESS {
-                cudnn_dbg!("cudnnSetRNNDescriptor_v8 failed: rc={rc_sr}");
+                rc_sr = (rt.set_rnn_desc_v8)(
+                    d.rnn,
+                    algo,
+                    cell_mode,
+                    bias_mode,
+                    dir_mode,
+                    CUDNN_LINEAR_INPUT,
+                    CUDNN_DATA_FLOAT,
+                    CUDNN_DATA_FLOAT,
+                    CUDNN_DEFAULT_MATH,
+                    input_size as i32,
+                    hidden_size as i32,
+                    hidden_size as i32,
+                    num_layers as i32,
+                    d.dropout,
+                    CUDNN_RNN_PADDED_IO_DISABLED,
+                );
+            }
+            if rc_sr != CUDNN_STATUS_SUCCESS {
+                cudnn_dbg!("cudnnSetRNNDescriptor_v8(algo={algo}) failed: rc={rc_sr}");
                 return None;
             }
             let rc_x1 = (rt.create_rnn_data_desc)(&mut d.x_data);
@@ -759,12 +788,31 @@ fn cell_kind_tag(kind: SeqCellKind) -> u8 {
     }
 }
 
+fn candidate_algos(
+    rt: &CudnnRuntime,
+    batch: usize,
+    input_size: usize,
+    hidden_size: usize,
+) -> &'static [i32] {
+    if !rt.persist_static_unsupported.load(Ordering::Relaxed)
+        && hidden_size <= 256
+        && batch <= 32
+        && hidden_size.is_multiple_of(8)
+        && input_size.is_multiple_of(8)
+    {
+        &[CUDNN_RNN_ALGO_PERSIST_STATIC, CUDNN_RNN_ALGO_STANDARD]
+    } else {
+        &[CUDNN_RNN_ALGO_STANDARD]
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn get_or_create_rnn_plan(
     rt: &'static CudnnRuntime,
     sess: &CudaVramSession<'_>,
     gpu_id: usize,
     handle: CudnnHandle,
+    algo: i32,
     kind: SeqCellKind,
     bias_mode: i32,
     batch: usize,
@@ -776,6 +824,7 @@ fn get_or_create_rnn_plan(
 ) -> Option<Arc<CachedRnnPlan>> {
     let key = RnnPlanKey {
         gpu_id,
+        algo,
         cell_tag: cell_kind_tag(kind),
         bias_mode,
         batch,
@@ -796,6 +845,7 @@ fn get_or_create_rnn_plan(
         sess,
         gpu_id,
         handle,
+        algo,
         kind,
         bias_mode,
         batch,
@@ -832,7 +882,7 @@ fn get_or_create_rnn_plan(
                 &mut train_reserve_size,
             ) != CUDNN_STATUS_SUCCESS
         {
-            cudnn_dbg!("cudnnGetRNNWeightSpaceSize / TempSpaceSizes failed");
+            cudnn_dbg!("cudnnGetRNNWeightSpaceSize / TempSpaceSizes(algo={algo}) failed");
             return None;
         }
     }
@@ -841,6 +891,7 @@ fn get_or_create_rnn_plan(
     let d_seq_lens = sess.upload_i32(&seq_lens_i32).ok()?;
     let plan = Arc::new(CachedRnnPlan {
         descs,
+        algo,
         weight_space_size,
         infer_work_size,
         train_work_size,
@@ -1064,8 +1115,6 @@ pub(crate) fn try_cudnn_seq_forward_vram(
     }
     let rt = get_cudnn_runtime()?;
     let handle = get_or_create_handle(rt, gpu_id)?;
-    let dirs = if bidirectional { 2 } else { 1 };
-    let units = num_layers * dirs;
     let has_b_ih = bias_ih.iter().all(|b| b.is_some());
     let has_b_hh = bias_hh.iter().all(|b| b.is_some());
     if bias_ih.iter().any(|b| b.is_some()) != has_b_ih
@@ -1074,11 +1123,75 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         return None;
     }
     let bias_mode = resolve_bias_mode(has_b_ih, has_b_hh);
+    for &algo in candidate_algos(rt, batch, input_size, hidden_size) {
+        if let Some(res) = try_cudnn_seq_forward_vram_with_algo(
+            rt,
+            sess,
+            gpu_id,
+            handle,
+            algo,
+            kind,
+            bias_mode,
+            has_b_ih,
+            has_b_hh,
+            x,
+            x_vram,
+            h0,
+            c0,
+            weight_ih,
+            weight_hh,
+            bias_ih,
+            bias_hh,
+            batch,
+            seq_len,
+            input_size,
+            hidden_size,
+            num_layers,
+            bidirectional,
+        ) {
+            return Some(res);
+        }
+        if algo == CUDNN_RNN_ALGO_PERSIST_STATIC {
+            rt.persist_static_unsupported.store(true, Ordering::Relaxed);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_cudnn_seq_forward_vram_with_algo(
+    rt: &'static CudnnRuntime,
+    sess: &mut CudaVramSession<'_>,
+    gpu_id: usize,
+    handle: CudnnHandle,
+    algo: i32,
+    kind: SeqCellKind,
+    bias_mode: i32,
+    has_b_ih: bool,
+    has_b_hh: bool,
+    x: &[f32],
+    x_vram: Option<&CudaDeviceBuf>,
+    h0: Option<&[f32]>,
+    c0: Option<&[f32]>,
+    weight_ih: &[&[f32]],
+    weight_hh: &[&[f32]],
+    bias_ih: &[Option<&[f32]>],
+    bias_hh: &[Option<&[f32]>],
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+) -> Option<OchreResult<(CudaDeviceBuf, CudaDeviceBuf, Option<CudaDeviceBuf>)>> {
+    let dirs = if bidirectional { 2 } else { 1 };
+    let units = num_layers * dirs;
     let plan = get_or_create_rnn_plan(
         rt,
         sess,
         gpu_id,
         handle,
+        algo,
         kind,
         bias_mode,
         batch,
@@ -1093,7 +1206,8 @@ pub(crate) fn try_cudnn_seq_forward_vram(
     let work_space_size = plan.infer_work_size;
     let d_seq_lens_ptr = plan.d_seq_lens.ptr() as *const i32;
 
-    let cache_key = hash_seq_weights(kind, weight_ih, weight_hh, bias_ih, bias_hh);
+    let (w_tot, w_h1, w_h2) = hash_seq_weights(kind, weight_ih, weight_hh, bias_ih, bias_hh);
+    let cache_key = (plan.algo, w_tot, w_h1, w_h2);
     let ws_ptr: CuDevicePtr = {
         let mut cache = rt.weight_cache.lock().ok()?;
         if let Some(buf) = cache.get(&cache_key)
@@ -1198,42 +1312,58 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         None
     };
 
-    // SAFETY: All device pointers and sizes match the validated cuDNN descriptors.
-    let rc = unsafe {
-        (rt.rnn_forward)(
-            handle,
-            descs.rnn,
-            CUDNN_FWD_MODE_INFERENCE,
-            d_seq_lens_ptr,
-            descs.x_data,
-            d_x_seq.ptr() as *const c_void,
-            descs.y_data,
-            d_out_seq.ptr() as *mut c_void,
-            descs.h_desc,
-            d_h0.as_ref()
-                .map_or(std::ptr::null(), |b| b.ptr() as *const c_void),
-            d_hn.ptr() as *mut c_void,
-            if kind == SeqCellKind::Lstm {
-                descs.h_desc
-            } else {
-                std::ptr::null_mut()
-            },
-            d_c0.as_ref()
-                .map_or(std::ptr::null(), |b| b.ptr() as *const c_void),
-            d_cn.as_ref()
-                .map_or(std::ptr::null_mut(), |b| b.ptr() as *mut c_void),
-            weight_space_size,
-            ws_ptr as *const c_void,
-            work_space_size,
-            d_work
-                .as_ref()
-                .map_or(std::ptr::null_mut(), |b| b.ptr() as *mut c_void),
-            0,
-            std::ptr::null_mut(),
-        )
+    let mut use_null_seq = !rt.null_seq_lens_unsupported.load(Ordering::Relaxed);
+    let call_fwd = |seq_ptr: *const i32| -> i32 {
+        // SAFETY: All device pointers and sizes match the validated cuDNN descriptors.
+        unsafe {
+            (rt.rnn_forward)(
+                handle,
+                descs.rnn,
+                CUDNN_FWD_MODE_INFERENCE,
+                seq_ptr,
+                descs.x_data,
+                d_x_seq.ptr() as *const c_void,
+                descs.y_data,
+                d_out_seq.ptr() as *mut c_void,
+                descs.h_desc,
+                d_h0.as_ref()
+                    .map_or(std::ptr::null(), |b| b.ptr() as *const c_void),
+                d_hn.ptr() as *mut c_void,
+                if kind == SeqCellKind::Lstm {
+                    descs.h_desc
+                } else {
+                    std::ptr::null_mut()
+                },
+                d_c0.as_ref()
+                    .map_or(std::ptr::null(), |b| b.ptr() as *const c_void),
+                d_cn.as_ref()
+                    .map_or(std::ptr::null_mut(), |b| b.ptr() as *mut c_void),
+                weight_space_size,
+                ws_ptr as *const c_void,
+                work_space_size,
+                d_work
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |b| b.ptr() as *mut c_void),
+                0,
+                std::ptr::null_mut(),
+            )
+        }
     };
+    let mut rc = call_fwd(if use_null_seq {
+        std::ptr::null()
+    } else {
+        d_seq_lens_ptr
+    });
+    if rc != CUDNN_STATUS_SUCCESS && use_null_seq {
+        let rc_retry = call_fwd(d_seq_lens_ptr);
+        if rc_retry == CUDNN_STATUS_SUCCESS {
+            rt.null_seq_lens_unsupported.store(true, Ordering::Relaxed);
+            use_null_seq = false;
+            rc = rc_retry;
+        }
+    }
     if rc != CUDNN_STATUS_SUCCESS {
-        cudnn_dbg!("cudnnRNNForward(inference) failed: rc={rc}");
+        cudnn_dbg!("cudnnRNNForward(inference, algo={algo}) failed: rc={rc}");
         return None;
     }
     if let Err(e) = sess.bhsd_to_bshd_dev(d_out_seq.ptr(), d_out.ptr(), 1, seq_len, batch, out_dim)
@@ -1244,7 +1374,7 @@ pub(crate) fn try_cudnn_seq_forward_vram(
         return Some(Err(e));
     }
     cudnn_dbg!(
-        "cudnnRNNForward(inference) ok: B={batch}, T={seq_len}, I={input_size}, H={hidden_size}"
+        "cudnnRNNForward(inference) ok: algo={algo}, null_seq={use_null_seq}, B={batch}, T={seq_len}, I={input_size}, H={hidden_size}"
     );
     Some(Ok((d_out, d_hn, d_cn)))
 }
@@ -1283,8 +1413,6 @@ pub(crate) fn try_cudnn_seq_train_steps(
     }
     let rt = get_cudnn_runtime()?;
     let handle = get_or_create_handle(rt, gpu_id)?;
-    let dirs = if bidirectional { 2 } else { 1 };
-    let units = num_layers * dirs;
     let has_b_ih = bias_ih.iter().all(|b| b.is_some());
     let has_b_hh = bias_hh.iter().all(|b| b.is_some());
     if bias_ih.iter().any(|b| b.is_some()) != has_b_ih
@@ -1293,11 +1421,83 @@ pub(crate) fn try_cudnn_seq_train_steps(
         return None;
     }
     let bias_mode = resolve_bias_mode(has_b_ih, has_b_hh);
+    for &algo in candidate_algos(rt, batch, input_size, hidden_size) {
+        if let Some(res) = try_cudnn_seq_train_steps_with_algo(
+            rt,
+            sess,
+            gpu_id,
+            handle,
+            algo,
+            kind,
+            bias_mode,
+            has_b_ih,
+            has_b_hh,
+            x,
+            target,
+            h0,
+            c0,
+            weight_ih,
+            weight_hh,
+            bias_ih,
+            bias_hh,
+            batch,
+            seq_len,
+            input_size,
+            hidden_size,
+            num_layers,
+            bidirectional,
+            steps,
+            lr,
+            weight_decay,
+            grad_clip,
+        ) {
+            return Some(res);
+        }
+        if algo == CUDNN_RNN_ALGO_PERSIST_STATIC {
+            rt.persist_static_unsupported.store(true, Ordering::Relaxed);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_cudnn_seq_train_steps_with_algo(
+    rt: &'static CudnnRuntime,
+    sess: &mut CudaVramSession<'_>,
+    gpu_id: usize,
+    handle: CudnnHandle,
+    algo: i32,
+    kind: SeqCellKind,
+    bias_mode: i32,
+    has_b_ih: bool,
+    has_b_hh: bool,
+    x: &[f32],
+    target: &[f32],
+    h0: Option<&[f32]>,
+    c0: Option<&[f32]>,
+    weight_ih: &mut [&mut [f32]],
+    weight_hh: &mut [&mut [f32]],
+    bias_ih: &mut [Option<&mut [f32]>],
+    bias_hh: &mut [Option<&mut [f32]>],
+    batch: usize,
+    seq_len: usize,
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bidirectional: bool,
+    steps: usize,
+    lr: f32,
+    weight_decay: f32,
+    grad_clip: Option<f32>,
+) -> Option<OchreResult<Vec<f32>>> {
+    let dirs = if bidirectional { 2 } else { 1 };
+    let units = num_layers * dirs;
     let plan = get_or_create_rnn_plan(
         rt,
         sess,
         gpu_id,
         handle,
+        algo,
         kind,
         bias_mode,
         batch,
@@ -1413,9 +1613,14 @@ pub(crate) fn try_cudnn_seq_train_steps(
             Ok(b) => b,
             Err(e) => return Some(Err(e)),
         };
-        if let Err(e) =
-            sess.bshd_to_bhsd_dev(d_target_raw.ptr(), d_target.ptr(), 1, batch, seq_len, out_dim)
-        {
+        if let Err(e) = sess.bshd_to_bhsd_dev(
+            d_target_raw.ptr(),
+            d_target.ptr(),
+            1,
+            batch,
+            seq_len,
+            out_dim,
+        ) {
             return Some(Err(e));
         }
     }
@@ -1503,14 +1708,20 @@ pub(crate) fn try_cudnn_seq_train_steps(
         .as_ref()
         .map_or(std::ptr::null_mut(), |b| b.ptr() as *mut c_void);
 
+    let mut use_null_seq = !rt.null_seq_lens_unsupported.load(Ordering::Relaxed);
     for step in 0..steps {
+        let mut seq_ptr = if use_null_seq {
+            std::ptr::null()
+        } else {
+            d_seq_lens_ptr
+        };
         // SAFETY: Validated cuDNN descriptors and VRAM buffers on the bound CUDA context.
-        let rc_fwd = unsafe {
+        let mut rc_fwd = unsafe {
             (rt.rnn_forward)(
                 handle,
                 descs.rnn,
                 CUDNN_FWD_MODE_TRAINING,
-                d_seq_lens_ptr,
+                seq_ptr,
                 descs.x_data,
                 d_x.ptr() as *const c_void,
                 descs.y_data,
@@ -1529,8 +1740,42 @@ pub(crate) fn try_cudnn_seq_train_steps(
                 res_ptr,
             )
         };
+        if rc_fwd != CUDNN_STATUS_SUCCESS && use_null_seq && step == 0 {
+            // Legacy cuDNN (< 8.9.1) fallback when `devSeqLengths == NULL` is rejected.
+            // SAFETY: Validated cuDNN descriptors and non-null `d_seq_lens_ptr`.
+            let rc_retry = unsafe {
+                (rt.rnn_forward)(
+                    handle,
+                    descs.rnn,
+                    CUDNN_FWD_MODE_TRAINING,
+                    d_seq_lens_ptr,
+                    descs.x_data,
+                    d_x.ptr() as *const c_void,
+                    descs.y_data,
+                    d_output.ptr() as *mut c_void,
+                    descs.h_desc,
+                    h0_ptr,
+                    d_hn.ptr() as *mut c_void,
+                    c_desc,
+                    c0_ptr,
+                    cn_ptr,
+                    weight_space_size,
+                    d_ws.ptr() as *const c_void,
+                    work_space_size,
+                    work_ptr,
+                    reserve_space_size,
+                    res_ptr,
+                )
+            };
+            if rc_retry == CUDNN_STATUS_SUCCESS {
+                rt.null_seq_lens_unsupported.store(true, Ordering::Relaxed);
+                use_null_seq = false;
+                seq_ptr = d_seq_lens_ptr;
+                rc_fwd = rc_retry;
+            }
+        }
         if rc_fwd != CUDNN_STATUS_SUCCESS {
-            cudnn_dbg!("cudnnRNNForward(training) failed: rc={rc_fwd}");
+            cudnn_dbg!("cudnnRNNForward(training, algo={algo}) failed: rc={rc_fwd}");
             return None;
         }
         if let Err(e) = sess.mse_grad_dev_f32(
@@ -1549,7 +1794,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
             (rt.rnn_backward_data_v8)(
                 handle,
                 descs.rnn,
-                d_seq_lens_ptr,
+                seq_ptr,
                 descs.y_data,
                 d_output.ptr() as *const c_void,
                 d_doutput.ptr() as *const c_void,
@@ -1572,7 +1817,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
             )
         };
         if rc_bwd_d != CUDNN_STATUS_SUCCESS {
-            cudnn_dbg!("cudnnRNNBackwardData_v8 failed: rc={rc_bwd_d}");
+            cudnn_dbg!("cudnnRNNBackwardData_v8(algo={algo}) failed: rc={rc_bwd_d}");
             return None;
         }
         // cuDNN `cudnnRNNBackwardWeights_v8` only supports `CUDNN_WGRAD_MODE_ADD`; zero `d_dws` first.
@@ -1585,7 +1830,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
                 handle,
                 descs.rnn,
                 CUDNN_WGRAD_MODE_ADD,
-                d_seq_lens_ptr,
+                seq_ptr,
                 descs.x_data,
                 d_x.ptr() as *const c_void,
                 descs.h_desc,
@@ -1601,7 +1846,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
             )
         };
         if rc_bwd_w != CUDNN_STATUS_SUCCESS {
-            cudnn_dbg!("cudnnRNNBackwardWeights_v8 failed: rc={rc_bwd_w}");
+            cudnn_dbg!("cudnnRNNBackwardWeights_v8(algo={algo}) failed: rc={rc_bwd_w}");
             return None;
         }
         if let Some(max_norm) = grad_clip
@@ -1663,7 +1908,9 @@ pub(crate) fn try_cudnn_seq_train_steps(
     let w_hh_new: Vec<&[f32]> = weight_hh.iter().map(|s| &**s).collect();
     let b_ih_new: Vec<Option<&[f32]>> = bias_ih.iter().map(|b| b.as_deref()).collect();
     let b_hh_new: Vec<Option<&[f32]>> = bias_hh.iter().map(|b| b.as_deref()).collect();
-    let new_key = hash_seq_weights(kind, &w_ih_new, &w_hh_new, &b_ih_new, &b_hh_new);
+    let (new_tot, new_h1, new_h2) =
+        hash_seq_weights(kind, &w_ih_new, &w_hh_new, &b_ih_new, &b_hh_new);
+    let new_key = (plan.algo, new_tot, new_h1, new_h2);
     if let Ok(mut cache) = rt.weight_cache.lock() {
         if cache.len() >= CUDNN_WEIGHT_CACHE_MAX_ENTRIES {
             cache.clear();
@@ -1672,7 +1919,7 @@ pub(crate) fn try_cudnn_seq_train_steps(
     }
 
     cudnn_dbg!(
-        "cudnn_seq_train_steps ok: steps={steps}, B={batch}, T={seq_len}, I={input_size}, H={hidden_size}"
+        "cudnn_seq_train_steps ok: algo={algo}, null_seq={use_null_seq}, steps={steps}, B={batch}, T={seq_len}, I={input_size}, H={hidden_size}"
     );
     let _ = OchreError::EmptyData;
     Some(Ok(loss_history))
