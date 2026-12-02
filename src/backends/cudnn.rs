@@ -223,6 +223,7 @@ struct CachedRnnPlan {
     train_work_size: usize,
     train_reserve_size: usize,
     d_seq_lens: CudaDeviceBuf,
+    d_infer_work: Option<CudaDeviceBuf>,
 }
 
 // SAFETY: cuDNN descriptors inside `CachedRnnPlan` are immutable after initialization,
@@ -789,21 +790,14 @@ fn cell_kind_tag(kind: SeqCellKind) -> u8 {
 }
 
 fn candidate_algos(
-    rt: &CudnnRuntime,
-    batch: usize,
-    input_size: usize,
-    hidden_size: usize,
+    _rt: &CudnnRuntime,
+    _batch: usize,
+    _input_size: usize,
+    _hidden_size: usize,
 ) -> &'static [i32] {
-    if !rt.persist_static_unsupported.load(Ordering::Relaxed)
-        && hidden_size <= 256
-        && batch <= 32
-        && hidden_size.is_multiple_of(8)
-        && input_size.is_multiple_of(8)
-    {
-        &[CUDNN_RNN_ALGO_PERSIST_STATIC, CUDNN_RNN_ALGO_STANDARD]
-    } else {
-        &[CUDNN_RNN_ALGO_STANDARD]
-    }
+    // Always use `CUDNN_RNN_ALGO_STANDARD` for FP32 (matching PyTorch): cuDNN 9's legacy
+    // `PERSIST_STATIC` FP32 kernel spills registers and allocates 10-20 MB extra workspace on Turing.
+    &[CUDNN_RNN_ALGO_STANDARD]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -889,6 +883,11 @@ fn get_or_create_rnn_plan(
 
     let seq_lens_i32 = vec![seq_len as i32; batch];
     let d_seq_lens = sess.upload_i32(&seq_lens_i32).ok()?;
+    let d_infer_work = if infer_work_size > 0 {
+        sess.alloc_bytes(infer_work_size).ok()
+    } else {
+        None
+    };
     let plan = Arc::new(CachedRnnPlan {
         descs,
         algo,
@@ -897,6 +896,7 @@ fn get_or_create_rnn_plan(
         train_work_size,
         train_reserve_size,
         d_seq_lens,
+        d_infer_work,
     });
     if let Ok(mut cache) = rt.plan_cache.lock() {
         if cache.len() >= CUDNN_PLAN_CACHE_MAX_ENTRIES {
@@ -1303,7 +1303,7 @@ fn try_cudnn_seq_forward_vram_with_algo(
     } else {
         None
     };
-    let d_work = if work_space_size > 0 {
+    let d_work_fallback = if work_space_size > 0 && plan.d_infer_work.is_none() {
         match sess.alloc_bytes(work_space_size) {
             Ok(b) => Some(b),
             Err(e) => return Some(Err(e)),
@@ -1311,6 +1311,7 @@ fn try_cudnn_seq_forward_vram_with_algo(
     } else {
         None
     };
+    let d_work = plan.d_infer_work.as_ref().or(d_work_fallback.as_ref());
 
     let mut use_null_seq = !rt.null_seq_lens_unsupported.load(Ordering::Relaxed);
     let call_fwd = |seq_ptr: *const i32| -> i32 {
@@ -1592,22 +1593,6 @@ fn try_cudnn_seq_train_steps_with_algo(
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
-    {
-        let d_target_raw = match sess.upload_f32(target) {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
-        };
-        if let Err(e) = sess.bshd_to_bhsd_dev(
-            d_target_raw.ptr(),
-            d_target.ptr(),
-            1,
-            batch,
-            seq_len,
-            out_dim,
-        ) {
-            return Some(Err(e));
-        }
-    }
     {
         let d_target_raw = match sess.upload_f32(target) {
             Ok(b) => b,

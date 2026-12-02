@@ -378,6 +378,11 @@ fn use_persistent_seq(gate_mult: usize, batch: usize, h: usize) -> bool {
     if h == 0 || h > SEQ_PERSISTENT_MAX_H {
         return false;
     }
+    // Register-blocked `B_TILE=4, K_SPLIT=4` persistent PTX covers GRU/LSTM up to `H <= 128`
+    // with 4x `W_hh` reuse and zero cuDNN host/JIT RAM; Elman RNN uses `B_TILE=1` up to `H <= 128`.
+    if h <= crate::backends::cuda_rnn_ptx::RNN_BT4_MAX_H {
+        return true;
+    }
     let w_hh_bytes = gate_mult
         .saturating_mul(h)
         .saturating_mul(h)
@@ -9682,6 +9687,71 @@ impl<'a> CudaVramSession<'a> {
             .ok_or_else(|| OchreError::DeviceError("CUDA NN PTX not loaded ( >_< )".to_string()))
     }
 
+    #[inline]
+    pub(crate) fn gpu_ctx_key(&self) -> usize {
+        self.state.workspace.ctx as usize
+    }
+
+    pub(crate) fn load_ptx_module(&self, ptx_src: &str) -> Option<*mut c_void> {
+        let ptx_c = CString::new(ptx_src).ok()?;
+        let mut module: CuModule = std::ptr::null_mut();
+        // SAFETY: `ptx_c` is null-terminated PTX source and the CUDA context is bound by `self`.
+        let rc = unsafe { (self.rt.cu_module_load_data)(&mut module, ptx_c.as_ptr().cast()) };
+        if rc == CUDA_SUCCESS && !module.is_null() {
+            Some(module)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn get_ptx_function(&self, module: *mut c_void, name: &str) -> Option<*mut c_void> {
+        let cname = CString::new(name).ok()?;
+        let mut func: CuFunction = std::ptr::null_mut();
+        // SAFETY: `module` is a valid loaded CUmodule on the active CUDA context.
+        let rc = unsafe { (self.rt.cu_module_get_function)(&mut func, module, cname.as_ptr()) };
+        if rc == CUDA_SUCCESS && !func.is_null() {
+            Some(func)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn launch_ptx_2d(
+        &self,
+        func: *mut c_void,
+        grid_x: u32,
+        block_x: u32,
+        block_y: u32,
+        params: &mut [*mut c_void],
+    ) -> OchreResult<()> {
+        if grid_x == 0 || block_x == 0 || block_y == 0 {
+            return Ok(());
+        }
+        let stream = ACTIVE_CAPTURE_STREAM.with(std::cell::Cell::get);
+        // SAFETY: Caller supplies kernel parameters matching `func`'s PTX signature on the bound context.
+        let rc = unsafe {
+            (self.rt.cu_launch_kernel)(
+                func,
+                grid_x,
+                1,
+                1,
+                block_x,
+                block_y,
+                1,
+                0,
+                stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            return Err(OchreError::DeviceError(format!(
+                "CUDA cuLaunchKernel (2D PTX) failed with code {rc} ( >_< )"
+            )));
+        }
+        Ok(())
+    }
+
     /// Allocates at least `byte_len` bytes in VRAM from the persistent slab pool (or `cuMemAlloc` on miss).
     pub fn alloc_bytes(&self, byte_len: usize) -> OchreResult<CudaDeviceBuf> {
         let logical_sz = byte_len.max(4);
@@ -12264,6 +12334,29 @@ impl<'a> CudaVramSession<'a> {
         dir: usize,
         save_cache: bool,
     ) -> OchreResult<()> {
+        if crate::backends::cuda_rnn_ptx::try_launch_gru_seq_fwd_bt4(
+            self,
+            d_gi_all,
+            d_w_hh,
+            d_biases,
+            d_h0,
+            d_all_h,
+            d_hn,
+            d_layer_out,
+            d_r_all,
+            d_z_all,
+            d_n_all,
+            d_ghn_all,
+            batch,
+            seq_len,
+            h,
+            out_dim,
+            dir_off,
+            dir,
+            save_cache,
+        )? {
+            return Ok(());
+        }
         let func = self.ptx()?.gru_seq_fwd_f32;
         let mut b_u64 = batch as u64;
         let mut s_u64 = seq_len as u64;
@@ -12316,6 +12409,27 @@ impl<'a> CudaVramSession<'a> {
         dir_off: usize,
         dir: usize,
     ) -> OchreResult<()> {
+        if crate::backends::cuda_rnn_ptx::try_launch_gru_seq_bwd_bt4(
+            self,
+            d_out,
+            d_w_hh,
+            d_all_h,
+            d_r_all,
+            d_z_all,
+            d_n_all,
+            d_ghn_all,
+            d_dgi_all,
+            d_dgh_steps,
+            d_dh_next_io,
+            batch,
+            seq_len,
+            h,
+            out_dim,
+            dir_off,
+            dir,
+        )? {
+            return Ok(());
+        }
         let func = self.ptx()?.gru_seq_bwd_f32;
         let mut b_u64 = batch as u64;
         let mut s_u64 = seq_len as u64;
@@ -12371,6 +12485,33 @@ impl<'a> CudaVramSession<'a> {
         dir: usize,
         save_cache: bool,
     ) -> OchreResult<()> {
+        if crate::backends::cuda_rnn_ptx::try_launch_lstm_seq_fwd_bt4(
+            self,
+            d_gi_all,
+            d_w_hh,
+            d_b_total,
+            d_h0,
+            d_c0,
+            d_all_h,
+            d_all_c,
+            d_hn,
+            d_cn,
+            d_layer_out,
+            d_i_all,
+            d_f_all,
+            d_g_all,
+            d_o_all,
+            d_tc_all,
+            batch,
+            seq_len,
+            h,
+            out_dim,
+            dir_off,
+            dir,
+            save_cache,
+        )? {
+            return Ok(());
+        }
         let func = self.ptx()?.lstm_seq_fwd_f32;
         let mut b_u64 = batch as u64;
         let mut s_u64 = seq_len as u64;
@@ -12429,6 +12570,29 @@ impl<'a> CudaVramSession<'a> {
         dir_off: usize,
         dir: usize,
     ) -> OchreResult<()> {
+        if crate::backends::cuda_rnn_ptx::try_launch_lstm_seq_bwd_bt4(
+            self,
+            d_out,
+            d_w_hh,
+            d_all_c,
+            d_i_all,
+            d_f_all,
+            d_g_all,
+            d_o_all,
+            d_tc_all,
+            d_dg_all,
+            d_dg_steps,
+            d_dh_next_io,
+            d_dc_next_io,
+            batch,
+            seq_len,
+            h,
+            out_dim,
+            dir_off,
+            dir,
+        )? {
+            return Ok(());
+        }
         let func = self.ptx()?.lstm_seq_bwd_f32;
         let mut b_u64 = batch as u64;
         let mut s_u64 = seq_len as u64;
@@ -15388,10 +15552,13 @@ fn cuda_seq_train_steps_inner(
     let out_dim = h * dirs;
     let rows = batch * seq_len;
 
+    let use_persistent = use_persistent_seq(kind.gate_mult(), batch, h);
+
     with_vram_session(gpu_id, |sess| {
-        // Tier 1: Optional dynamic cuDNN for GRU/LSTM multi-step training (0-byte wheel overhead,
-        // keeps Elman RNN on OchreML's 30x-58x single-CTA persistent PTX kernel).
-        if matches!(kind, SeqCellKind::Gru | SeqCellKind::Lstm)
+        // Tier 1: Optional dynamic cuDNN for large-H GRU/LSTM multi-step training (`H > 128`).
+        // For `H <= 128`, stay on OchreML's register-blocked persistent PTX (zero cuDNN RAM).
+        if !use_persistent
+            && matches!(kind, SeqCellKind::Gru | SeqCellKind::Lstm)
             && let Some(cudnn_res) = crate::backends::cudnn::try_cudnn_seq_train_steps(
                 sess,
                 gpu_id,
