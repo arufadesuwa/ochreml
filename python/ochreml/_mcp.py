@@ -1,0 +1,392 @@
+"""
+OchreML Zero-Dependency Model Context Protocol (MCP) Server (`ochreml._mcp`) (＾▽＾)
+Implements JSON-RPC 2.0 over stdio using Python stdlib only, backed by `ochreml._ops` (*≧ω≦*).
+Stdout is strictly reserved for JSON-RPC frames; diagnostic logs go to stderr when OCHREML_DEBUG=1.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import ochreml
+from . import _ops
+
+_PROTOCOL_VERSION = "2024-11-05"
+
+_TOOLS_SCHEMA: List[Dict[str, Any]] = [
+    {
+        "name": "ochreml_device_info",
+        "description": "Probe host CPU, RAM, CUDA/Multi-GPU, wgpu, and TPU PJRT hardware capabilities.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "ochreml_dataset_profile",
+        "description": "Profile a CSV/TSV/Parquet dataset: rows, columns, types, missing values, and target distribution.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to dataset file"},
+                "target": {"type": "string", "description": "Optional target column name"},
+                "max_rows": {"type": "integer", "description": "Optional maximum rows to scan"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "ochreml_inspect_dit",
+        "description": "Inspect a .dit binary model header (DIT\\x01), model tag, size, and parameters.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to .dit model file"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "ochreml_verify_dit",
+        "description": "Verify that a .dit model file is valid, non-corrupt, and loads cleanly.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to .dit model file"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "ochreml_train",
+        "description": "Train an OchreML Classical ML estimator (or nn.Sequential) and save to a .dit file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "data_path": {"type": "string", "description": "Path to training dataset"},
+                "target": {"type": "string", "description": "Target column name"},
+                "model_name": {"type": "string", "description": "Estimator name (e.g. Ridge, RandomForestClassifier, Sequential)"},
+                "out_path": {"type": "string", "description": "Output .dit model file path"},
+                "device": {"type": "string", "default": "auto"},
+                "task": {"type": "string", "enum": ["auto", "classification", "regression"], "default": "auto"},
+                "params": {"type": "object", "description": "Optional estimator hyperparameters"},
+                "stream": {"type": "boolean", "default": False},
+            },
+            "required": ["data_path", "target", "model_name", "out_path"],
+        },
+    },
+    {
+        "name": "ochreml_predict",
+        "description": "Run predictions using a saved .dit model on a CSV/Parquet dataset.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_path": {"type": "string", "description": "Path to .dit model file"},
+                "data_path": {"type": "string", "description": "Path to input dataset"},
+                "out_path": {"type": "string", "description": "Optional output CSV/JSON path"},
+                "target": {"type": "string", "description": "Optional target column to exclude if present"},
+            },
+            "required": ["model_path", "data_path"],
+        },
+    },
+    {
+        "name": "ochreml_eval",
+        "description": "Evaluate a saved .dit model on labeled data (accuracy/f1/logloss or r2/rmse/mae).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_path": {"type": "string", "description": "Path to .dit model file"},
+                "data_path": {"type": "string", "description": "Path to labeled dataset"},
+                "target": {"type": "string", "description": "Target column name"},
+                "task": {"type": "string", "enum": ["auto", "classification", "regression"], "default": "auto"},
+            },
+            "required": ["model_path", "data_path", "target"],
+        },
+    },
+    {
+        "name": "ochreml_compare",
+        "description": "Lightweight AutoML: cross-validate top OchreML estimators and optionally save the winner to .dit.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "data_path": {"type": "string", "description": "Path to dataset"},
+                "target": {"type": "string", "description": "Target column name"},
+                "task": {"type": "string", "enum": ["auto", "classification", "regression"], "default": "auto"},
+                "device": {"type": "string", "default": "auto"},
+                "cv": {"type": "integer", "default": 3},
+                "out_path": {"type": "string", "description": "Optional .dit path for winning model"},
+            },
+            "required": ["data_path", "target"],
+        },
+    },
+    {
+        "name": "ochreml_bench",
+        "description": "Run a fast synthetic benchmark across core OchreML workloads on the selected device.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device": {"type": "string", "default": "auto"},
+            },
+        },
+    },
+]
+
+_RESOURCES_LIST: List[Dict[str, Any]] = [
+    {
+        "uri": "ochreml://catalog/estimators",
+        "name": "OchreML Classical ML Estimators Catalog",
+        "description": "Concise catalog of all OchreML Classical ML estimators, categories, and core parameters.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "ochreml://catalog/nn",
+        "name": "OchreML Deep Learning (ochreml.nn) Catalog",
+        "description": "Concise catalog of ochreml.nn modules, activations, optimizers, Transformer/LLM, and LoRA APIs.",
+        "mimeType": "application/json",
+    },
+]
+
+
+def _debug(msg: str) -> None:
+    if os.environ.get("OCHREML_DEBUG") == "1":
+        sys.stderr.write(f"[ochreml mcp] {msg}\n")
+        sys.stderr.flush()
+
+
+class OchreMCPServer:
+    """Zero-dependency MCP JSON-RPC 2.0 server with path containment & .dit guardrails (o´∀｀o)."""
+
+    def __init__(self, root_dir: Optional[str] = None) -> None:
+        raw_root = root_dir or os.environ.get("OCHREML_MCP_ROOT") or os.getcwd()
+        self.root = Path(raw_root).resolve()
+
+    def _resolve_contained(self, raw_path: str, require_dit: bool = False) -> str:
+        """Resolve a path within self.root and reject any path traversal outside root ( >_< )."""
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("Path must be a non-empty string ( >_< )")
+        candidate = Path(raw_path)
+        if not candidate.is_absolute():
+            candidate = self.root / candidate
+        resolved = candidate.resolve()
+        try:
+            resolved.relative_to(self.root)
+        except ValueError:
+            raise PermissionError(
+                f"Access denied: path '{raw_path}' escapes allowed MCP root '{self.root}' ( >_< )"
+            )
+        resolved_str = str(resolved)
+        if require_dit:
+            ochreml._validate_dit_path(resolved_str)
+        return resolved_str
+
+    def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if name == "ochreml_device_info":
+            return _ops.op_device_info()
+
+        if name == "ochreml_dataset_profile":
+            path = self._resolve_contained(args["path"])
+            return _ops.op_dataset_profile(
+                path=path,
+                target=args.get("target"),
+                max_rows=args.get("max_rows"),
+            )
+
+        if name == "ochreml_inspect_dit":
+            path = self._resolve_contained(args["path"], require_dit=True)
+            return _ops.op_inspect_dit(path)
+
+        if name == "ochreml_verify_dit":
+            path = self._resolve_contained(args["path"], require_dit=True)
+            return _ops.op_verify_dit(path)
+
+        if name == "ochreml_train":
+            data_path = self._resolve_contained(args["data_path"])
+            out_path = self._resolve_contained(args["out_path"], require_dit=True)
+            return _ops.op_train(
+                data_path=data_path,
+                target=args["target"],
+                model_name=args["model_name"],
+                out_path=out_path,
+                device=args.get("device", "auto"),
+                task=args.get("task", "auto"),
+                params=args.get("params"),
+                stream=bool(args.get("stream", False)),
+            )
+
+        if name == "ochreml_predict":
+            model_path = self._resolve_contained(args["model_path"], require_dit=True)
+            data_path = self._resolve_contained(args["data_path"])
+            out_path = (
+                self._resolve_contained(args["out_path"])
+                if args.get("out_path") is not None
+                else None
+            )
+            return _ops.op_predict(
+                model_path=model_path,
+                data_path=data_path,
+                out_path=out_path,
+                target=args.get("target"),
+            )
+
+        if name == "ochreml_eval":
+            model_path = self._resolve_contained(args["model_path"], require_dit=True)
+            data_path = self._resolve_contained(args["data_path"])
+            return _ops.op_eval(
+                model_path=model_path,
+                data_path=data_path,
+                target=args["target"],
+                task=args.get("task", "auto"),
+            )
+
+        if name == "ochreml_compare":
+            data_path = self._resolve_contained(args["data_path"])
+            out_path = (
+                self._resolve_contained(args["out_path"], require_dit=True)
+                if args.get("out_path") is not None
+                else None
+            )
+            return _ops.op_compare(
+                data_path=data_path,
+                target=args["target"],
+                task=args.get("task", "auto"),
+                device=args.get("device", "auto"),
+                cv=int(args.get("cv", 3)),
+                out_path=out_path,
+            )
+
+        if name == "ochreml_bench":
+            return _ops.op_bench(device=args.get("device", "auto"))
+
+        raise ValueError(f"Unknown MCP tool '{name}' ( >_< )")
+
+    def handle_request(self, req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Process a single JSON-RPC 2.0 request dict and return a response dict (or None for notifications)."""
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+
+        # Notifications carry no id and expect no reply
+        if method == "notifications/initialized" or (req_id is None and isinstance(method, str) and method.startswith("notifications/")):
+            _debug(f"Received notification: {method}")
+            return None
+
+        if not isinstance(method, str):
+            return self._err(req_id, -32600, "Invalid Request: missing 'method'")
+
+        try:
+            if method == "initialize":
+                return self._ok(
+                    req_id,
+                    {
+                        "protocolVersion": _PROTOCOL_VERSION,
+                        "capabilities": {"tools": {}, "resources": {}},
+                        "serverInfo": {"name": "ochreml-mcp", "version": ochreml.__version__},
+                    },
+                )
+
+            if method == "ping":
+                return self._ok(req_id, {})
+
+            if method == "tools/list":
+                return self._ok(req_id, {"tools": _TOOLS_SCHEMA})
+
+            if method == "tools/call":
+                tool_name = params.get("name")
+                tool_args = params.get("arguments") or {}
+                if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
+                    return self._err(req_id, -32602, "Invalid params for tools/call")
+                try:
+                    result = self._dispatch_tool(tool_name, tool_args)
+                    return self._ok(
+                        req_id,
+                        {
+                            "content": [{"type": "text", "text": json.dumps(result, default=str)}],
+                            "isError": False,
+                        },
+                    )
+                except Exception as exc:
+                    _debug(f"Tool '{tool_name}' failed: {exc}")
+                    return self._ok(
+                        req_id,
+                        {
+                            "content": [
+                                {"type": "text", "text": json.dumps({"error": str(exc)})}
+                            ],
+                            "isError": True,
+                        },
+                    )
+
+            if method == "resources/list":
+                return self._ok(req_id, {"resources": _RESOURCES_LIST})
+
+            if method == "resources/read":
+                uri = params.get("uri")
+                catalog = _ops.op_catalog()
+                if uri == "ochreml://catalog/estimators":
+                    payload = {
+                        "version": catalog["version"],
+                        "persistence": catalog["persistence"],
+                        "estimators": catalog["estimators"],
+                    }
+                elif uri == "ochreml://catalog/nn":
+                    payload = {
+                        "version": catalog["version"],
+                        "persistence": catalog["persistence"],
+                        "nn": catalog["nn"],
+                    }
+                else:
+                    return self._err(req_id, -32602, f"Unknown resource URI: {uri!r}")
+                return self._ok(
+                    req_id,
+                    {
+                        "contents": [
+                            {
+                                "uri": uri,
+                                "mimeType": "application/json",
+                                "text": json.dumps(payload),
+                            }
+                        ]
+                    },
+                )
+
+            return self._err(req_id, -32601, f"Method not found: {method!r}")
+        except Exception as exc:
+            _debug(f"Unhandled error in '{method}': {exc}")
+            return self._err(req_id, -32603, f"Internal error: {exc}")
+
+    @staticmethod
+    def _ok(req_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    @staticmethod
+    def _err(req_id: Any, code: int, message: str) -> Dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def run_stdio_server(root_dir: Optional[str] = None) -> int:
+    """Run the OchreML MCP server over stdin/stdout line-delimited JSON-RPC 2.0 (＾▽＾)."""
+    server = OchreMCPServer(root_dir=root_dir)
+    _debug(f"Started OchreML MCP server (root={server.root})")
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                resp: Optional[Dict[str, Any]] = server._err(None, -32600, "Invalid Request: expected JSON object")
+            else:
+                resp = server.handle_request(req)
+        except json.JSONDecodeError as exc:
+            resp = server._err(None, -32700, f"Parse error: {exc}")
+        except Exception as exc:
+            resp = server._err(None, -32603, f"Internal error: {exc}")
+
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, separators=(",", ":"), default=str) + "\n")
+            sys.stdout.flush()
+
+    _debug("EOF on stdin, shutting down OchreML MCP server")
+    return 0

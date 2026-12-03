@@ -62,13 +62,13 @@ def _to_ndarray_or_raw(val: Any) -> Any:
 
 
 def _fast_predict_1d(X_data: Any, w: Any, b: float) -> Any:
-    from . import _fast_linear_predict_1d
+    from ._linear_base import _fast_linear_predict_1d
 
     return _fast_linear_predict_1d(X_data, w, b)
 
 
 def _fast_predict_2d(X_data: Any, w_t: Any, b: Any) -> Any:
-    from . import _fast_linear_predict_2d
+    from ._linear_base import _fast_linear_predict_2d
 
     return _fast_linear_predict_2d(X_data, w_t, b)
 
@@ -1240,6 +1240,12 @@ class SGDRegressor(_FastRegressorMixin):
         )
 
 
+from ._linear_base import (
+    LinearRegression,
+    Ridge,
+    RidgeCV,
+    RidgeClassifier,
+)
 from .glm import (
     GammaRegressor,
     HuberRegressor,
@@ -1247,14 +1253,6 @@ from .glm import (
     QuantileRegressor,
     TweedieRegressor,
 )
-
-
-def __getattr__(name: str) -> Any:
-    if name in ("LinearRegression", "Ridge", "RidgeClassifier", "RidgeCV"):
-        import ochreml
-
-        return getattr(ochreml, name)
-    raise AttributeError(f"module 'ochreml.linear_model' has no attribute {name!r}")
 
 
 __all__ = [
