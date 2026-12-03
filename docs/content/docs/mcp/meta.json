@@ -1,0 +1,16 @@
+{
+  "root": true,
+  "title": "ochreml mcp",
+  "description": "Zero-dep MCP Server",
+  "icon": "Bot",
+  "pages": [
+    "---Introduction---",
+    "index",
+    "guides",
+    "---Reference---",
+    "tools",
+    "resources",
+    "---Explanation---",
+    "architecture"
+  ]
+}

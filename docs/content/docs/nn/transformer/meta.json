@@ -1,0 +1,12 @@
+{
+  "title": "Transformer & LoRA",
+  "defaultOpen": false,
+  "pages": [
+    "attention",
+    "positional-rope",
+    "swiglu-ffn",
+    "encoder-decoder",
+    "causal-lm",
+    "lora"
+  ]
+}

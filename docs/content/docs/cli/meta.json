@@ -1,0 +1,15 @@
+{
+  "title": "ochreml CLI",
+  "description": "Zero-dep ML CLI",
+  "icon": "Terminal",
+  "root": true,
+  "pages": [
+    "---Introduction---",
+    "index",
+    "guides",
+    "---Reference---",
+    "commands",
+    "---Explanation---",
+    "architecture"
+  ]
+}

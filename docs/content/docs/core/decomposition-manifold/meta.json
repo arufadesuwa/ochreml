@@ -1,0 +1,16 @@
+{
+  "title": "Decomposition & Manifold",
+  "defaultOpen": false,
+  "pages": [
+    "pca",
+    "truncated-svd",
+    "kernel-pca",
+    "lda",
+    "qda",
+    "nmf",
+    "cca",
+    "pls-regression",
+    "tsne",
+    "mds"
+  ]
+}

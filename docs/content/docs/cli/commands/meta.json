@@ -1,0 +1,16 @@
+{
+  "title": "Commands",
+  "defaultOpen": false,
+  "pages": [
+    "info-doctor",
+    "bench",
+    "profile",
+    "train",
+    "inspect-verify",
+    "predict",
+    "eval",
+    "compare",
+    "serve",
+    "mcp"
+  ]
+}

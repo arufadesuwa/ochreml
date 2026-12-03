@@ -1,0 +1,16 @@
+{
+  "title": "Layers & Activations",
+  "defaultOpen": false,
+  "pages": [
+    "linear",
+    "conv2d",
+    "depthwise-conv2d",
+    "pooling",
+    "batchnorm2d",
+    "normalization",
+    "embedding",
+    "dropout-flatten",
+    "residual-block",
+    "activations"
+  ]
+}

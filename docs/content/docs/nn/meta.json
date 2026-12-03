@@ -1,0 +1,19 @@
+{
+  "root": true,
+  "title": "ochreml.nn",
+  "description": "Deep Learning in Rust",
+  "icon": "Brain",
+  "pages": [
+    "---Introduction---",
+    "index",
+    "guides",
+    "---Modules---",
+    "core",
+    "layers",
+    "sequence",
+    "transformer",
+    "training",
+    "---Explanation---",
+    "architecture-benchmarks"
+  ]
+}

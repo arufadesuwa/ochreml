@@ -1,0 +1,258 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+
+html {
+  scrollbar-gutter: stable;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+/* =========================================================================
+   OchreML Scrollytelling — Smooth Compositor Motion & Scroll Progress
+   ========================================================================= */
+
+.ochre-scroll-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 60;
+  width: 100%;
+  height: 2px;
+  pointer-events: none;
+  transform-origin: 0 50%;
+  transform: scaleX(0);
+  background: linear-gradient(90deg, #d97706 0%, #f59e0b 65%, #14b8a6 100%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: scroll()) {
+    @keyframes ochre-grow-progress {
+      from {
+        transform: scaleX(0);
+      }
+      to {
+        transform: scaleX(1);
+      }
+    }
+
+    .ochre-scroll-progress {
+      animation: ochre-grow-progress auto linear;
+      animation-timeline: scroll(root block);
+    }
+  }
+}
+
+/* Fluid 60fps compositor animations for the ASCII Whale (opt-in via no-preference) */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes ochre-whale-glide {
+    0%,
+    100% {
+      transform: translate3d(0, 3px, 0) rotate(-0.55deg);
+    }
+    50% {
+      transform: translate3d(0, -4px, 0) rotate(0.65deg);
+    }
+  }
+
+  @keyframes ochre-mist-rise {
+    0% {
+      transform: translate3d(0, 4px, 0) scale(0.96);
+      opacity: 0.35;
+    }
+    50% {
+      transform: translate3d(0, -5px, 0) scale(1.03);
+      opacity: 0.95;
+    }
+    100% {
+      transform: translate3d(0, 4px, 0) scale(0.96);
+      opacity: 0.35;
+    }
+  }
+
+  @keyframes ochre-wave-drift {
+    0%,
+    100% {
+      transform: translate3d(-10px, 0, 0);
+    }
+    50% {
+      transform: translate3d(10px, 2px, 0);
+    }
+  }
+
+  @keyframes ochre-wave-drift-alt {
+    0%,
+    100% {
+      transform: translate3d(12px, 1px, 0);
+    }
+    50% {
+      transform: translate3d(-12px, -1px, 0);
+    }
+  }
+
+  .ochre-whale-body {
+    animation: ochre-whale-glide 5.8s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    will-change: transform;
+  }
+
+  .ochre-whale-mist {
+    animation: ochre-mist-rise 3.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    will-change: transform, opacity;
+  }
+
+  .ochre-wave-1 {
+    animation: ochre-wave-drift 4.8s ease-in-out infinite;
+    will-change: transform;
+  }
+
+  .ochre-wave-2 {
+    animation: ochre-wave-drift-alt 6.2s ease-in-out infinite;
+    will-change: transform;
+  }
+
+  @keyframes ochre-marquee {
+    from {
+      transform: translate3d(0, 0, 0);
+    }
+    to {
+      transform: translate3d(-50%, 0, 0);
+    }
+  }
+
+  .ochre-marquee-track {
+    animation: ochre-marquee 26s linear infinite;
+    will-change: transform;
+  }
+
+  .group:hover .ochre-marquee-track {
+    animation-play-state: paused;
+  }
+
+  @keyframes ochre-ship-rock {
+    0%,
+    100% {
+      transform: translate3d(-6px, 0px, 0) rotate(-1.1deg);
+    }
+    50% {
+      transform: translate3d(6px, -7px, 0) rotate(1.1deg);
+    }
+  }
+
+  @keyframes ochre-cloud-float {
+    0%,
+    100% {
+      transform: translate3d(-14px, 0, 0);
+      opacity: 0.55;
+    }
+    50% {
+      transform: translate3d(14px, -2px, 0);
+      opacity: 0.85;
+    }
+  }
+
+  .ochre-ship-sail {
+    animation: ochre-ship-rock 5.2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    will-change: transform;
+  }
+
+  .ochre-cloud-drift {
+    animation: ochre-cloud-float 9.5s ease-in-out infinite;
+    will-change: transform, opacity;
+  }
+
+  @keyframes ochre-monkey-pendulum {
+    0%,
+    100% {
+      transform: rotate(-5.5deg);
+    }
+    50% {
+      transform: rotate(5.5deg);
+    }
+  }
+
+  .ochre-monkey-swing {
+    transform-origin: top center;
+    animation: ochre-monkey-pendulum 3.8s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    will-change: transform;
+  }
+
+  @keyframes ochre-tentacle-wave {
+    0%,
+    100% {
+      transform: rotate(-2deg);
+    }
+    50% {
+      transform: rotate(2.2deg);
+    }
+  }
+
+  @keyframes ochre-tentacle-wave-alt {
+    0%,
+    100% {
+      transform: rotate(2deg);
+    }
+    50% {
+      transform: rotate(-2.2deg);
+    }
+  }
+
+  .ochre-tentacle-sway {
+    animation: ochre-tentacle-wave 4.8s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    will-change: transform;
+  }
+
+  .ochre-tentacle-sway-alt {
+    animation: ochre-tentacle-wave-alt 5.4s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    will-change: transform;
+  }
+}
+
+/* Sticky scrollytelling stage smooth cross-dissolve transitions (desktop) */
+@media (min-width: 1024px) {
+  .ochre-stage-scene {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transform: translate3d(0, 22px, 0) scale(0.975);
+    filter: blur(4px);
+    pointer-events: none;
+    transition:
+      opacity 0.65s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.72s cubic-bezier(0.22, 1, 0.36, 1),
+      filter 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform, opacity, filter;
+  }
+
+  .ochre-stage-scene[data-active='true'] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0px);
+    pointer-events: auto;
+  }
+
+  .ochre-chapter-card {
+    opacity: 0.32;
+    transform: translate3d(0, 6px, 0);
+    transition:
+      opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .ochre-chapter-card[data-active='true'] {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Reduced motion: zero spatial movement or blur, instant clean visibility */
+@media (prefers-reduced-motion: reduce) {
+  .ochre-stage-scene,
+  .ochre-chapter-card {
+    transition: none !important;
+    transform: none !important;
+    filter: none !important;
+  }
+}

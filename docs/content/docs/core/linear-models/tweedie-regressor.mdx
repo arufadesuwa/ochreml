@@ -1,0 +1,106 @@
+---
+title: TweedieRegressor
+description: Generalized Linear Model with a flexible Tweedie power variance family (Normal, Poisson, Compound Poisson-Gamma, Gamma, Inverse Gaussian).
+---
+
+## Overview
+
+`TweedieRegressor` fits an L2-regularized Generalized Linear Model (GLM) with a Tweedie distribution parameterized by `power` (`p`), where target variance is proportional to `mean^p`, using either an `"identity"` or `"log"` link function and hardware-accelerated L-BFGS:
+
+- `power = 0.0`: Normal distribution (`link="auto"` resolves to `"identity"`).
+- `power = 1.0`: Poisson distribution (`link="auto"` resolves to `"log"`).
+- `1.0 < power < 2.0`: Compound Poisson-Gamma distribution for zero-inflated positive continuous targets (`link="auto"` resolves to `"log"`).
+- `power = 2.0`: Gamma distribution (`link="auto"` resolves to `"log"`).
+- `power = 3.0`: Inverse Gaussian distribution (`link="auto"` resolves to `"log"`).
+
+Values in `(0.0, 1.0)` are not valid Tweedie distributions and raise an error.
+
+### When to Use
+
+- Zero-inflated continuous targets such as total insurance loss (pure premium) or customer spend using `power=1.5`.
+- Unified GLM experimentation across Normal, Poisson, Compound Poisson-Gamma, and Gamma families with a single estimator class.
+
+### Hardware Backend Support
+
+| Backend | Primitives Used | Support |
+| :--- | :--- | :--- |
+| CPU (Rayon) | Dense `E1-E5`, `N2` (`f64`) | Full (default fallback) |
+| CUDA (`cuda:0`, `cuda:all`) | cuBLAS `FP64` matvec & L-BFGS gradients (`E1-E5`, `N2`) | Full |
+| wgpu (`wgpu`) | WGSL compute shaders (`E1-E5`, `N2`) | Full |
+| TPU (`tpu:0`) | OpenXLA PJRT (`E1-E5`, `N2`) | Full |
+
+## Import & Constructor
+
+```python
+from ochreml.glm import TweedieRegressor
+# also available via:
+from ochreml.linear_model import TweedieRegressor
+from ochreml import TweedieRegressor
+
+model = TweedieRegressor(
+    power: float = 0.0,
+    alpha: float = 1.0,
+    fit_intercept: bool = True,
+    link: str = "auto",
+    max_iter: int = 100,
+    tol: float = 1e-4,
+    device: str | None = None,
+)
+```
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `power` | `float` | `0.0` | Tweedie variance power parameter (`0` Normal, `1` Poisson, `(1, 2)` Compound Poisson-Gamma, `2` Gamma, `>= 2` heavier-tailed). Must not lie in `(0, 1)`. |
+| `alpha` | `float` | `1.0` | Constant multiplying the L2 regularization penalty. Must be `>= 0.0`. |
+| `fit_intercept` | `bool` | `True` | Whether to add an unpenalized intercept to the linear predictor. |
+| `link` | `"auto" \| "identity" \| "log"` | `"auto"` | Link function mapping linear predictor to target mean (`"auto"` selects `"identity"` for `power <= 0` and `"log"` for `power > 0`). |
+| `max_iter` | `int` | `100` | Maximum number of L-BFGS solver iterations. |
+| `tol` | `float` | `1e-4` | Stopping tolerance for the L-BFGS solver. |
+| `device` | `str \| None` | `None` | Target compute device (`"auto"`, `"cpu"`, `"cuda:0"`, `"wgpu"`, `"tpu:0"`). Defaults to `ochreml.get_default_device()`. |
+
+## Attributes
+
+| Attribute | Type | Description |
+| :--- | :--- | :--- |
+| `coef_` | `ndarray` of shape `(n_features,)` | Estimated coefficients for the linear predictor. |
+| `intercept_` | `float` | Intercept added to the linear predictor. |
+| `n_iter_` | `int` | Actual number of L-BFGS iterations used. |
+| `n_features_in_` | `int` | Number of features seen during `fit`. |
+| `device_` | `str` | Resolved hardware device string used by the estimator. |
+
+## Methods
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `fit` | `fit(X, y, sample_weight=None) -> self` | Fit Tweedie GLM on `(X, y)` with optional sample weights. |
+| `predict` | `predict(X) -> ndarray` | Predict expected target values via the inverse link function. |
+| `score` | `score(X, y, sample_weight=None) -> float` | Return the `D^2` fraction of Tweedie deviance explained. |
+| `to` | `to(device: str) -> self` | Move the estimator execution target to another hardware device. |
+| `save` / `load` | `model.save(path)` / `TweedieRegressor.load(path, device=None)` | Persist or restore the model in OchreML's binary `.dit` format. |
+
+## Usage Example
+
+```python
+import numpy as np
+import ochreml
+from ochreml.glm import TweedieRegressor
+
+rng = np.random.default_rng(23)
+X = rng.standard_normal((400, 3))
+# Compound Poisson-Gamma (zero-inflated non-negative target)
+counts = rng.poisson(np.exp(0.4 * X[:, 0] - 0.3 * X[:, 1]))
+y = np.array([rng.gamma(2.0, 1.5, size=c).sum() if c > 0 else 0.0 for c in counts])
+
+model = TweedieRegressor(power=1.5, alpha=0.1, link="log", max_iter=200, device="auto")
+model.fit(X, y)
+
+preds = model.predict(X[:5])
+print(f"Tweedie D^2 score: {model.score(X, y):.4f}, coef_: {model.coef_.round(3)}")
+
+# Persist to .dit and reload
+model.save("tweedie_glm.dit")
+loaded = ochreml.load("tweedie_glm.dit", device="cpu")
+assert np.allclose(preds, loaded.predict(X[:5]))
+```

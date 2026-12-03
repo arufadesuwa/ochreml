@@ -1,0 +1,9 @@
+{
+  "title": "OchreML",
+  "pages": [
+    "core",
+    "nn",
+    "cli",
+    "mcp"
+  ]
+}

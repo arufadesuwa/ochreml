@@ -1,0 +1,9 @@
+{
+  "title": "Resources & Protocol",
+  "defaultOpen": false,
+  "pages": [
+    "catalog-estimators",
+    "catalog-nn",
+    "jsonrpc-protocol"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "MCP Tools",
+  "defaultOpen": false,
+  "pages": [
+    "device-info",
+    "dataset-profile",
+    "inspect-verify-dit",
+    "train",
+    "predict",
+    "eval",
+    "compare",
+    "bench"
+  ]
+}

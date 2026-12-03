@@ -1,0 +1,98 @@
+---
+title: KernelPCA
+description: Nonlinear dimensionality reduction using kernel Gram matrices and double-centered eigendecomposition.
+---
+
+`KernelPCA` performs nonlinear dimensionality reduction by mapping samples implicitly into a reproducing kernel Hilbert space (RKHS) and computing the eigendecomposition of the double-centered kernel Gram matrix `K_tilde`. It supports linear, polynomial, RBF, sigmoid, and precomputed kernels, as well as optional ridge-based inverse transforms. `(＾▽＾)`
+
+## Backend Support
+
+- **Backend primitives:** `E1` (dense matrix multiplication), `N3` (pairwise distance / kernel Gram matrix construction), `N5` (symmetric eigendecomposition).
+- **Supported devices:** `"auto"`, `"cpu"`, `"cuda:0"`, `"cuda:all"`, `"wgpu"`, `"tpu:0"`. Falls back cleanly to multi-threaded Rayon CPU (`f64`) when an accelerator is unavailable.
+
+## Import & Signature
+
+```python
+from ochreml.decomposition import KernelPCA
+# Or via top-level lazy import:
+from ochreml import KernelPCA
+```
+
+```python
+KernelPCA(
+    n_components: Optional[int] = None,
+    kernel: str = "linear",
+    gamma: Optional[float] = None,
+    degree: int = 3,
+    coef0: float = 1.0,
+    fit_inverse_transform: bool = False,
+    alpha: float = 1.0,
+    device: Optional[str] = None,
+)
+```
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `n_components` | `int` or `None` | `None` | Number of components to keep. If `None`, all non-zero components are retained. |
+| `kernel` | `{"linear", "poly", "rbf", "sigmoid", "precomputed"}` | `"linear"` | Kernel function used to construct the Gram matrix. |
+| `gamma` | `float` or `None` | `None` | Kernel coefficient for `"rbf"`, `"poly"`, and `"sigmoid"`. Defaults to `1.0 / n_features` when `None`. |
+| `degree` | `int` | `3` | Polynomial degree for `kernel="poly"`. Ignored by other kernels. |
+| `coef0` | `float` | `1.0` | Independent additive term in `"poly"` and `"sigmoid"` kernels. |
+| `fit_inverse_transform` | `bool` | `False` | If `True`, learns an approximate inverse mapping from embedded space back to input space using kernel ridge regression (not supported for `kernel="precomputed"`). |
+| `alpha` | `float` | `1.0` | Regularization hyperparameter for the ridge regression used when `fit_inverse_transform=True`. |
+| `device` | `str` or `None` | `None` | Target compute device (`"auto"`, `"cpu"`, `"cuda:0"`, `"cuda:all"`, `"wgpu"`, `"tpu:0"`). Defaults to `ochreml.get_default_device()`. |
+
+## Attributes
+
+| Attribute | Type / Shape | Description |
+| :--- | :--- | :--- |
+| `eigenvalues_` | `ndarray` of shape `(n_components,)` | Eigenvalues of the centered kernel matrix in decreasing order. |
+| `eigenvectors_` | `ndarray` of shape `(n_samples, n_components)` | Eigenvectors of the centered kernel matrix. |
+| `n_features_in_` | `int` | Number of features seen during `fit`. |
+| `device_` | `str` | Active resolved compute device string. |
+
+## Methods
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `fit` | `fit(X) -> KernelPCA` | Fit the kernel PCA model on training data `X`. |
+| `transform` | `transform(X) -> ndarray` | Project `X` into the learned kernel principal component space. |
+| `fit_transform` | `fit_transform(X) -> ndarray` | Fit the model on `X` and return the projected coordinates. |
+| `inverse_transform` | `inverse_transform(X) -> ndarray` | Reconstruct samples back to input space (requires `fit_inverse_transform=True`). |
+| `to` | `to(device) -> KernelPCA` | Move execution target to a new hardware device. |
+| `save` | `save(path) -> None` | Save the fitted model to a binary `.dit` file. |
+| `load` | `KernelPCA.load(path, device=None) -> KernelPCA` | Load a saved model from a `.dit` file (also supported via `ochreml.load`). |
+
+## Example
+
+```python
+import numpy as np
+import ochreml
+from ochreml.decomposition import KernelPCA
+
+rng = np.random.default_rng(42)
+theta = rng.uniform(0, 2 * np.pi, size=120)
+radii = np.concatenate([np.ones(60), np.full(60, 3.0)]) + rng.normal(0, 0.1, size=120)
+X = np.column_stack([radii * np.cos(theta), radii * np.sin(theta)])
+
+kpca = KernelPCA(
+    n_components=2,
+    kernel="rbf",
+    gamma=0.5,
+    fit_inverse_transform=True,
+    alpha=0.1,
+    device="auto",
+)
+X_proj = kpca.fit_transform(X)
+X_recon = kpca.inverse_transform(X_proj)
+
+print("Projected shape:", X_proj.shape)
+print("Top eigenvalues:", np.round(kpca.eigenvalues_, 4))
+print("Reconstruction shape:", X_recon.shape)
+
+kpca.save("kpca_model.dit")
+loaded = ochreml.load("kpca_model.dit", device="cpu")
+assert np.allclose(X_proj, loaded.transform(X))
+```

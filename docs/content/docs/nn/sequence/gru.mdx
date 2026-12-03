@@ -1,0 +1,51 @@
+---
+title: GRU
+description: Multi-layer and bidirectional Gated Recurrent Unit with fused gate projections, BPTT, and zero-GIL train_steps().
+---
+
+`ochreml.nn.GRU` implements a multi-layer, optionally bidirectional Gated Recurrent Unit (reset, update, and candidate gates) backed by fused Rust gate projections (`N7`), full BPTT, and zero-GIL `train_steps()`. Inputs are batch-first: `(batch, seq_len, input_size)`.
+
+## Import & Signature
+
+```python
+import ochreml.nn as nn
+
+gru = nn.GRU(
+    input_size,
+    hidden_size,
+    num_layers=1,
+    bias=True,
+    bidirectional=False,
+    dtype="float32",
+    device=None,
+    seed=42,
+)
+```
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `input_size` | `int` | required | Number of input features per time step. |
+| `hidden_size` | `int` | required | Hidden state size. |
+| `num_layers` | `int` | `1` | Number of stacked GRU layers. |
+| `bias` | `bool` | `True` | Include learnable bias terms. |
+| `bidirectional` | `bool` | `False` | If `True`, concatenates forward and backward outputs (`2 * hidden_size`). |
+| `dtype` | `str` | `"float32"` | `"float32"`, `"bfloat16"`, or `"float16"`. |
+| `device` | `str \| None` | `None` | Target device. |
+| `seed` | `int` | `42` | Initialization seed. |
+
+## Methods
+
+- `forward(input, h0=None) -> tuple[Tensor, Tensor]` — returns `(out, hn)`.
+- `train_steps(x, target, steps=1, lr=1e-3, weight_decay=0.0, grad_clip=None) -> list[float]` — runs multi-step zero-GIL AdamW + MSE training in Rust.
+
+## Usage Example
+
+```python
+import ochreml.nn as nn
+
+gru = nn.GRU(input_size=16, hidden_size=32, num_layers=2, bidirectional=True)
+x = nn.Tensor.randn([8, 12, 16])
+out, hn = gru(x)  # out: (8, 12, 64), hn: (4, 8, 32)
+```

@@ -1,0 +1,72 @@
+---
+title: ochreml://catalog/estimators
+description: Read-only MCP resource exposing all OchreML Classical ML estimators, categories, core parameters, and streaming support.
+---
+
+`ochreml://catalog/estimators` is a read-only MCP resource (`mimeType: "application/json"`) that lets an LLM discover valid Classical ML estimator names, core hyperparameters, and `partial_fit` streaming compatibility before calling `ochreml_train` or writing Python code.
+
+It is backed by `ochreml._ops.op_catalog()`.
+
+## Resource Metadata
+
+| Field | Value |
+| :--- | :--- |
+| `uri` | `ochreml://catalog/estimators` |
+| `name` | `OchreML Classical ML Estimators Catalog` |
+| `mimeType` | `application/json` |
+
+## Example JSON-RPC Read Request
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 11,
+  "method": "resources/read",
+  "params": {
+    "uri": "ochreml://catalog/estimators"
+  }
+}
+```
+
+## Response Structure
+
+The JSON text inside `result.contents[0].text` has three top-level keys:
+
+```json
+{
+  "version": "0.3.7a1",
+  "persistence": {
+    "extension": ".dit",
+    "magic": "DIT\\x01"
+  },
+  "estimators": {
+    "linear_model": [...],
+    "glm": [...],
+    "tree": [...],
+    "ensemble": [...],
+    "svm": [...],
+    "neighbors": [...],
+    "naive_bayes": [...],
+    "cluster_and_mixture": [...],
+    "decomposition_and_manifold": [...],
+    "kernel_neural_gp": [...],
+    "preprocessing_and_utilities": [...]
+  }
+}
+```
+
+## Estimator Categories (11)
+
+| Category Key | Included Estimators / Utilities |
+| :--- | :--- |
+| `linear_model` | `LinearRegression`, `Ridge`, `RidgeClassifier`, `RidgeCV`, `LogisticRegression`, `Lasso`, `ElasticNet`, `SGDClassifier`, `SGDRegressor` |
+| `glm` | `HuberRegressor`, `QuantileRegressor`, `PoissonRegressor`, `GammaRegressor`, `TweedieRegressor` |
+| `tree` | `DecisionTreeClassifier`, `DecisionTreeRegressor` |
+| `ensemble` | `RandomForestClassifier`, `RandomForestRegressor`, `ExtraTreesClassifier`, `ExtraTreesRegressor`, `GradientBoostingClassifier`, `GradientBoostingRegressor`, `HistGradientBoostingClassifier`, `HistGradientBoostingRegressor`, `AdaBoostClassifier`, `AdaBoostRegressor`, `IsolationForest`, `BaggingClassifier`, `BaggingRegressor`, `VotingClassifier`, `StackingClassifier` |
+| `svm` | `LinearSVC`, `LinearSVR`, `SVC`, `SVR`, `OneClassSVM` |
+| `neighbors` | `KNeighborsClassifier`, `KNeighborsRegressor`, `RadiusNeighborsClassifier`, `RadiusNeighborsRegressor` |
+| `naive_bayes` | `GaussianNB`, `MultinomialNB`, `BernoulliNB`, `ComplementNB` (all marked `"supports_stream": true`) |
+| `cluster_and_mixture` | `KMeans`, `MiniBatchKMeans` (`"supports_stream": true`), `GaussianMixture`, `DBSCAN`, `OPTICS`, `SpectralClustering`, `AgglomerativeClustering`, `LocalOutlierFactor` |
+| `decomposition_and_manifold` | `PCA`, `TruncatedSVD`, `KernelPCA`, `NMF`, `CCA`, `PLSRegression`, `LinearDiscriminantAnalysis`, `QuadraticDiscriminantAnalysis`, `TSNE`, `MDS` |
+| `kernel_neural_gp` | `KernelRidge`, `MLPClassifier` (`"supports_stream": true`), `MLPRegressor` (`"supports_stream": true`), `GaussianProcessRegressor`, `GaussianProcessClassifier` |
+| `preprocessing_and_utilities` | `StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`, `RobustScaler`, `Normalizer`, `OneHotEncoder`, `OrdinalEncoder`, `TargetEncoder`, `LabelEncoder`, `SimpleImputer`, `KNNImputer`, `IterativeImputer`, `TfidfVectorizer`, `CountVectorizer`, `ColumnTransformer`, `Pipeline`, `GridSearchCV`, `RandomizedSearchCV`, `SelectKBest`, `VarianceThreshold` |

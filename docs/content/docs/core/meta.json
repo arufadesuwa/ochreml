@@ -1,0 +1,20 @@
+{
+  "root": true,
+  "title": "ochreml",
+  "description": "Classical ML & Core",
+  "icon": "Cpu",
+  "pages": [
+    "---Introduction---",
+    "index",
+    "guides",
+    "---Estimators (63)---",
+    "linear-models",
+    "decomposition-manifold",
+    "clustering-neighbors",
+    "trees-ensembles",
+    "kernel-neural-gp",
+    "---Utilities & Internals---",
+    "utilities",
+    "explanation"
+  ]
+}

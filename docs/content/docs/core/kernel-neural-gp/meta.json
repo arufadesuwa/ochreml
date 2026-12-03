@@ -1,0 +1,14 @@
+{
+  "title": "Kernel, MLP & Gaussian Process",
+  "defaultOpen": false,
+  "pages": [
+    "svc",
+    "svr",
+    "one-class-svm",
+    "kernel-ridge",
+    "mlp-classifier",
+    "mlp-regressor",
+    "gaussian-process-regressor",
+    "gaussian-process-classifier"
+  ]
+}

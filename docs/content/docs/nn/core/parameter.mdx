@@ -1,0 +1,50 @@
+---
+title: Parameter
+description: Trainable Tensor subclass with requires_grad=True by default and automatic registration inside nn.Module.
+---
+
+`ochreml.nn.Parameter` is a subclass of [`Tensor`](/docs/nn/core/tensor) whose `requires_grad` flag defaults to `True`. Whenever a `Parameter` is assigned as an attribute on an [`nn.Module`](/docs/nn/core/module), it is automatically registered in `module.parameters()`, `module.named_parameters()`, and `module.state_dict()`.
+
+## Import & Signature
+
+```python
+import ochreml.nn as nn
+
+p = nn.Parameter(
+    data,
+    shape=None,
+    dtype="float32",
+    device=None,
+    requires_grad=True,
+)
+```
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `data` | `Tensor \| array-like` | required | Initial values or existing `Tensor` to wrap. |
+| `shape` | `Sequence[int] \| None` | `None` | Optional target shape when constructing from flat data. |
+| `dtype` | `str` | `"float32"` | `"float32"`, `"bfloat16"`, or `"float16"`. |
+| `device` | `str \| None` | `None` | Target device (`None` uses `ochreml.get_default_device()`). |
+| `requires_grad` | `bool` | `True` | Whether gradients are accumulated during `backward()`. |
+
+## Usage Example
+
+```python
+import ochreml.nn as nn
+
+
+class AffineScale(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(nn.Tensor.ones([dim]))
+        self.shift = nn.Parameter(nn.Tensor.zeros([dim]))
+
+    def forward(self, x: nn.Tensor) -> nn.Tensor:
+        return x * self.scale + self.shift
+
+
+layer = AffineScale(16)
+print([name for name, _ in layer.named_parameters()])  # ['scale', 'shift']
+```

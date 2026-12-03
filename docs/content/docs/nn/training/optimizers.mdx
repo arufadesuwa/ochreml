@@ -1,0 +1,50 @@
+---
+title: Optimizers & Gradient Clipping
+description: Rust-backed SGD, Adam, fused N9 AdamW optimizers, and global L2 clip_grad_norm_.
+---
+
+All `ochreml.nn` optimizers inherit from `Optimizer` and execute parameter updates directly in Rust (maintaining `f32` master weights for `bfloat16`/`float16` parameters in `Adam` and `AdamW`).
+
+## Import & Signatures
+
+```python
+import ochreml.nn as nn
+
+opt_sgd = nn.SGD(params, lr=1e-2, momentum=0.0, nesterov=False, weight_decay=0.0)
+opt_adam = nn.Adam(params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+opt_adamw = nn.AdamW(params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, device=None)
+
+pre_clip_norm = nn.clip_grad_norm_(parameters, max_norm, grads=None)
+```
+
+## Optimizer Comparison
+
+| Class | Key Parameters | Notes |
+| :--- | :--- | :--- |
+| `SGD` | `lr=1e-2`, `momentum=0.0`, `nesterov=False`, `weight_decay=0.0` | Classic SGD with optional Nesterov momentum and L2 decay. |
+| `Adam` | `lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8`, `weight_decay=0.0` | Bias-corrected Adam with `f32` master weights for `bf16`/`f16`. |
+| `AdamW` | `lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8`, `weight_decay=0.01`, `device=None` | Fused `N9` decoupled weight decay AdamW (recommended default). |
+
+## Shared `Optimizer` Interface
+
+- `optimizer.lr` (read/write `float` property, updated automatically by LR schedulers)
+- `optimizer.step(grads=None)`
+- `optimizer.zero_grad()`
+
+## Usage Example
+
+```python
+import ochreml.nn as nn
+
+model = nn.Linear(32, 4)
+optimizer = nn.AdamW(model.parameters(), lr=3e-3, weight_decay=0.01)
+
+x = nn.Tensor.randn([16, 32])
+y = nn.Tensor.randn([16, 4])
+
+optimizer.zero_grad()
+loss = nn.MSELoss()(model(x), y)
+loss.backward()
+grad_norm = nn.clip_grad_norm_(model.parameters(), max_norm=1.0)
+optimizer.step()
+```

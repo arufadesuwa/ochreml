@@ -1,0 +1,8 @@
+{
+  "title": "How-To Guides",
+  "defaultOpen": false,
+  "pages": [
+    "automl-and-streaming",
+    "http-serving"
+  ]
+}

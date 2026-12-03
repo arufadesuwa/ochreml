@@ -1,0 +1,9 @@
+{
+  "title": "How-To Guides",
+  "defaultOpen": false,
+  "pages": [
+    "cnn-resnet",
+    "sequence-models",
+    "transformer-lora"
+  ]
+}

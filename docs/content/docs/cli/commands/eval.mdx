@@ -1,0 +1,51 @@
+---
+title: eval
+description: Evaluate a saved .dit model on labeled data with pure-Python classification and regression metrics.
+---
+
+`ochreml eval` loads a `.dit` model, runs predictions on a labeled dataset, and computes task-appropriate evaluation metrics without requiring NumPy or scikit-learn `(o´∀｀o)`.
+
+## Usage
+
+```bash
+ochreml eval <model> <data> --target COL \
+  [--task {auto,classification,regression}] [--json]
+```
+
+## Arguments & Flags
+
+| Argument / Flag | Default | Description |
+| --- | --- | --- |
+| `model` | required | Path to `.dit` model file |
+| `data` | required | Path to labeled dataset (`.csv`, `.tsv`, or `.parquet`) |
+| `--target` | required | Target column name |
+| `--task` | `auto` | Task override: `auto`, `classification`, or `regression` |
+| `--json` | `false` | Emit structured JSON output |
+
+## Reported Metrics
+
+- **Classification**: `accuracy`, `f1_macro`, `precision_macro`, `recall_macro`, and `log_loss` (computed automatically when the model implements `predict_proba`).
+- **Regression**: `r2`, `rmse`, `mae`, and `mse`.
+
+When `--task auto` is used, `eval` inspects the loaded model class (such as `classes_`, `*Classifier`, `*NB`, `*SVC` vs `*Regressor`, `LinearRegression`, `Ridge`, `Lasso`, `ElasticNet`, `SVR`, `KernelRidge`) and falls back to inferring the task from `y`.
+
+## Example
+
+```bash
+ochreml eval models/ridge.dit test.csv --target price --json
+```
+
+```json
+{
+  "model_path": "models/ridge.dit",
+  "model_type": "Ridge",
+  "task": "regression",
+  "n_samples": 200,
+  "metrics": {
+    "r2": 0.941283,
+    "rmse": 12.408112,
+    "mae": 9.61542,
+    "mse": 153.961243
+  }
+}
+```

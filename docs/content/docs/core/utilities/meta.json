@@ -1,0 +1,15 @@
+{
+  "title": "Utilities & Preprocessing",
+  "defaultOpen": false,
+  "pages": [
+    "scalers",
+    "encoders",
+    "transformers",
+    "imputers",
+    "text-extraction",
+    "feature-selection",
+    "model-selection",
+    "pipelines-meta",
+    "metrics"
+  ]
+}

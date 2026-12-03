@@ -1,0 +1,22 @@
+{
+  "title": "Clustering, Neighbors & NB",
+  "defaultOpen": false,
+  "pages": [
+    "kmeans",
+    "minibatch-kmeans",
+    "gaussian-mixture",
+    "dbscan",
+    "optics",
+    "spectral-clustering",
+    "agglomerative-clustering",
+    "local-outlier-factor",
+    "kneighbors-classifier",
+    "kneighbors-regressor",
+    "radius-neighbors-classifier",
+    "radius-neighbors-regressor",
+    "gaussian-nb",
+    "multinomial-nb",
+    "bernoulli-nb",
+    "complement-nb"
+  ]
+}

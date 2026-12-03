@@ -1,0 +1,9 @@
+{
+  "title": "Architecture & Benchmarks",
+  "defaultOpen": false,
+  "pages": [
+    "architecture",
+    "dit-format",
+    "benchmarks"
+  ]
+}

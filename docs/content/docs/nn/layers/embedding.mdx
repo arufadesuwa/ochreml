@@ -1,0 +1,41 @@
+---
+title: Embedding
+description: Lookup table mapping discrete integer token or categorical indices to dense vectors.
+---
+
+`ochreml.nn.Embedding` stores a trainable lookup matrix `weight` of shape `(num_embeddings, embedding_dim)` and maps 1D `(N,)` or 2D `(batch, seq_len)` integer indices into dense tensors of shape `(N, embedding_dim)` or `(batch, seq_len, embedding_dim)`.
+
+## Import & Signature
+
+```python
+import ochreml.nn as nn
+
+emb = nn.Embedding(
+    num_embeddings,
+    embedding_dim,
+    dtype="float32",
+    device=None,
+    seed=42,
+)
+```
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `num_embeddings` | `int` | required | Vocabulary / lookup table size. |
+| `embedding_dim` | `int` | required | Dimensionality of each embedding vector. |
+| `dtype` | `str` | `"float32"` | `"float32"`, `"bfloat16"`, or `"float16"`. |
+| `device` | `str \| None` | `None` | Target device. |
+| `seed` | `int` | `42` | Initialization seed. |
+
+## Usage Example
+
+```python
+import numpy as np
+import ochreml.nn as nn
+
+emb = nn.Embedding(num_embeddings=1000, embedding_dim=64)
+token_ids = np.array([[1, 42, 7, 99], [5, 10, 15, 20]], dtype=np.int64)
+vectors = emb(token_ids)  # shape: (2, 4, 64)
+```

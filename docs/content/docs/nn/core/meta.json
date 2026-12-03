@@ -1,0 +1,10 @@
+{
+  "title": "Core & Containers",
+  "defaultOpen": false,
+  "pages": [
+    "tensor",
+    "parameter",
+    "module",
+    "sequential"
+  ]
+}

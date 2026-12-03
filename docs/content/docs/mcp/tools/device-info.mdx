@@ -1,0 +1,76 @@
+---
+title: ochreml_device_info
+description: Probe host CPU, RAM, CUDA/Multi-GPU, wgpu, TPU PJRT hardware capabilities, and optional Python packages.
+---
+
+`ochreml_device_info` inspects the host machine and reports available OchreML hardware accelerators, system memory, CPU core count, and detected optional packages (`numpy`, `pyarrow`, `polars`, `pandas`).
+
+It is backed by `ochreml._ops.op_device_info()` and requires no filesystem access.
+
+## Input Schema
+
+```json
+{
+  "type": "object",
+  "properties": {},
+  "additionalProperties": false
+}
+```
+
+This tool takes no arguments. Passing unknown properties violates `additionalProperties: false`.
+
+## Example JSON-RPC Call
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "ochreml_device_info",
+    "arguments": {}
+  }
+}
+```
+
+## Response Fields
+
+The JSON object inside `result.content[0].text` contains:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `version` | `string` | Installed OchreML package version. |
+| `python_version` | `string` | Active Python runtime version (`platform.python_version()`). |
+| `platform` | `string` | Host OS and architecture string (`platform.platform()`). |
+| `cpu_count` | `integer \| null` | Logical CPU count (`os.cpu_count()`). |
+| `ram_total_mb` | `number \| null` | Total host RAM in MB (read from `/proc/meminfo` or `os.sysconf`). |
+| `ram_available_mb` | `number \| null` | Available host RAM in MB (Linux `/proc/meminfo`, `null` on platforms without `MemAvailable`). |
+| `default_device` | `string` | Current default OchreML device (defaults to `"auto"`). |
+| `available_devices` | `string[]` | Discovered devices, e.g. `["cpu", "cuda:0", "wgpu"]`. |
+| `hardware` | `object` | Detailed backend capability strings from `ochreml.get_device_info()`. |
+| `optional_packages` | `object` | Availability booleans for `numpy`, `pyarrow`, `polars`, and `pandas`. |
+
+## Example Response Payload
+
+```json
+{
+  "version": "0.3.7a1",
+  "python_version": "3.12.7",
+  "platform": "Linux-6.8.0-x86_64",
+  "cpu_count": 8,
+  "ram_total_mb": 32768.0,
+  "ram_available_mb": 24110.5,
+  "default_device": "auto",
+  "available_devices": ["cpu", "cuda:0"],
+  "hardware": {
+    "cpu": "8 threads (Rayon)",
+    "cuda": "NVIDIA GeForce RTX 4090"
+  },
+  "optional_packages": {
+    "numpy": true,
+    "pyarrow": false,
+    "polars": false,
+    "pandas": false
+  }
+}
+```

@@ -1,0 +1,22 @@
+{
+  "title": "Linear, GLM & Linear SVM",
+  "defaultOpen": false,
+  "pages": [
+    "linear-regression",
+    "ridge",
+    "ridge-classifier",
+    "ridge-cv",
+    "logistic-regression",
+    "lasso",
+    "elastic-net",
+    "sgd-classifier",
+    "sgd-regressor",
+    "huber-regressor",
+    "quantile-regressor",
+    "poisson-regressor",
+    "gamma-regressor",
+    "tweedie-regressor",
+    "linear-svc",
+    "linear-svr"
+  ]
+}

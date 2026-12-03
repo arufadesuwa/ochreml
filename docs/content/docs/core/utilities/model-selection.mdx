@@ -1,0 +1,218 @@
+---
+title: Model Selection & Cross-Validation
+description: Rust-backed dataset splitters, cross-validation scoring, and hyperparameter search in ochreml.model_selection.
+---
+
+`ochreml.model_selection` provides Rust-backed dataset splitters (`train_test_split`, `KFold`, `StratifiedKFold`, `GroupKFold`, `TimeSeriesSplit`), cross-validation evaluation (`cross_val_score`), and hyperparameter search meta-estimators (`GridSearchCV`, `RandomizedSearchCV`). All exports are also lazily importable from `ochreml`. `(＾▽＾)`
+
+## Overview
+
+| Export | Kind | Description |
+| :--- | :--- | :--- |
+| `train_test_split` | Splitter function | Splits arrays, lists, or Pandas/Polars DataFrames into train/test subsets |
+| `KFold` | CV splitter | Splits indices into `n_splits` consecutive or shuffled folds |
+| `StratifiedKFold` | CV splitter | Preserves class proportions across folds |
+| `GroupKFold` | CV splitter | Ensures non-overlapping groups between train and validation folds |
+| `TimeSeriesSplit` | CV splitter | Expanding-window temporal splits with optional `max_train_size`, `test_size`, and `gap` |
+| `cross_val_score` | Evaluation function | Evaluates an estimator across CV splits |
+| `GridSearchCV` | Meta-estimator | Exhaustive hyperparameter search over parameter grids |
+| `RandomizedSearchCV` | Meta-estimator | Randomized hyperparameter search over lists or `scipy.stats`-style distributions |
+
+---
+
+## `train_test_split`
+
+Splits one or more aligned inputs (`np.ndarray`, `list`, `tuple`, Pandas `DataFrame`/`Series`, or Polars `DataFrame`/`Series`) using Rust index generation.
+
+```python
+from ochreml.model_selection import train_test_split
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X,
+    y,
+    test_size=0.25,
+    train_size=None,
+    random_state=42,
+    shuffle=True,
+    stratify=y,
+)
+```
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `*arrays` | array-like / DataFrame | required | Sequence of indexable inputs with equal sample count. |
+| `test_size` | `float \| int \| None` | `None` | Keyword-only; fraction in `(0, 1)` or exact count. Defaults to `0.25` when both `test_size` and `train_size` are `None`. |
+| `train_size` | `float \| int \| None` | `None` | Keyword-only; fraction in `(0, 1)` or exact count; complement of `test_size` if `None`. |
+| `random_state` | `int \| None` | `None` | Keyword-only; seed for reproducible shuffling. |
+| `shuffle` | `bool` | `True` | Keyword-only; shuffle samples before splitting. |
+| `stratify` | array-like or `None` | `None` | Keyword-only; class labels used to preserve class proportions in train/test splits. |
+
+---
+
+## Cross-Validation Splitters
+
+Every CV splitter implements `split(X, y=None, groups=None)` yielding `(train_idx, test_idx)` `int64` NumPy arrays and `get_n_splits(X=None, y=None, groups=None)`.
+
+### `KFold`
+
+```python
+from ochreml.model_selection import KFold
+
+kf = KFold(n_splits=5, shuffle=False, random_state=None)
+for train_idx, test_idx in kf.split(X):
+    ...
+```
+
+- Setting `random_state` when `shuffle=False` raises `ValueError`.
+
+### `StratifiedKFold`
+
+```python
+from ochreml.model_selection import StratifiedKFold
+
+skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+for train_idx, test_idx in skf.split(X, y):
+    ...
+```
+
+- Requires non-`None` `y` in `split(X, y, groups=None)`.
+
+### `GroupKFold`
+
+```python
+from ochreml.model_selection import GroupKFold
+
+gkf = GroupKFold(n_splits=5)
+for train_idx, test_idx in gkf.split(X, y, groups=group_ids):
+    ...
+```
+
+- Requires non-`None` `groups` in `split(X, y=None, groups=...)`.
+
+### `TimeSeriesSplit`
+
+```python
+from ochreml.model_selection import TimeSeriesSplit
+
+tscv = TimeSeriesSplit(
+    n_splits=5,
+    max_train_size=None,
+    test_size=None,
+    gap=0,
+)
+for train_idx, test_idx in tscv.split(X):
+    ...
+```
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `n_splits` | `int` | `5` | Number of temporal splits. |
+| `max_train_size` | `int \| None` | `None` | Keyword-only; maximum size of a single training window (sliding window when set). |
+| `test_size` | `int \| None` | `None` | Keyword-only; fixed test window length. |
+| `gap` | `int` | `0` | Keyword-only; number of samples excluded between the end of each train fold and start of each test fold. |
+
+---
+
+## `cross_val_score`
+
+Clones `estimator` on each fold, fits on training indices, and returns a 1D `float64` NumPy array of validation scores of length `n_splits`.
+
+```python
+from ochreml.model_selection import cross_val_score
+from ochreml.linear_model import LogisticRegression
+
+scores = cross_val_score(
+    estimator=LogisticRegression(max_iter=500),
+    X=X,
+    y=y,
+    groups=None,
+    scoring="accuracy",
+    cv=5,
+)
+```
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `estimator` | estimator | required | Base estimator supporting `fit` and `score`/`predict`. |
+| `X` | array-like `(n_samples, n_features)` | required | Feature matrix. |
+| `y` | array-like or `None` | `None` | Target vector. |
+| `groups` | array-like or `None` | `None` | Group labels forwarded to group-aware CV splitters. |
+| `scoring` | `str \| Callable \| None` | `None` | Built-in string (`"accuracy"`, `"r2"`, `"neg_mean_squared_error"`, `"neg_mse"`, `"f1"`, `"f1_macro"`, `"f1_weighted"`, `"roc_auc"`), custom callable `scoring(estimator, X_val, y_val)`, or `None` (calls `estimator.score`). |
+| `cv` | `int`, CV splitter, iterable, or `None` | `None` | Defaults to 5-fold (`StratifiedKFold` for classifiers, `KFold` for regressors). |
+
+---
+
+## `GridSearchCV`
+
+Exhaustively evaluates every parameter combination in `param_grid` via cross-validation, supports `step__param` nested parameter routing for `Pipeline`, and optionally refits `best_estimator_` on the full dataset.
+
+```python
+from ochreml.model_selection import GridSearchCV
+from ochreml.pipeline import Pipeline
+from ochreml.preprocessing import StandardScaler
+from ochreml.linear_model import Ridge
+
+pipe = Pipeline([("scaler", StandardScaler()), ("ridge", Ridge())])
+search = GridSearchCV(
+    estimator=pipe,
+    param_grid={"ridge__alpha": [0.1, 1.0, 10.0]},
+    scoring="r2",
+    cv=5,
+    refit=True,
+    verbose=0,
+    error_score=float("nan"),
+)
+search.fit(X, y)
+print(search.best_params_, search.best_score_)
+y_pred = search.predict(X_test)
+```
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `estimator` | estimator | required | Base estimator or `Pipeline` to tune. |
+| `param_grid` | `dict` or `Sequence[dict]` | required | Mapping(s) from parameter names to candidate value sequences. |
+| `scoring` | `str \| Callable \| None` | `None` | Keyword-only; same scoring options as `cross_val_score`. |
+| `cv` | `int`, CV splitter, or iterable | `5` | Keyword-only; cross-validation splitting strategy. |
+| `refit` | `bool` | `True` | Keyword-only; refit `best_estimator_` on all data using `best_params_`. |
+| `verbose` | `int` | `0` | Keyword-only; verbosity level. |
+| `error_score` | `float` | `nan` | Keyword-only; score assigned if a fold fails (`nan` suppresses exceptions, non-`nan` raises). |
+
+### Methods & Fitted Attributes
+
+- **Methods:** `fit(X, y=None, groups=None)`, `predict(X)`, `predict_proba(X)`, `decision_function(X)`, `transform(X)`, `score(X, y=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`
+- **Attributes:** `cv_results_` (`params`, `mean_test_score`, `std_test_score`, `rank_test_score`, `split{i}_test_score`), `best_index_`, `best_score_`, `best_params_`, `best_estimator_`, `n_splits_`, `n_features_in_`, `classes_` (if classifier)
+
+---
+
+## `RandomizedSearchCV`
+
+Samples `n_iter` parameter configurations from `param_distributions`, supporting both discrete sequences and distribution objects implementing `.rvs(random_state=...)`.
+
+```python
+from ochreml.model_selection import RandomizedSearchCV
+from ochreml.ensemble import RandomForestClassifier
+
+search = RandomizedSearchCV(
+    estimator=RandomForestClassifier(random_state=0),
+    param_distributions={
+        "n_estimators": [20, 50, 100],
+        "max_depth": [3, 5, 10, None],
+    },
+    n_iter=6,
+    scoring="accuracy",
+    cv=5,
+    refit=True,
+    random_state=42,
+    verbose=0,
+    error_score=float("nan"),
+)
+search.fit(X, y)
+```
+
+- Shares the same methods, `cv_results_` structure, and fitted attributes as `GridSearchCV`.

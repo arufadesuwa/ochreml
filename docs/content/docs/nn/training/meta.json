@@ -1,0 +1,9 @@
+{
+  "title": "Training (Losses, Optimizers & Schedulers)",
+  "defaultOpen": false,
+  "pages": [
+    "losses",
+    "optimizers",
+    "schedulers"
+  ]
+}

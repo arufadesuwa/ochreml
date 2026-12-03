@@ -1,0 +1,65 @@
+---
+title: train
+description: Train any OchreML Classical ML estimator or Sequential MLP on tabular data and save it to .dit format.
+---
+
+`ochreml train` loads a tabular dataset (or streams CSV/TSV in constant RAM with `--stream`), fits an OchreML estimator, and saves the trained model to a `.dit` file `(＾▽＾)`.
+
+## Usage
+
+```bash
+ochreml train <data> --target COL --model NAME --out PATH \
+  [--device DEVICE] [--task {auto,classification,regression}] \
+  [--params JSON] [--stream] [--json]
+```
+
+## Arguments & Flags
+
+| Argument / Flag | Default | Description |
+| --- | --- | --- |
+| `data` | required | Path to training dataset (`.csv`, `.tsv`, or `.parquet`) |
+| `--target` | required | Target column name |
+| `--model` | required | Estimator name (e.g. `Ridge`, `RandomForestClassifier`, `GaussianNB`, `Sequential`) |
+| `--out` | required | Output `.dit` file path (parent directories are created automatically) |
+| `--device` | `auto` | Target device (`auto`, `cpu`, `cuda:0`, `wgpu`, `tpu`) |
+| `--task` | `auto` | Task override: `auto`, `classification`, or `regression` |
+| `--params` | `None` | JSON object of estimator hyperparameters (e.g. `'{"alpha": 0.5}'`) |
+| `--stream` | `false` | Stream CSV/TSV in 2,048-row chunks via `partial_fit()` in constant RAM |
+| `--json` | `false` | Emit structured JSON output |
+
+## Supported Models & Hyperparameters
+
+- **Classical ML**: Any estimator exported in `ochreml` (e.g. `LinearRegression`, `Ridge`, `LogisticRegression`, `RandomForestClassifier`, `HistGradientBoostingRegressor`, `GaussianNB`, `MLPClassifier`). Pass constructor kwargs via `--params`.
+- **Neural Network (`Sequential` or `nn.Sequential`)**: Builds a 2-layer MLP (`Linear -> ReLU -> Linear`) trained with `cross_entropy` (classification) or `mse` (regression). Supported `--params` keys:
+  - `hidden_dim` (default `32`)
+  - `epochs` (default `30`)
+  - `lr` (default `0.01`)
+  - `batch_size` (default `min(64, n_samples)`)
+
+## Examples
+
+Standard in-memory training:
+
+```bash
+ochreml train housing.csv \
+  --target price \
+  --model Ridge \
+  --params '{"alpha": 1.0}' \
+  --device auto \
+  --out models/ridge.dit \
+  --json
+```
+
+Constant-RAM streaming training (see the [AutoML & Streaming guide](/docs/cli/guides/automl-and-streaming)):
+
+```bash
+ochreml train events.csv \
+  --target clicked \
+  --model GaussianNB \
+  --stream \
+  --out models/gnb.dit
+```
+
+## JSON Output Fields
+
+Returns `model_name`, `task`, `device`, `stream`, `n_samples`, `n_features`, `feature_names`, `target`, `train_score` (`accuracy` or `r2`, or `null` when `--stream` is used), `train_time_sec`, `out_path`, and `size_bytes`.

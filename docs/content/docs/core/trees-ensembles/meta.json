@@ -1,0 +1,19 @@
+{
+  "title": "Trees, Ensembles & Boosting",
+  "defaultOpen": false,
+  "pages": [
+    "decision-tree-classifier",
+    "decision-tree-regressor",
+    "random-forest-classifier",
+    "random-forest-regressor",
+    "extra-trees-classifier",
+    "extra-trees-regressor",
+    "gradient-boosting-classifier",
+    "gradient-boosting-regressor",
+    "hist-gradient-boosting-classifier",
+    "hist-gradient-boosting-regressor",
+    "adaboost-classifier",
+    "adaboost-regressor",
+    "isolation-forest"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "title": "How-To Guides",
+  "defaultOpen": false,
+  "pages": [
+    "sklearn-migration",
+    "hardware-acceleration",
+    "streaming"
+  ]
+}

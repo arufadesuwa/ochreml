@@ -1,0 +1,68 @@
+---
+title: LoRALinear & LoRAAdapterState
+description: Low-Rank Adaptation (LoRA) wrappers around frozen Linear layers with weight merging and .dit Tag 102 adapter persistence.
+---
+
+`ochreml.nn.LoRALinear` wraps a frozen base `Linear` weight `W` with trainable low-rank matrices `lora_a` `(rank, in_features)` and `lora_b` `(out_features, rank)`. `ochreml.nn.LoRAAdapterState` bundles multiple named `LoRALinear` adapters into a single compact **`.dit` Tag 102** file without storing the frozen base weights.
+
+## Import & Signatures
+
+```python
+import ochreml.nn as nn
+
+lora = nn.LoRALinear(
+    in_features,
+    out_features,
+    rank=4,
+    alpha=8.0,
+    bias=True,
+    dtype="float32",
+    device=None,
+    seed=42,
+)
+
+# Or wrap an existing pretrained Linear layer:
+lora = nn.LoRALinear.from_linear(linear, rank=4, alpha=8.0, seed=42)
+```
+
+## `LoRALinear` Properties & Methods
+
+- **Properties**: `lora_a` (`Parameter`), `lora_b` (`Parameter`), `rank` (`int`), `alpha` (`float`), `merged` (`bool`).
+- **Inference Optimization**: `merge_weights()` folds `(alpha / rank) * (B @ A)` into the base weight for zero-overhead inference; `unmerge_weights()` restores separate adapter evaluation.
+- **Single-Layer Persistence**: `save_adapter(path, name="default")`, `load_adapter(path, name="default")`, `save_adapter_bytes(name="default")`, `load_adapter_bytes(data, name="default")`.
+
+## `LoRAAdapterState` Methods (`.dit` Tag 102)
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `insert` | `(name: str, layer: LoRALinear)` | Adds a named `LoRALinear` adapter to the state dictionary. |
+| `apply_to` | `(name: str, target: LoRALinear)` | Loads a stored adapter's `lora_a` and `lora_b` onto `target`. |
+| `names` | `() -> list[str]` | Lists all adapter names in the state dictionary. |
+| `save` / `load` | `save(path)` / `LoRAAdapterState.load(path, device=None)` | Persists/loads adapters via `.dit` Tag 102. |
+| `to_dit_bytes` / `from_dit_bytes` | `to_dit_bytes() -> bytes` / `LoRAAdapterState.from_dit_bytes(data, device=None)` | In-memory `.dit` serialization. |
+
+## Usage Example
+
+```python
+import ochreml.nn as nn
+
+base = nn.Linear(64, 64)
+lora = nn.LoRALinear.from_linear(base, rank=4, alpha=8.0)
+
+opt = nn.AdamW(lora.parameters(), lr=1e-3)
+x = nn.Tensor.randn([4, 64])
+target = nn.Tensor.randn([4, 64])
+
+opt.zero_grad()
+nn.MSELoss()(lora(x), target).backward()
+opt.step()
+
+# Save named adapter without base weights
+state = nn.LoRAAdapterState()
+state.insert("proj", lora)
+state.save("adapter.dit")
+
+# Merge for zero-overhead inference
+lora.merge_weights()
+out = lora(x)
+```
