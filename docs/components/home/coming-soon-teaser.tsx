@@ -1,6 +1,7 @@
 'use client';
 
 import { ArrowUpRight } from 'lucide-react';
+import { LazyViewport } from '@/components/home/lazy-viewport';
 import { MicroSlats } from '@/components/home/micro-slats';
 
 const CLASSIFIED_CHIPS = [
@@ -51,8 +52,8 @@ export function ComingSoonTeaser() {
       </div>
 
       <div className="relative min-h-[24rem] sm:min-h-[27rem] overflow-hidden rounded-xl border border-neutral-800/90 bg-neutral-950 text-white shadow-xl">
-        {/* Interactive WebGL2 Fluid Sea of Slats */}
-        <div className="absolute inset-0">
+        {/* Interactive WebGL2 Fluid Sea of Slats (lazy-mounted when scrolled near viewport) */}
+        <LazyViewport className="absolute inset-0">
           <MicroSlats
             preset="swell"
             color="#d97706"
@@ -70,7 +71,7 @@ export function ComingSoonTeaser() {
             lean={0.3}
             intro
           />
-        </div>
+        </LazyViewport>
 
         {/* Soft radial scrim for crisp typography without blocking fluid ripples */}
         <div

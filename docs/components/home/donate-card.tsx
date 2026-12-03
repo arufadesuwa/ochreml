@@ -1,5 +1,6 @@
 import { ArrowUpRight, Heart } from 'lucide-react';
 import { Dither } from '@/components/home/dither';
+import { LazyViewport } from '@/components/home/lazy-viewport';
 
 const CASTLE_ASCII = String.raw`                            |>~
                       _   _   _   _
@@ -37,15 +38,18 @@ export function DonateCard() {
       </div>
 
       <div className="group relative overflow-hidden rounded-xl bg-fd-card [box-shadow:0_0_0_1px_rgba(0,0,0,.04),0_2px_4px_rgba(0,0,0,.05),0_12px_24px_rgba(0,0,0,.05)] dark:[box-shadow:0_-20px_80px_-20px_#ffffff1f_inset] dark:[border:1px_solid_rgba(255,255,255,.1)]">
-        {/* Subtle Bayer Dither glow matching the Hero shader */}
-        <Dither
-          pattern="glow"
-          colors={['#78716c', '#b45309', '#f59e0b']}
-          dotSize={2}
-          intensity={0.35}
-          speed={0.45}
-          className="pointer-events-none opacity-12 dark:opacity-18 [mask-image:linear-gradient(to_left,#000_0%,transparent_72%)]"
-        />
+        {/* Subtle Bayer Dither glow matching the Hero shader (lazy-mounted on scroll) */}
+        <LazyViewport className="pointer-events-none absolute inset-0">
+          <Dither
+            pattern="glow"
+            colors={['#78716c', '#b45309', '#f59e0b']}
+            dotSize={2}
+            intensity={0.35}
+            speed={0.45}
+            interactive={false}
+            className="pointer-events-none opacity-12 dark:opacity-18 [mask-image:linear-gradient(to_left,#000_0%,transparent_72%)]"
+          />
+        </LazyViewport>
 
         <div className="relative z-10 grid grid-cols-1 items-center gap-8 p-6 sm:p-8 lg:grid-cols-12 lg:p-10">
           {/* Left: Editorial copy + monochrome-first CTA matching Hero */}

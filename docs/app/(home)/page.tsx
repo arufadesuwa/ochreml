@@ -112,7 +112,7 @@ export default function HomePage() {
           dotSize={2}
           intensity={0.42}
           speed={0.75}
-          interactive
+          interactive={false}
           className="-z-10 opacity-22 dark:opacity-28"
         />
 
@@ -152,7 +152,7 @@ export default function HomePage() {
       <div className="relative overflow-hidden">
         <FlickeringGrid
           squareSize={4}
-          gridGap={8}
+          gridGap={12}
           flickerChance={0.22}
           color="#b45309"
           maxOpacity={0.14}
