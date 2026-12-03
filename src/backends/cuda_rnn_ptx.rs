@@ -16,17 +16,13 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::backends::cuda::CuDevicePtr;
 use crate::backends::cuda_nn::CudaVramSession;
-use crate::backends::cuda_rnn_bt8_ptx::OCHRE_RNN_BT8_PTX_ENTRIES;
 use crate::error::OchreResult;
 
-/// Maximum hidden size supported by the static shared-memory `B_TILE=2/8` kernels.
+/// Maximum hidden size supported by the static shared-memory `B_TILE=2, K_SPLIT=4` kernels.
 pub(crate) const RNN_BT2_MAX_H: usize = 128;
 
 /// Minimum batch size where `B_TILE=2` weight reuse outperforms `B_TILE=1`.
 pub(crate) const RNN_BT2_MIN_BATCH: usize = 2;
-
-/// Minimum batch size where `B_TILE=8` gate-parallel `GRU`/`LSTM` cuts L2 traffic 4x over `bt2`.
-pub(crate) const RNN_BT8_MIN_BATCH: usize = 8;
 
 type CuModulePtr = *mut c_void;
 type CuFuncPtr = *mut c_void;
@@ -45,10 +41,6 @@ struct RnnBt2Funcs {
     gru_bwd: CuFuncPtr,
     lstm_fwd: CuFuncPtr,
     lstm_bwd: CuFuncPtr,
-    gru_fwd_bt8: CuFuncPtr,
-    gru_bwd_bt8: CuFuncPtr,
-    lstm_fwd_bt8: CuFuncPtr,
-    lstm_bwd_bt8: CuFuncPtr,
 }
 
 // SAFETY: CUDA module and function handles are opaque driver handles synchronized by `Mutex`
@@ -1963,20 +1955,11 @@ LB2_DONE:
 }
 "#;
 
-fn combined_rnn_ptx() -> String {
-    let mut s =
-        String::with_capacity(OCHRE_RNN_BT2_PTX.len() + OCHRE_RNN_BT8_PTX_ENTRIES.len() + 2);
-    s.push_str(OCHRE_RNN_BT2_PTX);
-    s.push('\n');
-    s.push_str(OCHRE_RNN_BT8_PTX_ENTRIES);
-    s
-}
-
 fn load_funcs_raw(
     cu_module_load_data: FnCuModuleLoadData,
     cu_module_get_function: FnCuModuleGetFunction,
 ) -> Option<RnnBt2Funcs> {
-    let ptx_c = CString::new(combined_rnn_ptx()).ok()?;
+    let ptx_c = CString::new(OCHRE_RNN_BT2_PTX).ok()?;
     let mut module: CuModulePtr = std::ptr::null_mut();
     // SAFETY: `ptx_c` is null-terminated PTX source and the CUDA context is bound by caller.
     let rc = unsafe { cu_module_load_data(&mut module, ptx_c.as_ptr().cast()) };
@@ -2002,15 +1985,11 @@ fn load_funcs_raw(
         gru_bwd: get_fn("ochre_gru_seq_bwd_bt2_f32")?,
         lstm_fwd: get_fn("ochre_lstm_seq_fwd_bt2_f32")?,
         lstm_bwd: get_fn("ochre_lstm_seq_bwd_bt2_f32")?,
-        gru_fwd_bt8: get_fn("ochre_gru_seq_fwd_bt8_f32")?,
-        gru_bwd_bt8: get_fn("ochre_gru_seq_bwd_bt8_f32")?,
-        lstm_fwd_bt8: get_fn("ochre_lstm_seq_fwd_bt8_f32")?,
-        lstm_bwd_bt8: get_fn("ochre_lstm_seq_bwd_bt8_f32")?,
     })
 }
 
-/// Eagerly compiles and caches `OCHRE_RNN_BT2_PTX` + `OCHRE_RNN_BT8_PTX_ENTRIES` on the currently
-/// bound CUDA context so the first `RNN`/`GRU`/`LSTM` call incurs zero JIT compilation overhead.
+/// Eagerly compiles and caches `OCHRE_RNN_BT2_PTX` on the currently bound CUDA context
+/// so the first `RNN`/`GRU`/`LSTM` call incurs zero JIT compilation overhead.
 pub(crate) fn preload_for_ctx(
     ctx_key: usize,
     cu_module_load_data: FnCuModuleLoadData,
@@ -2031,8 +2010,7 @@ fn get_or_load_funcs(sess: &CudaVramSession<'_>) -> Option<RnnBt2Funcs> {
         return *entry;
     }
     let loaded = (|| -> Option<RnnBt2Funcs> {
-        let full_ptx = combined_rnn_ptx();
-        let module = sess.load_ptx_module(&full_ptx)?;
+        let module = sess.load_ptx_module(OCHRE_RNN_BT2_PTX)?;
         Some(RnnBt2Funcs {
             _module: module,
             rnn_fwd: sess.get_ptx_function(module, "ochre_rnn_seq_fwd_bt2_f32")?,
@@ -2041,10 +2019,6 @@ fn get_or_load_funcs(sess: &CudaVramSession<'_>) -> Option<RnnBt2Funcs> {
             gru_bwd: sess.get_ptx_function(module, "ochre_gru_seq_bwd_bt2_f32")?,
             lstm_fwd: sess.get_ptx_function(module, "ochre_lstm_seq_fwd_bt2_f32")?,
             lstm_bwd: sess.get_ptx_function(module, "ochre_lstm_seq_bwd_bt2_f32")?,
-            gru_fwd_bt8: sess.get_ptx_function(module, "ochre_gru_seq_fwd_bt8_f32")?,
-            gru_bwd_bt8: sess.get_ptx_function(module, "ochre_gru_seq_bwd_bt8_f32")?,
-            lstm_fwd_bt8: sess.get_ptx_function(module, "ochre_lstm_seq_fwd_bt8_f32")?,
-            lstm_bwd_bt8: sess.get_ptx_function(module, "ochre_lstm_seq_bwd_bt8_f32")?,
         })
     })();
     map.insert(ctx_key, loaded);
@@ -2222,13 +2196,8 @@ pub(crate) fn try_launch_gru_seq_fwd_bt2(
         (&mut dir_u32 as *mut u32).cast(),
         (&mut sc_u32 as *mut u32).cast(),
     ];
-    if batch >= RNN_BT8_MIN_BATCH {
-        let grid_x = batch.div_ceil(8) as u32;
-        sess.launch_ptx_2d(funcs.gru_fwd_bt8, grid_x, h as u32, 3, &mut params)?;
-    } else {
-        let grid_x = batch.div_ceil(2) as u32;
-        sess.launch_ptx_2d(funcs.gru_fwd, grid_x, h as u32, 4, &mut params)?;
-    }
+    let grid_x = batch.div_ceil(2) as u32;
+    sess.launch_ptx_2d(funcs.gru_fwd, grid_x, h as u32, 4, &mut params)?;
     Ok(true)
 }
 
@@ -2283,13 +2252,8 @@ pub(crate) fn try_launch_gru_seq_bwd_bt2(
         (&mut doff_u64 as *mut u64).cast(),
         (&mut dir_u32 as *mut u32).cast(),
     ];
-    if batch >= RNN_BT8_MIN_BATCH {
-        let grid_x = batch.div_ceil(8) as u32;
-        sess.launch_ptx_2d(funcs.gru_bwd_bt8, grid_x, h as u32, 4, &mut params)?;
-    } else {
-        let grid_x = batch.div_ceil(2) as u32;
-        sess.launch_ptx_2d(funcs.gru_bwd, grid_x, h as u32, 4, &mut params)?;
-    }
+    let grid_x = batch.div_ceil(2) as u32;
+    sess.launch_ptx_2d(funcs.gru_bwd, grid_x, h as u32, 4, &mut params)?;
     Ok(true)
 }
 
@@ -2357,13 +2321,8 @@ pub(crate) fn try_launch_lstm_seq_fwd_bt2(
         (&mut dir_u32 as *mut u32).cast(),
         (&mut sc_u32 as *mut u32).cast(),
     ];
-    if batch >= RNN_BT8_MIN_BATCH {
-        let grid_x = batch.div_ceil(8) as u32;
-        sess.launch_ptx_2d(funcs.lstm_fwd_bt8, grid_x, h as u32, 4, &mut params)?;
-    } else {
-        let grid_x = batch.div_ceil(2) as u32;
-        sess.launch_ptx_2d(funcs.lstm_fwd, grid_x, h as u32, 4, &mut params)?;
-    }
+    let grid_x = batch.div_ceil(2) as u32;
+    sess.launch_ptx_2d(funcs.lstm_fwd, grid_x, h as u32, 4, &mut params)?;
     Ok(true)
 }
 
@@ -2422,13 +2381,8 @@ pub(crate) fn try_launch_lstm_seq_bwd_bt2(
         (&mut doff_u64 as *mut u64).cast(),
         (&mut dir_u32 as *mut u32).cast(),
     ];
-    if batch >= RNN_BT8_MIN_BATCH {
-        let grid_x = batch.div_ceil(8) as u32;
-        sess.launch_ptx_2d(funcs.lstm_bwd_bt8, grid_x, h as u32, 4, &mut params)?;
-    } else {
-        let grid_x = batch.div_ceil(2) as u32;
-        sess.launch_ptx_2d(funcs.lstm_bwd, grid_x, h as u32, 4, &mut params)?;
-    }
+    let grid_x = batch.div_ceil(2) as u32;
+    sess.launch_ptx_2d(funcs.lstm_bwd, grid_x, h as u32, 4, &mut params)?;
     Ok(true)
 }
 
@@ -2437,12 +2391,12 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn verify_ptx_entry(ptx: &str, entry_name: &str, expected_params: usize, max_smem: usize) {
+    fn verify_ptx_entry(entry_name: &str, expected_params: usize) {
         let marker = format!(".visible .entry {entry_name}(");
-        let start = ptx
+        let start = OCHRE_RNN_BT2_PTX
             .find(&marker)
             .unwrap_or_else(|| panic!("Missing entry {entry_name}"));
-        let rest = &ptx[start..];
+        let rest = &OCHRE_RNN_BT2_PTX[start..];
         let body_start = rest.find('{').expect("Missing opening brace");
         let body_end = rest.find("\n}").expect("Missing closing brace");
         let header = &rest[..body_start];
@@ -2505,8 +2459,8 @@ mod tests {
         }
 
         assert!(
-            smem_bytes <= max_smem,
-            "{entry_name}: static smem {smem_bytes} exceeds {max_smem} byte limit"
+            smem_bytes <= 20_480,
+            "{entry_name}: static smem {smem_bytes} exceeds 20 KB occupancy target"
         );
 
         for raw_line in body.lines() {
@@ -2578,22 +2532,16 @@ mod tests {
 
     #[test]
     fn test_rnn_bt2_ptx_static_verification() {
-        let full = combined_rnn_ptx();
-        assert!(full.contains(".version 7.0"));
-        assert!(full.contains(".target sm_50"));
-        assert!(!full.contains("tanh.approx"));
+        assert!(OCHRE_RNN_BT2_PTX.contains(".version 7.0"));
+        assert!(OCHRE_RNN_BT2_PTX.contains(".target sm_50"));
+        assert!(!OCHRE_RNN_BT2_PTX.contains("tanh.approx"));
 
-        verify_ptx_entry(&full, "ochre_rnn_seq_fwd_bt2_f32", 16, 20_480);
-        verify_ptx_entry(&full, "ochre_rnn_seq_bwd_bt2_f32", 13, 20_480);
-        verify_ptx_entry(&full, "ochre_gru_seq_fwd_bt2_f32", 18, 20_480);
-        verify_ptx_entry(&full, "ochre_gru_seq_bwd_bt2_f32", 16, 20_480);
-        verify_ptx_entry(&full, "ochre_lstm_seq_fwd_bt2_f32", 22, 20_480);
-        verify_ptx_entry(&full, "ochre_lstm_seq_bwd_bt2_f32", 18, 20_480);
-
-        verify_ptx_entry(&full, "ochre_gru_seq_fwd_bt8_f32", 18, 49_152);
-        verify_ptx_entry(&full, "ochre_gru_seq_bwd_bt8_f32", 16, 49_152);
-        verify_ptx_entry(&full, "ochre_lstm_seq_fwd_bt8_f32", 22, 49_152);
-        verify_ptx_entry(&full, "ochre_lstm_seq_bwd_bt8_f32", 18, 49_152);
+        verify_ptx_entry("ochre_rnn_seq_fwd_bt2_f32", 16);
+        verify_ptx_entry("ochre_rnn_seq_bwd_bt2_f32", 13);
+        verify_ptx_entry("ochre_gru_seq_fwd_bt2_f32", 18);
+        verify_ptx_entry("ochre_gru_seq_bwd_bt2_f32", 16);
+        verify_ptx_entry("ochre_lstm_seq_fwd_bt2_f32", 22);
+        verify_ptx_entry("ochre_lstm_seq_bwd_bt2_f32", 18);
     }
 
     #[test]
