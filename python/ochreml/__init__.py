@@ -19,7 +19,7 @@ if "TPU_LIBRARY_PATH" not in _os.environ and "PJRT_PLUGIN_LIBRARY_PATH" not in _
     except Exception:
         pass
 
-__version__ = "0.3.7a1"
+__version__ = "0.3.7"
 
 _DEFAULT_DEVICE: str = "auto"
 _DIT_MAGIC = b"DIT\x01"

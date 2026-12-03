@@ -1,131 +1,146 @@
 # OchreML (*≧ω≦*)
 
-**Classical Machine Learning Library in Rust with PyO3 Bindings**
+**Heavyweight ML, without the weight.**  
+*63 Scikit-Learn compatible estimators, Rust autograd in `ochreml.nn`, a zero-Python CLI, and a pure-stdlib MCP server — compiled into one ~21.8 MB wheel with zero required Python dependencies.*
 
-Welcome to **OchreML**! (＾▽＾)  
-OchreML is a high-performance classical Machine Learning library written in Rust with seamless Python bindings via PyO3. Designed with scikit-learn API compatibility, OchreML delivers pure native execution speed, zero unnecessary memory copies, and flexible multi-format data interoperability.
-
----
-
-## Key Features (*^▽^*)
-
-1. **Hardware Acceleration (CPU, GPU, Multi-GPU, & TPU)** (*≧ω≦*)
-   - Native device engine with smart automatic hardware detection (`device="auto"`): auto-prioritizes TPU -> Multi-GPU -> GPU -> CPU.
-   - Data-parallel row partitioning across multiple GPUs ($\sum_k X_k^T X_k$) with all-reduce aggregation.
-   - Block-tiled systolic matrix accumulation designed for Tensor Processing Unit (TPU) MXUs.
-   - Diagnostics and device routing utilities (`ochreml.get_available_devices()`, `ochreml.get_device_info()`, `ochreml.set_default_device()`).
-
-2. **High-Performance Rust Kernels**
-   - $O(D \cdot N \log N)$ CART split search with sliding histogram impurity evaluations.
-   - Closed-form Normal Equation solver with symmetric Gram matrix accumulation and automated Tikhonov (Ridge) regularization fallback.
-   - Outperforms standard Cython/C implementations on Decision Tree training and prediction.
-
-3. **Universal Data Interoperability** (o´∀｀o)
-   - Accepts and processes data seamlessly across:
-     - **Python Nested Lists** (`list[list[float]]`)
-     - **NumPy ndarrays** (`numpy.ndarray`)
-     - **Pandas DataFrames & Series** (`pandas.DataFrame`, `pandas.Series`)
-     - **Polars DataFrames & Series** (`polars.DataFrame`, `polars.Series`)
-
-4. **Scikit-Learn Compatible API & Multi-Output Support** (＾▽＾)
-   - Standard estimator methods: `fit(X, y, sample_weight=None)`, `predict(X)`, and `score(X, y, sample_weight=None)`.
-   - Native support for **Multi-Output Regression** ($Y \in \mathbb{R}^{N \times K}$) with one-time Cholesky factorization.
-   - Individual sample weighting (`sample_weight`) with zero-copy streaming accumulation.
-   - Standard inspection attributes: `coef_`, `intercept_`, `classes_`, `device_`, and `n_features_in_`.
+[Documentation](https://ochreml.takataka.tech) · [Benchmarks](https://ochreml.takataka.tech/docs/core/explanation/benchmarks) · [CLI Guide](https://ochreml.takataka.tech/docs/cli) · [MCP Server](https://ochreml.takataka.tech/docs/mcp) · [Support on Trakteer](https://trakteer.id/arufafa/tip)
 
 ---
 
-## Model Catalog & Roadmap (＾▽＾)
+## Why OchreML? (＾▽＾)
 
-### Currently Available Models
-
-| Model | Module | Primary Algorithm & Characteristics |
-| :--- | :--- | :--- |
-| **`LinearRegression`** | `ochreml.LinearRegression` | Analytical Ordinary & Weighted Least Squares (OLS/WLS) via $(X^T W X)^{-1} X^T W Y$ with single-pass Cholesky factorization, Multi-Output ($N \times K$) support, and automated Tikhonov Ridge fallback. |
-| **`DecisionTreeClassifier`** | `ochreml.DecisionTreeClassifier` | Optimized CART classification tree supporting both **Gini Impurity** and **Entropy** splitting criteria with sliding histograms. |
-| **`DecisionTreeRegressor`** | `ochreml.DecisionTreeRegressor` | Fast non-linear regression tree minimizing **Mean Squared Error (MSE / Variance Reduction)** with $O(1)$ running sum variance updates. |
-
-### Upcoming Models (Roadmap) (*^▽^*)
-
-- **Logistic Regression**: Binary and multinomial classification via L-BFGS / Newton-Raphson solvers.
-- **Random Forest**: Ensemble bagging for both Classifier and Regressor with multi-threaded tree building.
-- **K-Nearest Neighbors (KNN)**: Fast KD-Tree / Ball-Tree spatial search for classification and regression.
-- **Support Vector Machines (SVM)**: Sequential Minimal Optimization (SMO) kernel classifiers.
-- **Naive Bayes**: Gaussian and Multinomial probabilistic classifiers.
-- **Principal Component Analysis (PCA)**: Truncated SVD / covariance eigendecomposition for dimensionality reduction.
-- **K-Means Clustering**: Lloyd's algorithm with K-Means++ initialization.
+- **Tiny Wheel, Zero Dependencies:** One **~21.8 MB** wheel with **0 required Python runtime packages** — no bundled 2.5 GB CUDA toolkits, cuDNN, or LLVM.
+- **Instant Startup (PEP 562 Lazy Imports):** `import ochreml` takes **0.61 ms** (`1,618x` faster than `scikit-learn`, `2,455x` faster than `torch`).
+- **4 Hardware Backends, 1 API (`device="auto"`):**
+  - **CPU Rayon (`f64`)** — multi-core native execution & automatic graceful fallback
+  - **NVIDIA CUDA + cuBLAS (`cuda:0`, `cuda:all`)** — dynamically loaded (`libloading`), native FP64, multi-GPU sharding
+  - **Cross-Platform GPU (`wgpu`)** — Vulkan, Metal (Apple Silicon), and DirectX 12 with zero SDK installs
+  - **Google Cloud TPU (`tpu:0`)** — dynamically loaded OpenXLA PJRT C API + StableHLO MLIR
+- **Safe `.dit` Binary Persistence (`DIT\x01`):** 102 additive model tags, cross-device save/load, and **zero `pickle` arbitrary code execution (RCE) surface**.
 
 ---
 
-## Performance Benchmarks (*≧ω≦*)
-
-Comprehensive benchmark comparing OchreML's pure Rust engine (with Zero-Copy Python Buffer Protocol, SIMD, and Rayon multi-threading) against Scikit-Learn (Cython backend).
-
-### 1. Linear Regression (OLS Normal Equation & Cholesky Solver)
-*Dataset: 20,000 samples (16,000 train, 4,000 test), 10 features*
-
-| Metric | OchreML (Rust) | Scikit-Learn | Ratio / Parity |
-| :--- | :--- | :--- | :--- |
-| **Fit Time** | **2.42 ms** | 8.34 ms | **3.45x FASTER** (*≧ω≦*) |
-| **Predict Time** | **0.10 ms** | 0.32 ms | **3.20x FASTER** (o´∀｀o) |
-| **Test $R^2$ Score** | **0.9980** | 0.9980 | Max coef diff: $7.11 \times 10^{-15}$ |
-
-### 2. Multi-Output & Sample Weight Regression (OLS)
-*Dataset: 20,000 samples (16,000 train, 4,000 test), 10 features, 4 targets with sample_weight*
-
-| Metric | OchreML (Rust) | Scikit-Learn | Ratio / Parity |
-| :--- | :--- | :--- | :--- |
-| **Fit Time** | **3.46 ms** | 8.20 ms | **2.37x FASTER** (*^▽^*) |
-| **Predict Time** | **0.20 ms** | 0.38 ms | **1.90x FASTER** (o´∀｀o) |
-| **Weighted Test $R^2$** | **0.9988** | 0.9988 | Max coef diff: $8.88 \times 10^{-15}$ |
-
-### 3. Decision Tree Classifier (`criterion="gini"`, `max_depth=5`)
-*Dataset: 2,500 samples (2,000 train, 500 test), 8 features*
-
-| Metric | OchreML (Rust) | Scikit-Learn | Ratio / Parity |
-| :--- | :--- | :--- | :--- |
-| **Fit Time** | **3.93 ms** | 15.50 ms | **3.95x FASTER** (*^▽^*) |
-| **Predict Time** | **0.10 ms** | 0.40 ms | **4.00x FASTER** |
-| **Test Accuracy** | **92.40 %** | 92.40 % | Identical Parity |
-
-### 4. Decision Tree Regressor (`criterion="squared_error"`, `max_depth=5`)
-*Dataset: 2,500 samples (2,000 train, 500 test), 6 features*
-
-| Metric | OchreML (Rust) | Scikit-Learn | Ratio / Parity |
-| :--- | :--- | :--- | :--- |
-| **Fit Time** | **2.79 ms** | 9.71 ms | **3.48x FASTER** (o´∀｀o) |
-| **Predict Time** | **0.09 ms** | 0.34 ms | **3.77x FASTER** |
-| **Test $R^2$ Score** | **0.8700** | 0.8700 | Identical Parity |
-
----
-
-## Installation & Build (o´∀｀o)
-
-### From PyPI
+## Installation (o´∀｀o)
 
 ```bash
+# Recommended (uv)
+uv add ochreml
+
+# Or pip
 pip install ochreml
 ```
 
-### From Source
+Requires Python `>= 3.9`. Prebuilt wheels are published for Linux (`x86_64`, `aarch64`), Windows (`x64`), and macOS (`x86_64`, `arm64`).
+
+---
+
+## Quickstart (＾▽＾)
+
+### 1. Classical ML — 1-Line Scikit-Learn Migration
+
+```python
+import ochreml
+from ochreml.linear_model import Ridge
+
+model = Ridge(alpha=1.0, device="auto").fit(X_train, y_train)
+preds = model.predict(X_test)
+ochreml.save(model, "ridge.dit")
+```
+
+Supports Python lists, NumPy arrays, Pandas DataFrames, and Polars DataFrames via the zero-copy Python Buffer Protocol, plus out-of-core `partial_fit` streaming up to 100M rows in constant RAM.
+
+### 2. Deep Learning — `ochreml.nn` (Zero-GIL Rust Autograd)
+
+```python
+from ochreml import nn
+
+model = nn.Sequential(
+    nn.Linear(32, 64),
+    nn.GELU(),
+    nn.Linear(64, 2),
+)
+model.fit(X_train, y_train, epochs=20, batch_size=64, lr=1e-3, device="auto")
+```
+
+Includes `Tensor` (`f32`/`bf16`/`fp16`), `Conv2d` (im2col GEMM without cuDNN), `BatchNorm2d`, `RNN`/`GRU`/`LSTM`, `MultiHeadAttention` (RoPE, GQA, KV-Cache, FlashSDPA), `SwiGLU`, `CausalLM`, and `LoRA` adapters.
+
+### 3. Zero-Python CLI (`ochreml`)
 
 ```bash
-# Clone the repository
+# Inspect detected hardware (CPU / CUDA / wgpu / TPU)
+ochreml info
+
+# Run cross-validated AutoML on CSV/Parquet and save winner to .dit
+ochreml compare housing.csv --target price --out best.dit
+
+# Verify .dit integrity and serve lightweight HTTP /predict
+ochreml verify best.dit
+ochreml serve best.dit --port 8080
+```
+
+### 4. AI Agent MCP Server (`ochreml mcp`)
+
+Zero-dependency JSON-RPC 2.0 server over `stdio` for Claude Desktop, Cursor, Windsurf, Codex, and Antigravity:
+
+```bash
+ochreml mcp --root ./workspace
+# Or without pre-installing:
+uvx --from ochreml ochreml mcp --root ./workspace
+```
+
+Exposes **9 ML tools** (`ochreml_device_info`, `ochreml_dataset_profile`, `ochreml_compare`, `ochreml_train`, `ochreml_predict`, `ochreml_eval`, `ochreml_inspect_dit`, `ochreml_verify_dit`, `ochreml_bench`) and **2 live API catalogs** (`ochreml://catalog/estimators`, `ochreml://catalog/nn`) with strict `--root` path containment.
+
+---
+
+## Verified Benchmarks (`v0.3.7`) (*≧ω≦*)
+
+Measured on CPU 4-core and 2x NVIDIA T4 GPU (`cuda:all`) with exact numerical parity:
+
+| Benchmark | OchreML | Baseline | Result |
+| :--- | :---: | :---: | :---: |
+| **Cold Import (`import ochreml`)** | **0.61 ms** | 987.5 ms (`sklearn`) / 1,497.9 ms (`torch`) | **1,618x faster** |
+| **Classical ML Suite (62 estimators, CPU 4c)** | **62 / 62 wins** | `scikit-learn 1.6.1` | **4.03x median · 103.0x peak** |
+| **`OPTICS().fit(X)` (CPU 4c)** | **3.67 ms** | 378.55 ms (`scikit-learn`) | **103.0x faster** |
+| **`GammaRegressor().fit(X, y)` (CPU 4c)** | **0.79 ms** | 70.71 ms (`scikit-learn`) | **89.0x faster** |
+| **`IsolationForest().fit(X)` (CPU 4c)** | **1.83 ms** | 102.40 ms (`scikit-learn`) | **55.9x faster** |
+| **`nn.Sequential` MLP `.fit()` (CPU 4c)** | **7.34 ms** (`0.19 MB` RAM) | 6,755.95 ms (`86.23 MB` RAM, `PyTorch`) | **920.9x faster · 454x less RAM** |
+| **`nn.Conv2d+BN+Pool` (CUDA 2xT4)** | **49.2 ms** | 3,943 ms (`PyTorch`) | **80.2x faster** |
+| **Wheel Footprint** | **~21.8 MB · 0 deps** | ~2.5 GB (`PyTorch` + CUDA) | **~115x smaller** |
+
+Full methodology and hardware sweeps: https://ochreml.takataka.tech/docs/core/explanation/benchmarks
+
+---
+
+## What's Inside (63 Estimators + Deep Learning + Utilities)
+
+- **Linear, Regularized, Robust, GLM & Linear SVM (16):** `LinearRegression`, `Ridge`, `RidgeClassifier`, `RidgeCV`, `Lasso`, `ElasticNet`, `LogisticRegression`, `SGDClassifier`, `SGDRegressor`, `HuberRegressor`, `QuantileRegressor`, `PoissonRegressor`, `GammaRegressor`, `TweedieRegressor`, `LinearSVC`, `LinearSVR`
+- **Decomposition, Discriminant & Manifold (10):** `PCA`, `TruncatedSVD`, `LDA`, `QDA`, `KernelPCA`, `NMF`, `CCA`, `PLSRegression`, `TSNE`, `MDS`
+- **Clustering, Mixture, Neighbors & Naive Bayes (16):** `KMeans`, `MiniBatchKMeans`, `GaussianMixture`, `DBSCAN`, `OPTICS`, `SpectralClustering`, `AgglomerativeClustering`, `LocalOutlierFactor`, `KNeighborsClassifier`, `KNeighborsRegressor`, `RadiusNeighborsClassifier`, `RadiusNeighborsRegressor`, `GaussianNB`, `MultinomialNB`, `BernoulliNB`, `ComplementNB`
+- **Trees, Ensembles, Boosting & Anomaly (13):** `DecisionTreeClassifier`, `DecisionTreeRegressor`, `RandomForestClassifier`, `RandomForestRegressor`, `ExtraTreesClassifier`, `ExtraTreesRegressor`, `GradientBoostingClassifier`, `GradientBoostingRegressor`, `HistGradientBoostingClassifier`, `HistGradientBoostingRegressor`, `AdaBoostClassifier`, `AdaBoostRegressor`, `IsolationForest`
+- **Kernel Methods, Classical MLP & Gaussian Processes (8):** `SVC`, `SVR`, `OneClassSVM`, `KernelRidge`, `MLPClassifier`, `MLPRegressor`, `GaussianProcessRegressor`, `GaussianProcessClassifier`
+- **Utilities:** 20 Rust metrics, 5 CV splitters, `GridSearchCV` / `RandomizedSearchCV`, `Pipeline` / `ColumnTransformer`, scalers/encoders/imputers/text feature extraction, and `.dit` persistence.
+
+---
+
+## Building From Source & Testing (o´∀｀o)
+
+```bash
 git clone https://github.com/arufadesuwa/ochreml.git
 cd ochreml
 
-# Build and install locally with Maturin
+# Rust unit tests
+cargo test
+
+# Build & install Python extension locally
 maturin develop --release
+
+# Python integration test suite
+pytest tests/
 ```
 
 ---
 
-## Testing Suite (o´∀｀o)
+## License & Support
 
-```bash
-# Run Rust unit tests
-cargo test
-
-# Run Python integration test suite (Lists, NumPy, Pandas, Polars)
-pytest
-```
+Dual-licensed under **MIT OR Apache-2.0**.  
+If OchreML saves you compute time or dependencies, consider supporting development on [Trakteer](https://trakteer.id/arufafa/tip) (＾▽＾)

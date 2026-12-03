@@ -1,10 +1,15 @@
 [package]
 name = "ochreml"
-version = "0.3.7-alpha.1"
+version = "0.3.7"
 edition = "2024"
-description = "Classical Machine Learning Library in Rust with PyO3 Bindings (*^▽^*)"
+description = "Fast Rust Machine Learning & Deep Learning library for Python with CLI & MCP Server (*^▽^*)"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
+homepage = "https://ochreml.takataka.tech"
+repository = "https://github.com/arufadesuwa/ochreml"
+documentation = "https://ochreml.takataka.tech/docs/core"
+keywords = ["machine-learning", "deep-learning", "cuda", "wgpu", "tpu"]
+categories = ["science", "algorithms"]
 
 [lib]
 name = "_ochreml"
