@@ -8,6 +8,8 @@ pub mod cuda_nn;
 #[cfg(feature = "cuda-dynamic")]
 pub mod cuda_primitives;
 #[cfg(feature = "cuda-dynamic")]
+pub(crate) mod cuda_rnn_bt8_ptx;
+#[cfg(feature = "cuda-dynamic")]
 pub(crate) mod cuda_rnn_ptx;
 #[cfg(feature = "cuda-dynamic")]
 pub mod cudnn;
