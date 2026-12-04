@@ -24,6 +24,7 @@ description: Linear classifiers (SVM, logistic regression, modified Huber) train
 
 ## Import & Constructor
 
+<PythonOnly>
 ```python
 from ochreml.linear_model import SGDClassifier
 # or top-level lazy import:
@@ -46,6 +47,18 @@ clf = SGDClassifier(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::sgd::SGDClassifier;
+
+// SGDClassifier constructor signature:
+// SGDClassifier::pub fn new(loss: String, penalty: String, alpha: f64, l1_ratio: f64, fit_intercept: bool, max_iter: usize, tol: Option<f64>, shuffle: bool, learning_rate: String, eta0: f64, power_t: f64, random_state: Option<u64>, class_weight_mode: Option<String>, class_weight_map: Option<Vec<(f64, f64)
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/sgd/)
+</RustOnly>
 
 ## Parameters
 
@@ -93,6 +106,7 @@ clf = SGDClassifier(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -123,3 +137,20 @@ clf.save("sgd_clf.dit")
 loaded = ochreml.load("sgd_clf.dit", device="cpu")
 assert np.array_equal(preds, loaded.predict(X[:5]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::sgd::SGDClassifier;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `SGDClassifier` via `SGDClassifier::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

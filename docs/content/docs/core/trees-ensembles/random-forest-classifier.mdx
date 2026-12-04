@@ -13,6 +13,7 @@ description: Parallel bagged decision tree classifier with bootstrap sampling, f
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.ensemble import RandomForestClassifier
 # or: from ochreml import RandomForestClassifier
@@ -29,6 +30,18 @@ RandomForestClassifier(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::forest::RandomForestClassifier;
+
+// RandomForestClassifier constructor signature:
+// RandomForestClassifier::pub fn new(n_estimators: Option<usize>, criterion: Option<String>, max_depth: Option<usize>, min_samples_split: Option<usize>, min_samples_leaf: Option<usize>, max_features: Option<String>, bootstrap: Option<bool>, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/forest/)
+</RustOnly>
 
 ## Parameters
 
@@ -68,6 +81,7 @@ RandomForestClassifier(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.ensemble import RandomForestClassifier
@@ -92,3 +106,20 @@ print("Accuracy:", clf.score(X, y))
 print("Feature importances:", clf.feature_importances_)
 print("Sample probabilities:\n", proba)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::forest::RandomForestClassifier;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `RandomForestClassifier::new(...)`, then `.fit(...)` and `.predict(...)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

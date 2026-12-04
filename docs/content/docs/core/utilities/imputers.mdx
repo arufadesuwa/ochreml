@@ -20,6 +20,7 @@ description: Univariate, k-NN, iterative MICE imputation, and missingness indica
 
 Univariate imputer backed by Rust column reduction (`mean`) and Rayon kernels (`median`, `most_frequent`, `constant`). All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.impute import SimpleImputer
 
@@ -33,6 +34,18 @@ imp = SimpleImputer(
     device=None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::impute::{SimpleImputer, MissingIndicator, KNNImputer};
+
+// SimpleImputer constructor signature:
+// SimpleImputer::pub fn new(missing_values: CatValue, strategy: String, fill_value: Option<CatValue>, add_indicator: bool, keep_empty_features: bool, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/impute/)
+</RustOnly>
 
 ### Parameters
 
@@ -51,6 +64,7 @@ imp = SimpleImputer(
 - **Methods:** `fit(X, y=None)`, `transform(X)`, `fit_transform(X, y=None)`, `inverse_transform(X)` (requires `add_indicator=True`), `save(path)`, `load(path, device=None)`, `to(device)`
 - **Attributes:** `statistics_`, `n_features_in_`, `device_`
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.impute import SimpleImputer
@@ -60,6 +74,7 @@ imp = SimpleImputer(strategy="median", add_indicator=True)
 X_filled = imp.fit_transform(X)
 X_restored = imp.inverse_transform(X_filled)
 ```
+</PythonOnly>
 
 ---
 
@@ -67,6 +82,7 @@ X_restored = imp.inverse_transform(X_filled)
 
 Generates binary boolean columns marking where `missing_values` appear in `X`. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.impute import MissingIndicator
 
@@ -78,6 +94,7 @@ ind = MissingIndicator(
     device=None,
 )
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -100,6 +117,7 @@ ind = MissingIndicator(
 
 Multivariate imputer that fills each missing entry using the mean (uniform or distance-weighted) of the `n_neighbors` nearest rows under the `nan_euclidean` distance metric, accelerated by Rust hardware backend pairwise distance and top-k kernels. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.impute import KNNImputer
 
@@ -114,6 +132,7 @@ knn_imp = KNNImputer(
     device=None,
 )
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -139,6 +158,7 @@ knn_imp = KNNImputer(
 
 Multivariate chained-equation (MICE) imputer that models each feature with missing values as a function of the other features in round-robin passes. Defaults to OchreML's hardware-accelerated `Ridge(alpha=1.0)` when `estimator=None`.
 
+<PythonOnly>
 ```python
 from ochreml.impute import IterativeImputer
 
@@ -162,6 +182,23 @@ it_imp = IterativeImputer(
     device=None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::impute::SimpleImputer;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `SimpleImputer` via `SimpleImputer::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 ### Parameters
 

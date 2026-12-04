@@ -7,6 +7,7 @@ description: Hardware-accelerated n-dimensional Tensor with Rust reverse-mode au
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -18,6 +19,18 @@ t = nn.Tensor(
     requires_grad=False,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::tensor::Tensor;
+
+// Tensor constructor signature:
+// Tensor::pub fn new(data: Vec<f32>, shape: Vec<usize>, dtype: DType, device: DeviceType, requires_grad: bool,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/tensor/)
+</RustOnly>
 
 Supported dtype constants exported from `ochreml.nn`:
 - `nn.float32` (`"float32"`, aliases `"f32"`, `"fp32"`)
@@ -45,6 +58,7 @@ Supported dtype constants exported from `ochreml.nn`:
 
 Use `nn.no_grad()` as a context manager or decorator during validation and inference to skip recording autograd tape nodes:
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -60,3 +74,16 @@ with nn.no_grad():
     pred = (x @ w).relu()
     print("inside no_grad:", nn.is_grad_enabled())  # False
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::tensor::Tensor;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `Tensor` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

@@ -13,6 +13,7 @@ description: Multivariate Bernoulli Naive Bayes classifier for binary or thresho
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.naive_bayes import BernoulliNB
 # or lazily from top-level:
@@ -26,6 +27,18 @@ BernoulliNB(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::naive_bayes::BernoulliNB;
+
+// BernoulliNB constructor signature:
+// BernoulliNB::pub fn new(alpha: f64, binarize: Option<f64>, fit_prior: bool, class_prior: Option<Vec<f64>>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/naive_bayes/)
+</RustOnly>
 
 ## Parameters
 
@@ -66,6 +79,7 @@ BernoulliNB(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.naive_bayes import BernoulliNB
@@ -85,3 +99,20 @@ X_test = np.array([[1, 1, 0, 0], [0, 0, 0, 1]], dtype=np.float64)
 print("Predictions:", clf.predict(X_test))
 print("Accuracy on train:", clf.score(X, y))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::naive_bayes::BernoulliNB;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `BernoulliNB` via `BernoulliNB::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

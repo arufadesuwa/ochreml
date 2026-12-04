@@ -24,6 +24,7 @@ All encoders support `.save(path)`, `.load(path, device=None)`, `.to(device)`, a
 
 Encodes categorical columns as a one-hot numeric array, with support for dropping collinear columns, handling unseen categories, and grouping infrequent categories. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import OneHotEncoder
 
@@ -38,6 +39,18 @@ enc = OneHotEncoder(
     device=None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::encoders::{OneHotEncoder, OrdinalEncoder, TargetEncoder, LabelEncoder};
+
+// OneHotEncoder constructor signature:
+// OneHotEncoder::pub fn new(handle_unknown: String, drop_mode: Option<String>, min_frequency: Option<f64>, max_categories: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/encoders/)
+</RustOnly>
 
 ### Parameters
 
@@ -57,6 +70,7 @@ enc = OneHotEncoder(
 - **Methods:** `fit(X, y=None)`, `transform(X)`, `fit_transform(X, y=None)`, `inverse_transform(X)`, `get_feature_names_out(input_features=None)`
 - **Attributes:** `categories_`, `drop_idx_`, `infrequent_categories_`, `n_features_in_`, `device_`
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import OneHotEncoder
 
@@ -65,6 +79,7 @@ enc = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
 X_oh = enc.fit_transform(X)
 print(enc.get_feature_names_out(["color", "size"]))
 ```
+</PythonOnly>
 
 ---
 
@@ -72,6 +87,7 @@ print(enc.get_feature_names_out(["color", "size"]))
 
 Encodes 2D categorical features as ordinal codes `0 .. n_categories - 1` per column. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import OrdinalEncoder
 
@@ -86,6 +102,7 @@ enc = OrdinalEncoder(
     device=None,
 )
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -111,6 +128,7 @@ enc = OrdinalEncoder(
 
 Encodes high-cardinality categorical features using empirical Bayes shrinkage toward the global target mean. Calling `fit_transform(X, y)` uses internal `cv`-fold cross-fitting to prevent target leakage, while `fit(X, y)` fits on the full dataset for transforming test sets. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import TargetEncoder
 
@@ -124,6 +142,7 @@ enc = TargetEncoder(
     device=None,
 )
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -150,6 +169,7 @@ For multiclass targets, `TargetEncoder` outputs one encoded column per `(feature
 
 Encodes 1D target labels into contiguous `int64` integers from `0` to `n_classes - 1`.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import LabelEncoder
 
@@ -157,6 +177,7 @@ le = LabelEncoder(device=None)
 y_enc = le.fit_transform(["cat", "dog", "cat", "bird"])
 y_orig = le.inverse_transform(y_enc)
 ```
+</PythonOnly>
 
 - **Parameters:** `device: str | None = None`
 - **Methods:** `fit(y)`, `transform(y)`, `fit_transform(y)`, `inverse_transform(y)`
@@ -168,6 +189,7 @@ y_orig = le.inverse_transform(y_enc)
 
 Binarizes 1D target labels in a one-vs-all matrix format. Binary targets produce shape `(n_samples, 1)`; multiclass targets produce shape `(n_samples, n_classes)`. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import LabelBinarizer, label_binarize
 
@@ -178,6 +200,7 @@ y_back = lb.inverse_transform(Y, threshold=None)
 # Functional helper with explicit class ordering
 Y_explicit = label_binarize(["a", "c"], classes=["a", "b", "c"], neg_label=0, pos_label=1, sparse_output=False)
 ```
+</PythonOnly>
 
 - **Parameters:** `neg_label: int = 0`, `pos_label: int = 1`, `sparse_output: bool = False`, `device: str | None = None`
 - **Methods:** `fit(y)`, `transform(y)`, `fit_transform(y)`, `inverse_transform(Y, threshold=None)`
@@ -189,6 +212,7 @@ Y_explicit = label_binarize(["a", "c"], classes=["a", "b", "c"], neg_label=0, po
 
 Transforms an iterable of label iterables (such as lists or sets of tags per sample) into a 2D binary indicator matrix. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import MultiLabelBinarizer
 
@@ -196,6 +220,23 @@ mlb = MultiLabelBinarizer(classes=None, sparse_output=False, device=None)
 Y = mlb.fit_transform([("rust", "ml"), ("python",), ("rust", "gpu")])
 tags_back = mlb.inverse_transform(Y)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::encoders::OneHotEncoder;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `OneHotEncoder` via `OneHotEncoder::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 - **Parameters:** `classes: Sequence[Any] | None = None`, `sparse_output: bool = False`, `device: str | None = None`
 - **Methods:** `fit(y)`, `transform(y)`, `fit_transform(y)`, `inverse_transform(yt)` (returns `list[tuple]`)

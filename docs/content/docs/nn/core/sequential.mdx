@@ -7,6 +7,7 @@ description: Ordered neural network container with PyTorch-style forward(), zero
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -16,6 +17,19 @@ model = nn.Sequential(
     device=None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::sequential::Sequential;
+use ochreml::nn::layers::{Linear, GELU};
+
+// Sequential constructor signature:
+// Sequential::pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/sequential/)
+</RustOnly>
 
 ## Key Methods
 
@@ -31,6 +45,7 @@ model = nn.Sequential(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -53,3 +68,16 @@ preds = model.predict_classes(X[:8])
 ochreml.save(model, "seq_mlp.dit")
 loaded = nn.Sequential.load("seq_mlp.dit", device="cpu")
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::sequential::Sequential;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `Sequential` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

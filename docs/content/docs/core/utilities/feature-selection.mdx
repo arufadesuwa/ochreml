@@ -26,11 +26,25 @@ All three statistical tests run in Rust and return a `(scores, pvalues)` tuple o
 
 ### `f_regression`
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import f_regression
 
 f_stats, p_values = f_regression(X, y, center=True, force_finite=True)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::feature_selection::{VarianceThreshold, SelectKBest, SelectPercentile};
+use ochreml::logistic_regression::LogisticRegression;
+
+// VarianceThreshold constructor signature:
+// VarianceThreshold::pub fn new(threshold: f64, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/feature_selection/)
+</RustOnly>
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -43,21 +57,25 @@ f_stats, p_values = f_regression(X, y, center=True, force_finite=True)
 
 Computes one-way ANOVA F-values and p-values between each feature and discrete class labels `y`:
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import f_classif
 
 f_stats, p_values = f_classif(X, y)
 ```
+</PythonOnly>
 
 ### `chi2`
 
 Computes chi-squared statistics and p-values between each non-negative feature (e.g., counts or boolean indicators) and discrete class labels `y`:
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import chi2
 
 chi2_stats, p_values = chi2(X, y)
 ```
+</PythonOnly>
 
 ---
 
@@ -65,6 +83,7 @@ chi2_stats, p_values = chi2(X, y)
 
 Unsupervised Rust-backed selector that removes all features whose sample variance does not exceed `threshold` (defaults to `0.0`, removing constant features).
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import VarianceThreshold
 
@@ -72,6 +91,7 @@ vt = VarianceThreshold(threshold=0.0, device=None)
 X_reduced = vt.fit_transform(X)
 mask = vt.get_support(indices=False)
 ```
+</PythonOnly>
 
 ### Parameters, Methods & Attributes
 
@@ -85,6 +105,7 @@ mask = vt.get_support(indices=False)
 
 Selects the `k` highest-scoring features according to `score_func`. Built-in functions (`f_classif`, `f_regression`, `chi2`) execute end-to-end in Rust; custom Python callables returning `scores` or `(scores, pvalues)` are also supported.
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import SelectKBest, f_classif
 
@@ -92,6 +113,7 @@ selector = SelectKBest(score_func=f_classif, k=10, device=None)
 X_best = selector.fit_transform(X, y)
 idx = selector.get_support(indices=True)
 ```
+</PythonOnly>
 
 ### Parameters, Methods & Attributes
 
@@ -110,12 +132,14 @@ idx = selector.get_support(indices=True)
 
 Selects features in the highest `percentile` percent of scores according to `score_func`.
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import SelectPercentile, f_regression
 
 selector = SelectPercentile(score_func=f_regression, percentile=20, device=None)
 X_top = selector.fit_transform(X, y)
 ```
+</PythonOnly>
 
 ### Parameters, Methods & Attributes
 
@@ -134,6 +158,7 @@ X_top = selector.fit_transform(X, y)
 
 Recursive Feature Elimination meta-selector. Iteratively fits `estimator`, ranks features by `coef_` (L1 norm across classes/outputs) or `feature_importances_`, prunes the weakest `step` features per round until `n_features_to_select` remain, and refits `estimator_` on the final subset.
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import RFE
 from ochreml.linear_model import LogisticRegression
@@ -147,6 +172,7 @@ rfe = RFE(
 X_sel = rfe.fit_transform(X, y)
 y_pred = rfe.predict(X_test)
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -168,6 +194,7 @@ y_pred = rfe.predict(X_test)
 
 Meta-transformer that retains features whose importance weights (`coef_` or `feature_importances_`) meet or exceed `threshold`, optionally capped at `max_features`.
 
+<PythonOnly>
 ```python
 from ochreml.feature_selection import SelectFromModel
 from ochreml.ensemble import RandomForestClassifier
@@ -181,6 +208,23 @@ sfm = SelectFromModel(
 )
 X_sel = sfm.fit_transform(X, y)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::feature_selection::VarianceThreshold;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `VarianceThreshold::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 ### Parameters
 

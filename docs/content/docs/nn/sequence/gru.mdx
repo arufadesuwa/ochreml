@@ -7,6 +7,7 @@ description: Multi-layer and bidirectional Gated Recurrent Unit with fused gate 
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -21,6 +22,19 @@ gru = nn.GRU(
     seed=42,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::rnn::GRU;
+use ochreml::nn::tensor::Tensor;
+
+// GRU constructor signature:
+// GRU::pub fn new(input_size: usize, hidden_size: usize, num_layers: usize, bias: bool, bidirectional: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/rnn/)
+</RustOnly>
 
 ## Parameters
 
@@ -42,6 +56,7 @@ gru = nn.GRU(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -49,3 +64,16 @@ gru = nn.GRU(input_size=16, hidden_size=32, num_layers=2, bidirectional=True)
 x = nn.Tensor.randn([8, 12, 16])
 out, hn = gru(x)  # out: (8, 12, 64), hn: (4, 8, 32)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::rnn::GRU;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `GRU` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

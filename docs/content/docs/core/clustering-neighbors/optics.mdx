@@ -13,6 +13,7 @@ description: Ordering Points To Identify the Clustering Structure for variable-d
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.cluster import OPTICS
 # also available from:
@@ -28,6 +29,18 @@ OPTICS(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::OPTICS;
+
+// OPTICS constructor signature:
+// OPTICS::pub fn new(min_samples: usize, max_eps: f64, metric: String, xi: f64, min_cluster_size: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+</RustOnly>
 
 ## Parameters
 
@@ -63,6 +76,7 @@ OPTICS(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.cluster import OPTICS
@@ -80,3 +94,20 @@ print("Labels:", labels)
 print("Ordering (first 10):", optics.ordering_[:10])
 print("Reachability (first 5):", optics.reachability_[:5])
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::OPTICS;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `OPTICS` via `OPTICS::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

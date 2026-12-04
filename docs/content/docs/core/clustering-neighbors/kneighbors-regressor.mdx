@@ -13,6 +13,7 @@ description: Non-parametric k-nearest neighbors regressor supporting 1D and mult
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.neighbors import KNeighborsRegressor
 # or lazily from top-level:
@@ -27,6 +28,18 @@ KNeighborsRegressor(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::neighbors::KNeighborsRegressor;
+
+// KNeighborsRegressor constructor signature:
+// KNeighborsRegressor::pub fn new(n_neighbors: usize, weights: String, metric: String, p: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/neighbors/)
+</RustOnly>
 
 ## Parameters
 
@@ -60,6 +73,7 @@ KNeighborsRegressor(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.neighbors import KNeighborsRegressor
@@ -74,3 +88,20 @@ X_test = np.array([[0.5], [2.5]], dtype=np.float64)
 print("Predictions:", reg.predict(X_test))
 print("R^2 on train:", reg.score(X, y))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::neighbors::KNeighborsRegressor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `KNeighborsRegressor` via `KNeighborsRegressor::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

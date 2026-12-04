@@ -13,6 +13,7 @@ description: Probabilistic Gaussian Mixture Model estimated via Expectation-Maxi
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.mixture import GaussianMixture
 # or lazily from top-level:
@@ -30,6 +31,18 @@ GaussianMixture(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::mixture::GaussianMixture;
+
+// GaussianMixture constructor signature:
+// GaussianMixture::pub fn new(n_components: usize, covariance_type: String, tol: f64, reg_covar: f64, max_iter: usize, n_init: usize, init_params: String, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/mixture/)
+</RustOnly>
 
 ## Parameters
 
@@ -78,6 +91,7 @@ GaussianMixture(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.mixture import GaussianMixture
@@ -97,3 +111,20 @@ print("AIC:", gmm.aic(X), "BIC:", gmm.bic(X))
 X_gen, y_gen = gmm.sample(n_samples=4)
 print("Generated samples shape:", X_gen.shape, "Components:", y_gen)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::mixture::GaussianMixture;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `GaussianMixture` via `GaussianMixture::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

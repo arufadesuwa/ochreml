@@ -7,6 +7,7 @@ description: 2D spatial downsampling with MaxPool2d, AvgPool2d, and GlobalAvgPoo
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -14,6 +15,19 @@ max_pool = nn.MaxPool2d(kernel_size, stride=None, padding=0)
 avg_pool = nn.AvgPool2d(kernel_size, stride=None, padding=0)
 gap = nn.GlobalAvgPool2d(keep_dims=True)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::{MaxPool2d, AvgPool2d, GlobalAvgPool2d};
+use ochreml::nn::tensor::Tensor;
+
+// MaxPool2d constructor signature:
+// MaxPool2d::pub fn new(kernel_size: (usize, usize)
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/cnn/)
+</RustOnly>
 
 ## Parameters
 
@@ -25,6 +39,7 @@ gap = nn.GlobalAvgPool2d(keep_dims=True)
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -34,3 +49,16 @@ h = nn.MaxPool2d(kernel_size=2, stride=2)(x)   # shape: (4, 16, 8, 8)
 h = nn.AvgPool2d(kernel_size=2)(h)             # shape: (4, 16, 4, 4)
 vec = nn.GlobalAvgPool2d(keep_dims=False)(h)   # shape: (4, 16)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::MaxPool2d;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `MaxPool2d` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

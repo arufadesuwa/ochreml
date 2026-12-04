@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from '
 import { DocsLayout as DesktopDocsLayout } from 'fumadocs-ui/layouts/docs';
 import { DocsLayout as FluxDocsLayout } from 'fumadocs-ui/layouts/flux';
 import type * as PageTree from 'fumadocs-core/page-tree';
+import { DocsLanguageProvider, DocsLanguageSwitcher } from '@/components/docs-language';
 
 const MOBILE_MEDIA_QUERY = '(max-width: 1023px)';
 
@@ -42,18 +43,21 @@ export function ResponsiveDocsLayout({
   }, []);
 
   const nav = { title: navTitle };
+  const sidebar = { banner: <DocsLanguageSwitcher /> };
 
   return (
-    <ResponsiveLayoutContext.Provider value={isMobile}>
-      {isMobile ? (
-        <FluxDocsLayout tree={tree} nav={nav} githubUrl={githubUrl}>
-          {children}
-        </FluxDocsLayout>
-      ) : (
-        <DesktopDocsLayout tree={tree} nav={nav} githubUrl={githubUrl}>
-          {children}
-        </DesktopDocsLayout>
-      )}
-    </ResponsiveLayoutContext.Provider>
+    <DocsLanguageProvider>
+      <ResponsiveLayoutContext.Provider value={isMobile}>
+        {isMobile ? (
+          <FluxDocsLayout tree={tree} nav={nav} sidebar={sidebar} githubUrl={githubUrl}>
+            {children}
+          </FluxDocsLayout>
+        ) : (
+          <DesktopDocsLayout tree={tree} nav={nav} sidebar={sidebar} githubUrl={githubUrl}>
+            {children}
+          </DesktopDocsLayout>
+        )}
+      </ResponsiveLayoutContext.Provider>
+    </DocsLanguageProvider>
   );
 }

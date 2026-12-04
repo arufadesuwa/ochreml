@@ -13,6 +13,7 @@ description: Radius-based nearest neighbors regressor supporting 1D and multi-ou
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.neighbors import RadiusNeighborsRegressor
 # or lazily from top-level:
@@ -27,6 +28,18 @@ RadiusNeighborsRegressor(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::neighbors::RadiusNeighborsRegressor;
+
+// RadiusNeighborsRegressor constructor signature:
+// RadiusNeighborsRegressor::pub fn new(radius: f64, weights: String, metric: String, p: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/neighbors/)
+</RustOnly>
 
 ## Parameters
 
@@ -60,6 +73,7 @@ RadiusNeighborsRegressor(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.neighbors import RadiusNeighborsRegressor
@@ -73,3 +87,20 @@ reg.fit(X, y)
 X_test = np.array([[0.25], [1.2], [5.0]], dtype=np.float64)
 print("Predictions (last is NaN):", reg.predict(X_test))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::neighbors::RadiusNeighborsRegressor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `RadiusNeighborsRegressor` via `RadiusNeighborsRegressor::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

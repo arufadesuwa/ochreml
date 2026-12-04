@@ -26,6 +26,7 @@ description: Outlier-robust L2-regularized linear regression jointly optimizing 
 
 ## Import & Constructor
 
+<PythonOnly>
 ```python
 from ochreml.glm import HuberRegressor
 # also available via:
@@ -41,6 +42,18 @@ model = HuberRegressor(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::glm::HuberRegressor;
+
+// HuberRegressor constructor signature:
+// HuberRegressor::pub fn new(epsilon: f64, max_iter: usize, alpha: f64, fit_intercept: bool, tol: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/glm/)
+</RustOnly>
 
 ## Parameters
 
@@ -77,6 +90,7 @@ model = HuberRegressor(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -100,3 +114,20 @@ model.save("huber.dit")
 loaded = ochreml.load("huber.dit", device="cpu")
 assert np.allclose(preds, loaded.predict(X[10:15]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::glm::HuberRegressor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `HuberRegressor` via `HuberRegressor::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

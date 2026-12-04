@@ -30,6 +30,7 @@ Because the L1 norm promotes exact zeros in `coef_`, `Lasso` performs simultaneo
 
 ## Import & Constructor
 
+<PythonOnly>
 ```python
 from ochreml.linear_model import Lasso
 # or top-level lazy import:
@@ -44,6 +45,18 @@ model = Lasso(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::sparse_linear::Lasso;
+
+// Lasso constructor signature:
+// Lasso::pub fn new(alpha: f64, fit_intercept: bool, max_iter: usize, tol: f64, positive: bool, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/sparse_linear/)
+</RustOnly>
 
 ## Parameters
 
@@ -78,6 +91,7 @@ model = Lasso(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -99,3 +113,20 @@ model.save("lasso_model.dit")
 loaded = ochreml.load("lasso_model.dit", device="cpu")
 assert np.allclose(preds, loaded.predict(X[:5]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::sparse_linear::Lasso;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `Lasso` via `Lasso::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

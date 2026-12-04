@@ -82,3 +82,17 @@ All figures below come directly from the OchreML `v0.3.7a1` benchmark suite agai
 <Callout type="info">
 The trained `nn.Sequential` MLP (32-64-2) serializes to just **8.84 KB** in `.dit` (Tag 100) format on both CPU and CUDA runs, with up to **13x–450x lower host RAM overhead** than PyTorch during training.
 </Callout>
+
+<RustOnly>
+```rust
+use ochreml::nn::sequential::Sequential;
+use ochreml::nn::transformer::CausalLM;
+use ochreml::nn::lora::LoRAAdapterState;
+use ochreml::nn::cnn::Conv2d;
+
+// Sequential constructor signature:
+// Sequential::pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/sequential/)
+</RustOnly>

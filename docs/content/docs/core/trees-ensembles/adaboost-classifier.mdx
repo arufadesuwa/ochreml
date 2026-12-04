@@ -13,6 +13,7 @@ description: Adaptive Boosting classifier using SAMME weighted decision trees ba
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.ensemble import AdaBoostClassifier
 # or: from ochreml import AdaBoostClassifier
@@ -25,6 +26,18 @@ AdaBoostClassifier(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::boosting::AdaBoostClassifier;
+
+// AdaBoostClassifier constructor signature:
+// AdaBoostClassifier::pub fn new(n_estimators: usize, learning_rate: f64, max_depth: usize, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/boosting/)
+</RustOnly>
 
 ## Parameters
 
@@ -62,6 +75,7 @@ AdaBoostClassifier(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.ensemble import AdaBoostClassifier
@@ -85,3 +99,20 @@ print("Accuracy:", ada.score(X, y))
 print("Fitted estimators:", len(ada.estimator_weights_))
 print("First 3 stage errors:", ada.estimator_errors_[:3])
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::boosting::AdaBoostClassifier;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `AdaBoostClassifier` via `AdaBoostClassifier::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

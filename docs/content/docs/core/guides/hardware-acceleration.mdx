@@ -21,6 +21,7 @@ Pass `device="..."` to any estimator constructor or call `ochreml.set_default_de
 
 ## Inspecting Detected Hardware
 
+<PythonOnly>
 ```python
 import ochreml
 
@@ -29,6 +30,20 @@ print(ochreml.get_available_devices())
 
 print(ochreml.get_device_info())
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::ridge::Ridge;
+use ochreml::decomposition::PCA;
+use ochreml::linear_regression::LinearRegression;
+
+// Ridge constructor signature:
+// Ridge::pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/ridge/)
+</RustOnly>
 
 Set `OCHREML_DEBUG=1` in your environment to print diagnostic backend selection and dynamic library loading logs to stderr. Normal runs stay completely silent.
 
@@ -47,12 +62,14 @@ Set `OCHREML_DEBUG=1` in your environment to print diagnostic backend selection 
 - **Cached contexts:** `CUcontext` and cuBLAS handles are cached per device via `OnceLock`, avoiding repeated initialization overhead.
 - **Multi-GPU sharding:** `cuda:all` and `cuda:0,1` partition row blocks across GPUs in parallel threads and reduce Gram matrices (`X^T X`, `X^T y`) on the host.
 
+<PythonOnly>
 ```python
 from ochreml.linear_model import Ridge
 
 model = Ridge(alpha=1.0, device="cuda:all")
 model.fit(X_train, y_train)
 ```
+</PythonOnly>
 
 ### Cross-Platform GPU (`wgpu`)
 
@@ -60,12 +77,14 @@ model.fit(X_train, y_train)
 - Explicitly rejects software rasterizers (`wgpu::DeviceType::Cpu`, such as `llvmpipe`) so CPU Rayon is used instead of slow software emulation.
 - Uses WGSL `f32` compute shaders with Rayon-parallel `f64 -> f32` host packing, single-upload buffer reuse, Split-K parallel reduction (up to 64 slices), and Kahan compensated summation followed by `f64` host reduction to preserve numerical stability.
 
+<PythonOnly>
 ```python
 from ochreml.decomposition import PCA
 
 pca = PCA(n_components=16, device="wgpu")
 X_proj = pca.fit_transform(X)
 ```
+</PythonOnly>
 
 ### Google Cloud TPU (`tpu:0` via PJRT)
 
@@ -74,6 +93,7 @@ X_proj = pca.fit_transform(X)
 - Emits StableHLO MLIR using `stablehlo.dot_general` with `precision = [HIGHEST, HIGHEST]` and power-of-two padded dimensions to minimize XLA recompilations, enforcing explicit row-major host transfers (`minor_to_major = [1, 0]`).
 - Branch-heavy histogram/tree models (`N6`) automatically fall back to CPU Rayon on TPU while linear, decomposition, clustering, and distance-matrix models execute on TPU MXUs.
 
+<PythonOnly>
 ```python
 import ochreml
 from ochreml.linear_model import LinearRegression
@@ -82,6 +102,23 @@ ochreml.set_default_device("tpu:0")
 model = LinearRegression()
 model.fit(X_train, y_train)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::ridge::Ridge;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `Ridge::new(...)`, then `.fit(...)` and `.predict(...)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 ## Choosing the Right Device
 

@@ -7,6 +7,7 @@ description: Direct depthwise 2D convolution over NCHW tensors without im2col ma
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -23,6 +24,19 @@ dw = nn.DepthwiseConv2d(
     seed=42,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::{DepthwiseConv2d, Conv2d};
+use ochreml::nn::tensor::Tensor;
+
+// DepthwiseConv2d constructor signature:
+// DepthwiseConv2d::pub fn new(in_channels: usize, depth_multiplier: usize, kernel_size: (usize, usize)
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/cnn/)
+</RustOnly>
 
 ## Parameters
 
@@ -41,6 +55,7 @@ dw = nn.DepthwiseConv2d(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -50,3 +65,16 @@ pw = nn.Conv2d(16, 32, kernel_size=1)
 x = nn.Tensor.randn([4, 16, 16, 16])
 out = pw(dw(x))  # shape: (4, 32, 16, 16)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::DepthwiseConv2d;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `DepthwiseConv2d` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

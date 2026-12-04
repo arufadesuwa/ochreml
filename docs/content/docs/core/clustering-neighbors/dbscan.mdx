@@ -13,6 +13,7 @@ description: Density-Based Spatial Clustering of Applications with Noise backed 
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.cluster import DBSCAN
 # also available from:
@@ -26,6 +27,18 @@ DBSCAN(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::DBSCAN;
+
+// DBSCAN constructor signature:
+// DBSCAN::pub fn new(eps: f64, min_samples: usize, metric: String, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+</RustOnly>
 
 ## Parameters
 
@@ -58,6 +71,7 @@ DBSCAN(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.cluster import DBSCAN
@@ -74,3 +88,20 @@ labels = model.fit_predict(X)
 print("Labels:", labels)
 print("Core indices:", model.core_sample_indices_)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::DBSCAN;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `DBSCAN` via `DBSCAN::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

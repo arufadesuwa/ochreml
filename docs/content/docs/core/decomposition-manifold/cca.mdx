@@ -12,12 +12,26 @@ description: Canonical Correlation Analysis using NIPALS Mode B to find maximall
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.cross_decomposition import CCA
 # Or via top-level lazy import:
 from ochreml import CCA
 ```
+</PythonOnly>
 
+<RustOnly>
+```rust
+use ochreml::cross_decomposition::CCA;
+
+// CCA constructor signature:
+// CCA::pub fn new(n_components: usize, scale: bool, max_iter: usize, tol: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cross_decomposition/)
+</RustOnly>
+
+<PythonOnly>
 ```python
 CCA(
     n_components: int = 2,
@@ -27,6 +41,7 @@ CCA(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
 
 ## Parameters
 
@@ -69,6 +84,7 @@ CCA(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -90,3 +106,20 @@ cca.save("cca_model.dit")
 loaded = ochreml.load("cca_model.dit", device="cpu")
 assert np.allclose(cca.predict(X), loaded.predict(X))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cross_decomposition::CCA;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `CCA::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

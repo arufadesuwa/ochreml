@@ -13,6 +13,7 @@ description: Extremely randomized regression tree ensemble with random split thr
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.ensemble import ExtraTreesRegressor
 # or: from ochreml import ExtraTreesRegressor
@@ -29,6 +30,18 @@ ExtraTreesRegressor(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::forest::ExtraTreesRegressor;
+
+// ExtraTreesRegressor constructor signature:
+// ExtraTreesRegressor::pub fn new(n_estimators: Option<usize>, criterion: Option<String>, max_depth: Option<usize>, min_samples_split: Option<usize>, min_samples_leaf: Option<usize>, max_features: Option<String>, bootstrap: Option<bool>, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/forest/)
+</RustOnly>
 
 ## Parameters
 
@@ -66,6 +79,7 @@ ExtraTreesRegressor(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.ensemble import ExtraTreesRegressor
@@ -86,3 +100,20 @@ print("R^2 score:", reg.score(X, y))
 print("Feature importances:", reg.feature_importances_)
 print("Sample predictions:", reg.predict(X[:4]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::forest::ExtraTreesRegressor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `ExtraTreesRegressor::new(...)`, then `.fit(...)` and `.predict(...)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

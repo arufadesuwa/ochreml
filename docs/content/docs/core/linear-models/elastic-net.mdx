@@ -32,6 +32,7 @@ By blending L1 sparsity with L2 grouping stability, `ElasticNet` overcomes Lasso
 
 ## Import & Constructor
 
+<PythonOnly>
 ```python
 from ochreml.linear_model import ElasticNet
 # or top-level lazy import:
@@ -47,6 +48,18 @@ model = ElasticNet(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::sparse_linear::ElasticNet;
+
+// ElasticNet constructor signature:
+// ElasticNet::pub fn new(alpha: f64, l1_ratio: f64, fit_intercept: bool, max_iter: usize, tol: f64, positive: bool, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/sparse_linear/)
+</RustOnly>
 
 ## Parameters
 
@@ -82,6 +95,7 @@ model = ElasticNet(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -103,3 +117,20 @@ model.save("elastic_net.dit")
 loaded = ochreml.load("elastic_net.dit", device="cpu")
 assert np.allclose(preds, loaded.predict(X[:5]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::sparse_linear::ElasticNet;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `ElasticNet` via `ElasticNet::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

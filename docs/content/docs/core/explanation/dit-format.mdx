@@ -23,6 +23,7 @@ Every native `.dit` file begins with a 5-byte header followed by a deterministic
 
 ## Saving, Loading & Inspecting
 
+<PythonOnly>
 ```python
 import ochreml
 from ochreml.linear_model import Ridge
@@ -34,6 +35,21 @@ ochreml.save(model, "ridge_v1.dit")
 cpu_model = ochreml.load("ridge_v1.dit", device="cpu")
 preds = cpu_model.predict(X_test)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::ridge::Ridge;
+use ochreml::nn::sequential::Sequential;
+use ochreml::nn::transformer::CausalLM;
+use ochreml::nn::lora::LoRAAdapterState;
+
+// Ridge constructor signature:
+// Ridge::pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/ridge/)
+</RustOnly>
 
 You can also inspect or verify `.dit` files from the terminal without writing Python:
 

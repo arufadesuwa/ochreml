@@ -25,6 +25,7 @@ OchreML provides full scikit-learn-compatible pipeline, column-routing, target-t
 
 Chains a sequence of `(name, transformer)` steps ending in an optional final estimator. Intermediate steps must implement `fit` and `transform` (or be `"passthrough"` / `None`). Supports indexing by name (`pipe["scaler"]`), integer (`pipe[0]`), or slice (`pipe[:-1]`), nested `get_params`/`set_params` using `step__param`, fit parameter routing (`pipe.fit(X, y, clf__sample_weight=w)`), and `.dit` persistence.
 
+<PythonOnly>
 ```python
 from ochreml.pipeline import Pipeline, make_pipeline
 from ochreml.preprocessing import StandardScaler
@@ -42,6 +43,21 @@ pipe = Pipeline(
 # Shorthand with auto-generated lowercase step names
 quick_pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::logistic_regression::LogisticRegression;
+use ochreml::preprocessing::encoders::OneHotEncoder;
+use ochreml::ridge::Ridge;
+
+// StandardScaler constructor signature:
+// StandardScaler::pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/scalers/)
+</RustOnly>
 
 - **Methods:** `fit(X, y=None, **fit_params)`, `fit_transform(X, y=None, **fit_params)`, `fit_predict(X, y=None, **fit_params)`, `transform(X)`, `predict(X, **predict_params)`, `predict_proba(X, **predict_params)`, `decision_function(X)`, `score(X, y=None, sample_weight=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`
 - **Properties:** `named_steps`, `classes_`, `n_features_in_`, `feature_names_in_`
@@ -52,6 +68,7 @@ quick_pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
 
 Applies separate transformers to subsets of columns in NumPy arrays, Pandas DataFrames, or Polars DataFrames, then concatenates the outputs into a dense array or sparse CSR matrix (controlled by `sparse_threshold`).
 
+<PythonOnly>
 ```python
 from ochreml.compose import (
     ColumnTransformer,
@@ -81,12 +98,15 @@ ct_short = make_column_transformer(
     remainder="passthrough",
 )
 ```
+</PythonOnly>
 
 ### `make_column_selector` Signature
 
+<PythonOnly>
 ```python
 make_column_selector(pattern=None, *, dtype_include=None, dtype_exclude=None)
 ```
+</PythonOnly>
 
 ### `ColumnTransformer` Methods & Attributes
 
@@ -99,6 +119,7 @@ make_column_selector(pattern=None, *, dtype_include=None, dtype_exclude=None)
 
 Transforms the regression target `y` before fitting `regressor` (defaults to `ochreml.LinearRegression()`) and applies `inverse_transform` to predictions automatically.
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.compose import TransformedTargetRegressor
@@ -114,6 +135,7 @@ ttr = TransformedTargetRegressor(
 ttr.fit(X, y)
 y_pred = ttr.predict(X_test)
 ```
+</PythonOnly>
 
 - **Parameters:** `regressor=None`, keyword-only `transformer=None`, `func=None`, `inverse_func=None`, `check_inverse=True`
 - **Methods:** `fit(X, y, **fit_params)`, `predict(X, **predict_params)`, `score(X, y, sample_weight=None)`, `save(path)`, `load(path, device=None)`
@@ -125,6 +147,7 @@ y_pred = ttr.predict(X_test)
 
 Located in `ochreml.multiclass` (and lazily exported from `ochreml`). Fits one binary classifier per class (or a single binary classifier when `n_classes_ == 2`).
 
+<PythonOnly>
 ```python
 from ochreml.multiclass import OneVsRestClassifier
 from ochreml.svm import LinearSVC
@@ -132,6 +155,7 @@ from ochreml.svm import LinearSVC
 ovr = OneVsRestClassifier(estimator=LinearSVC(), n_jobs=None, verbose=0)
 ovr.fit(X, y)
 ```
+</PythonOnly>
 
 - **Parameters:** `estimator`, keyword-only `n_jobs=None`, `verbose=0`
 - **Methods:** `fit(X, y)`, `predict(X)`, `predict_proba(X)`, `decision_function(X)`, `score(X, y, sample_weight=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`
@@ -143,6 +167,7 @@ ovr.fit(X, y)
 
 Located in `ochreml.multioutput` (and lazily exported from `ochreml`). Fits one cloned regressor per column of a 2D target matrix `y` of shape `(n_samples, n_outputs)`.
 
+<PythonOnly>
 ```python
 from ochreml.multioutput import MultiOutputRegressor
 from ochreml.linear_model import Ridge
@@ -150,6 +175,7 @@ from ochreml.linear_model import Ridge
 mor = MultiOutputRegressor(estimator=Ridge(alpha=1.0), n_jobs=None)
 mor.fit(X, Y_multi)
 ```
+</PythonOnly>
 
 - **Parameters:** `estimator`, keyword-only `n_jobs=None`
 - **Methods:** `fit(X, y, sample_weight=None)`, `predict(X)`, `score(X, y, sample_weight=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`
@@ -163,6 +189,7 @@ mor.fit(X, Y_multi)
 
 Fits `n_estimators` clones of `estimator` on random sample/feature subsets and averages predicted probabilities (`BaggingClassifier`, default base `DecisionTreeClassifier`) or predictions (`BaggingRegressor`, default base `DecisionTreeRegressor`).
 
+<PythonOnly>
 ```python
 from ochreml.ensemble import BaggingClassifier, BaggingRegressor
 
@@ -190,6 +217,7 @@ bag_reg = BaggingRegressor(
     verbose=0,
 )
 ```
+</PythonOnly>
 
 - **Methods:** `fit(X, y, sample_weight=None)`, `predict(X)`, `predict_proba(X)` (classifier only), `score(X, y, sample_weight=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`
 - **Attributes:** `estimators_`, `estimators_features_`, `n_features_in_` (plus `classes_`, `n_classes_` on `BaggingClassifier`)
@@ -198,6 +226,7 @@ bag_reg = BaggingRegressor(
 
 Combines conceptually different classifiers via `"hard"` majority-rule voting or `"soft"` weighted probability averaging. Supports `name__param` parameter routing and `"drop"` / `None` entries.
 
+<PythonOnly>
 ```python
 from ochreml.ensemble import VotingClassifier
 from ochreml.linear_model import LogisticRegression
@@ -212,6 +241,7 @@ voting = VotingClassifier(
     verbose=False,
 )
 ```
+</PythonOnly>
 
 - **Methods:** `fit(X, y, sample_weight=None)`, `predict(X)`, `predict_proba(X)` (`voting="soft"` only), `score(X, y, sample_weight=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`
 - **Attributes:** `estimators_`, `named_estimators_`, `classes_`, `n_features_in_`
@@ -220,6 +250,7 @@ voting = VotingClassifier(
 
 Generates leak-free out-of-fold predictions from base estimators using `cv`, then trains `final_estimator` (defaults to `ochreml.LogisticRegression()`) on the stacked meta-features (optionally concatenated with original `X` when `passthrough=True`).
 
+<PythonOnly>
 ```python
 from ochreml.ensemble import StackingClassifier, RandomForestClassifier
 from ochreml.linear_model import LogisticRegression
@@ -238,6 +269,23 @@ stack = StackingClassifier(
     verbose=0,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `StandardScaler::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 - **Parameters:** `estimators`, `final_estimator=None`, keyword-only `cv=5`, `stack_method="auto"` (`"auto"`, `"predict_proba"`, `"decision_function"`, `"predict"`), `n_jobs=None`, `passthrough=False`, `verbose=0`
 - **Methods:** `fit(X, y, sample_weight=None)`, `transform(X)`, `predict(X)`, `predict_proba(X)`, `decision_function(X)`, `score(X, y, sample_weight=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`

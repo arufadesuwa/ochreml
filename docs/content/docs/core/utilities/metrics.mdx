@@ -18,6 +18,7 @@ All 6 regression metrics accept 1D or 2D (`(n_samples, n_outputs)`) `y_true` and
 | `r2_score` | `(y_true, y_pred, sample_weight=None, multioutput="uniform_average")` | Coefficient of determination `R^2 = 1 - SS_res / SS_tot` |
 | `explained_variance_score` | `(y_true, y_pred, sample_weight=None, multioutput="uniform_average")` | Explained variance `1 - Var(y_true - y_pred) / Var(y_true)` |
 
+<PythonOnly>
 ```python
 from ochreml.metrics import (
     mean_squared_error,
@@ -35,6 +36,15 @@ mape = mean_absolute_percentage_error(y_true, y_pred)
 r2 = r2_score(y_true, y_pred)
 ev = explained_variance_score(y_true, y_pred)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::*;
+```
+
+Add `ochreml` to your project with `cargo add ochreml` and browse the full crate API on [docs.rs/ochreml](https://docs.rs/ochreml).
+</RustOnly>
 
 ---
 
@@ -44,22 +54,27 @@ Classification metrics accept 1D integer, boolean, or string labels and run in R
 
 ### `accuracy_score`
 
+<PythonOnly>
 ```python
 accuracy_score(y_true, y_pred, normalize=True, sample_weight=None) -> float | int
 ```
+</PythonOnly>
 
 Returns fraction of correct predictions when `normalize=True`, or exact count (`int` when `sample_weight=None`) when `normalize=False`.
 
 ### `confusion_matrix`
 
+<PythonOnly>
 ```python
 confusion_matrix(y_true, y_pred, labels=None, sample_weight=None, normalize=None) -> np.ndarray
 ```
+</PythonOnly>
 
 Returns `(n_classes, n_classes)` matrix (`int64` when unweighted and `normalize=None`, `float64` otherwise). `normalize` supports `None`, `"true"`, `"pred"`, or `"all"`.
 
 ### `precision_recall_fscore_support`
 
+<PythonOnly>
 ```python
 precision_recall_fscore_support(
     y_true,
@@ -72,21 +87,25 @@ precision_recall_fscore_support(
     zero_division=0.0,
 ) -> tuple
 ```
+</PythonOnly>
 
 Computes `(precision, recall, fbeta_score, support)`. When `average=None`, returns per-class NumPy arrays; when `average` is `"binary"`, `"micro"`, `"macro"`, or `"weighted"`, returns `(float, float, float, None)`.
 
 ### `precision_score`, `recall_score`, `f1_score`
 
+<PythonOnly>
 ```python
 precision_score(y_true, y_pred, labels=None, pos_label=1, average="binary", sample_weight=None, zero_division=0.0)
 recall_score(y_true, y_pred, labels=None, pos_label=1, average="binary", sample_weight=None, zero_division=0.0)
 f1_score(y_true, y_pred, labels=None, pos_label=1, average="binary", sample_weight=None, zero_division=0.0)
 ```
+</PythonOnly>
 
 Convenience wrappers over `precision_recall_fscore_support` with `beta=1.0` and default `average="binary"`.
 
 ### `roc_auc_score`
 
+<PythonOnly>
 ```python
 roc_auc_score(
     y_true,
@@ -97,12 +116,14 @@ roc_auc_score(
     labels=None,
 ) -> float | np.ndarray
 ```
+</PythonOnly>
 
 - **Binary:** Accepts 1D scores/probabilities or 2-column probability matrix (uses column 1).
 - **Multiclass:** Pass 2D `(n_samples, n_classes)` probabilities with `multi_class="ovr"` or `"ovo"` and `average` in `{"macro", "weighted", None}`.
 
 ### `log_loss`
 
+<PythonOnly>
 ```python
 log_loss(
     y_true,
@@ -112,11 +133,13 @@ log_loss(
     labels=None,
 ) -> float
 ```
+</PythonOnly>
 
 Computes binary or multiclass cross-entropy loss. Accepts 1D positive-class probabilities or 2D `(n_samples, n_classes)` probability matrices. Returns mean loss when `normalize=True` or total loss when `normalize=False`.
 
 ### `classification_report`
 
+<PythonOnly>
 ```python
 classification_report(
     y_true,
@@ -129,6 +152,7 @@ classification_report(
     zero_division=0.0,
 ) -> str | dict[str, Any]
 ```
+</PythonOnly>
 
 Formats per-class precision, recall, F1-score, support, overall accuracy, macro average, and weighted average as a tabular string (or nested dictionary when `output_dict=True`).
 
@@ -140,6 +164,7 @@ Clustering metrics include three internal (unsupervised) indices and two externa
 
 ### `silhouette_score`
 
+<PythonOnly>
 ```python
 silhouette_score(
     X,
@@ -150,35 +175,43 @@ silhouette_score(
     device="auto",
 ) -> float
 ```
+</PythonOnly>
 
 Computes the mean Silhouette Coefficient in `[-1, 1]` (higher is better). For `metric="euclidean"`, pairwise distances are computed on the target `device` (`"auto"`, `"cpu"`, `"cuda:0"`, `"wgpu"`, `"tpu:0"`) via Hardware Backend `pairwise_l2_sq`. Optional `sample_size` and `random_state` subsample rows before scoring.
 
 ### `davies_bouldin_score`
 
+<PythonOnly>
 ```python
 davies_bouldin_score(X, labels) -> float
 ```
+</PythonOnly>
 
 Computes the Davies-Bouldin index (lower is better; `0.0` is ideal).
 
 ### `calinski_harabasz_score`
 
+<PythonOnly>
 ```python
 calinski_harabasz_score(X, labels) -> float
 ```
+</PythonOnly>
 
 Computes the Calinski-Harabasz Variance Ratio Criterion (higher is better).
 
 ### `adjusted_rand_score`
 
+<PythonOnly>
 ```python
 adjusted_rand_score(labels_true, labels_pred) -> float
 ```
+</PythonOnly>
 
 Computes the Rand Index adjusted for chance in `[-1, 1]` (`1.0` for identical clusterings up to permutation, `~0.0` for random labeling).
 
 ### `normalized_mutual_info_score`
 
+<PythonOnly>
 ```python
 normalized_mutual_info_score(
     labels_true,
@@ -186,9 +219,11 @@ normalized_mutual_info_score(
     average_method="arithmetic",
 ) -> float
 ```
+</PythonOnly>
 
 Computes Normalized Mutual Information in `[0, 1]` between two clusterings (`average_method` supports `"arithmetic"`, `"geometric"`, `"min"`, `"max"`).
 
+<PythonOnly>
 ```python
 from ochreml.metrics import (
     silhouette_score,
@@ -204,3 +239,11 @@ ch = calinski_harabasz_score(X, pred_labels)
 ari = adjusted_rand_score(true_labels, pred_labels)
 nmi = normalized_mutual_info_score(true_labels, pred_labels)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+// Add `ochreml = "0.3.7"` to Cargo.toml and import from `ochreml`
+use ochreml;
+```
+</RustOnly>

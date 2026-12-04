@@ -16,6 +16,7 @@ description: Multi-layer Perceptron regressor optimizing squared error with Adam
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.neural_network import MLPRegressor
 # Also available from top-level: from ochreml import MLPRegressor
@@ -44,6 +45,18 @@ MLPRegressor(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::neural_network::MLPRegressor;
+
+// MLPRegressor constructor signature:
+// MLPRegressor::pub fn new(hidden_layer_sizes: Option<Vec<usize>>, activation: Option<String>, solver: Option<String>, alpha: Option<f64>, batch_size: Option<usize>, learning_rate: Option<String>, learning_rate_init: Option<f64>, power_t: Option<f64>, max_iter: Option<usize>, shuffle: Option<bool>, random_state: Option<u64>, tol: Option<f64>, momentum: Option<f64>, nesterovs_momentum: Option<bool>, early_stopping: Option<bool>, validation_fraction: Option<f64>, beta_1: Option<f64>, beta_2: Option<f64>, epsilon: Option<f64>, n_iter_no_change: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/neural_network/)
+</RustOnly>
 
 ## Parameters
 
@@ -100,6 +113,7 @@ MLPRegressor(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.neural_network import MLPRegressor
@@ -120,3 +134,20 @@ for _ in range(20):
         online_reg.partial_fit(X[start : start + 30], y[start : start + 30])
 print("Online predictions (first 3):", online_reg.predict(X[:3]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::neural_network::MLPRegressor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `MLPRegressor` via `MLPRegressor::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

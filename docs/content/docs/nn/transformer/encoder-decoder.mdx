@@ -7,6 +7,7 @@ description: Composable multi-layer Transformer encoder and decoder blocks with 
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -24,6 +25,18 @@ decoder = nn.TransformerDecoder(
     num_layers, d_model, num_heads, d_ff, eps=1e-5, with_cross_attn=True, use_swiglu=False, pre_norm=True, bias=True, dtype="float32", device=None, seed=42
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::transformer::{TransformerEncoder, TransformerDecoder, TransformerEncoderLayer, TransformerDecoderLayer};
+
+// TransformerEncoder constructor signature:
+// TransformerEncoder::pub fn new(num_layers: usize, d_model: usize, num_heads: usize, d_ff: usize, eps: f32, pre_norm: bool, use_bias: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/transformer/)
+</RustOnly>
 
 ## Forward Signatures
 
@@ -36,6 +49,7 @@ Set `with_cross_attn=False` for decoder-only blocks and `use_swiglu=True` to swa
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -50,3 +64,16 @@ tgt = nn.Tensor.randn([2, 8, 64])
 memory = encoder(src)                  # shape: (2, 12, 64)
 out = decoder(tgt, memory=memory)      # shape: (2, 8, 64)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::transformer::TransformerEncoder;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `TransformerEncoder` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

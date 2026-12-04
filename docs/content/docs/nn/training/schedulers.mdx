@@ -7,6 +7,7 @@ description: Learning rate scheduling with StepLR, CosineAnnealingLR, and Warmup
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -14,6 +15,19 @@ s1 = nn.StepLR(optimizer_or_lr, step_size, gamma=0.1)
 s2 = nn.CosineAnnealingLR(optimizer_or_lr, T_max, eta_min=0.0)
 s3 = nn.WarmupCosineLR(optimizer_or_lr, warmup_steps, total_steps, min_lr=0.0)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::optim::{StepLR, CosineAnnealingLR, WarmupCosineLR};
+use ochreml::nn::layers::Linear;
+
+// StepLR constructor signature:
+// StepLR::pub fn new(base_lr: f32, step_size: usize, gamma: f32) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/optim/)
+</RustOnly>
 
 ## Parameters
 
@@ -30,6 +44,7 @@ s3 = nn.WarmupCosineLR(optimizer_or_lr, warmup_steps, total_steps, min_lr=0.0)
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -41,3 +56,16 @@ for step in range(100):
     # ... forward, backward, optimizer.step() ...
     current_lr = scheduler.step()
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::optim::StepLR;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `StepLR` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

@@ -17,6 +17,7 @@ All sequence layers use **batch-first** tensor layout:
 
 `RNN`, `GRU`, and `LSTM` expose a built-in `.train_steps()` method that runs multiple `AdamW + MSE` optimization steps (with optional global L2 gradient clipping) entirely inside Rust without Python loop overhead.
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml.nn as nn
@@ -46,6 +47,19 @@ losses = gru.train_steps(
 )
 print(f"Step 1 loss: {losses[0]:.4f} -> Step 50 loss: {losses[-1]:.4f}")
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::rnn::{RNN, GRU, LSTM};
+use ochreml::nn::layers::Linear;
+
+// RNN constructor signature:
+// RNN::pub fn new(input_size: usize, hidden_size: usize, num_layers: usize, nonlinearity: RnnNonlinearity, bias: bool, bidirectional: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/rnn/)
+</RustOnly>
 
 ---
 
@@ -53,6 +67,7 @@ print(f"Step 1 loss: {losses[0]:.4f} -> Step 50 loss: {losses[-1]:.4f}")
 
 For sequence classification or custom heads, combine `LSTM` (or `RNN` / `GRU`) with `Linear` inside an `nn.Module` and clip gradients with `nn.clip_grad_norm_()` before calling `optimizer.step()`.
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml.nn as nn
@@ -100,6 +115,7 @@ for step in range(30):
     grad_norm = nn.clip_grad_norm_(model.parameters(), max_norm=1.0)
     optimizer.step()
 ```
+</PythonOnly>
 
 ---
 
@@ -107,6 +123,7 @@ for step in range(30):
 
 If you want to carry state across truncated BPTT chunks or initialize states explicitly:
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -122,6 +139,19 @@ h0 = nn.Tensor.zeros([2, 4, 16])
 c0 = nn.Tensor.zeros([2, 4, 16])
 out, (hn, cn) = lstm(x, (h0, c0))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::rnn::RNN;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `RNN` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>
 
 | Layer | Gates per Step | Return Signature | Extra Constructor Options |
 | :--- | :--- | :--- | :--- |

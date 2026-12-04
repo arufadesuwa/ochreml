@@ -15,6 +15,7 @@ description: C-Support Vector Classification with LIBSVM-style WSS3 SMO, One-vs-
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.svm import SVC
 # Also available from top-level: from ochreml import SVC
@@ -32,6 +33,18 @@ SVC(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::kernel_models::SVC;
+
+// SVC constructor signature:
+// SVC::pub fn new(c: f64, kernel: String, degree: usize, gamma_mode: String, gamma: Option<f64>, coef0: f64, probability: bool, tol: f64, max_iter: Option<usize>, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/kernel_models/)
+</RustOnly>
 
 ## Parameters
 
@@ -76,6 +89,7 @@ SVC(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.svm import SVC
@@ -99,3 +113,20 @@ print("Probabilities:", clf.predict_proba(X_test))
 print("Train accuracy:", clf.score(X_train, y_train))
 print("Support vectors:", clf.n_support_)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::kernel_models::SVC;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `SVC` via `SVC::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

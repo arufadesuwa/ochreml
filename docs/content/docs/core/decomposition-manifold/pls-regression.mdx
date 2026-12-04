@@ -12,12 +12,26 @@ description: Partial Least Squares regression via NIPALS for single-target and m
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.cross_decomposition import PLSRegression
 # Or via top-level lazy import:
 from ochreml import PLSRegression
 ```
+</PythonOnly>
 
+<RustOnly>
+```rust
+use ochreml::cross_decomposition::PLSRegression;
+
+// PLSRegression constructor signature:
+// PLSRegression::pub fn new(n_components: usize, scale: bool, max_iter: usize, tol: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cross_decomposition/)
+</RustOnly>
+
+<PythonOnly>
 ```python
 PLSRegression(
     n_components: int = 2,
@@ -27,6 +41,7 @@ PLSRegression(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
 
 ## Parameters
 
@@ -70,6 +85,7 @@ PLSRegression(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -94,3 +110,20 @@ pls.save("pls_model.dit")
 loaded = ochreml.load("pls_model.dit", device="cpu")
 assert np.allclose(Y_pred, loaded.predict(X))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cross_decomposition::PLSRegression;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `PLSRegression::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

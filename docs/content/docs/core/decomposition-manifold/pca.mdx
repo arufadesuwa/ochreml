@@ -12,12 +12,26 @@ description: Principal Component Analysis for linear dimensionality reduction wi
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.decomposition import PCA
 # Or via top-level lazy import:
 from ochreml import PCA
 ```
+</PythonOnly>
 
+<RustOnly>
+```rust
+use ochreml::decomposition::PCA;
+
+// PCA constructor signature:
+// PCA::pub fn new(n_components: Option<usize>, explained_variance_ratio_target: Option<f64>, whiten: bool, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/decomposition/)
+</RustOnly>
+
+<PythonOnly>
 ```python
 PCA(
     n_components: Optional[Union[int, float]] = None,
@@ -25,6 +39,7 @@ PCA(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
 
 ## Parameters
 
@@ -66,6 +81,7 @@ PCA(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -89,3 +105,20 @@ pca.save("pca_model.dit")
 loaded = ochreml.load("pca_model.dit", device="cpu")
 assert np.allclose(X_reduced, loaded.transform(X))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::decomposition::PCA;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `PCA` via `PCA::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

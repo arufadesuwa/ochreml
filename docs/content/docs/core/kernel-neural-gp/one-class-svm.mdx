@@ -15,6 +15,7 @@ description: Unsupervised outlier and novelty detection using Scholkopf One-Clas
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.svm import OneClassSVM
 # Also available from top-level: from ochreml import OneClassSVM
@@ -30,6 +31,18 @@ OneClassSVM(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::kernel_models::OneClassSVM;
+
+// OneClassSVM constructor signature:
+// OneClassSVM::pub fn new(kernel: String, degree: usize, gamma_mode: String, gamma: Option<f64>, coef0: f64, tol: f64, nu: f64, max_iter: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/kernel_models/)
+</RustOnly>
 
 ## Parameters
 
@@ -70,6 +83,7 @@ OneClassSVM(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.svm import OneClassSVM
@@ -89,3 +103,20 @@ print("Predictions (+1 inlier, -1 outlier):", detector.predict(X_test))
 print("Decision scores:", detector.decision_function(X_test))
 print("Offset:", detector.offset_)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::kernel_models::OneClassSVM;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `OneClassSVM` via `OneClassSVM::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

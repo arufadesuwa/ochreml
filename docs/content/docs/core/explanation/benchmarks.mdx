@@ -110,3 +110,11 @@ Complete 18-module comparison across `cpu_4c` and `cuda_2gpu`:
 | `MinMaxScaler` | Preprocessing | 1.84 ms | 1.59 ms | 0.86x | 2.59 ms | 2.83 ms | **1.09x** |
 | `metrics.accuracy_score` | Metrics | 1.77 ms | 1.04 ms | 0.59x | 3.88 ms | 0.82 ms | 0.21x |
 | `StandardScaler` | Preprocessing | 4.54 ms | 2.01 ms | 0.44x | 5.73 ms | 4.59 ms | 0.80x |
+
+<RustOnly>
+```rust
+use ochreml::*;
+```
+
+Add `ochreml` to your project with `cargo add ochreml` and browse the full crate API on [docs.rs/ochreml](https://docs.rs/ochreml).
+</RustOnly>

@@ -15,6 +15,7 @@ description: Kernel Ridge Regression combining L2-regularized least squares with
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.kernel_ridge import KernelRidge
 # Also available from top-level: from ochreml import KernelRidge
@@ -28,6 +29,18 @@ KernelRidge(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::kernel_models::KernelRidge;
+
+// KernelRidge constructor signature:
+// KernelRidge::pub fn new(alpha: f64, kernel: String, gamma: Option<f64>, degree: usize, coef0: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/kernel_models/)
+</RustOnly>
 
 ## Parameters
 
@@ -62,6 +75,7 @@ KernelRidge(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.kernel_ridge import KernelRidge
@@ -77,3 +91,20 @@ print("Predictions:", model.predict(X_test))
 print("R^2 score:", model.score(X, y))
 print("dual_coef_ shape:", model.dual_coef_.shape)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::kernel_models::KernelRidge;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `KernelRidge` via `KernelRidge::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

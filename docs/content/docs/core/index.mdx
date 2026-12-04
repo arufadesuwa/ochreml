@@ -7,6 +7,7 @@ description: Install OchreML and train your first hardware-accelerated Classical
 
 ## Installation
 
+<PythonOnly>
 Install the prebuilt wheel from PyPI:
 
 ```bash
@@ -16,7 +17,7 @@ pip install ochreml
 If you use `uv`:
 
 ```bash
-uv pip install ochreml
+uv add ochreml
 ```
 
 <Callout type="info">
@@ -32,6 +33,32 @@ git clone https://github.com/arufadesuwa/ochreml.git
 cd ochreml
 maturin develop --release
 ```
+</PythonOnly>
+
+<RustOnly>
+Add `ochreml` from [crates.io](https://crates.io/crates/ochreml) to your Rust project:
+
+```bash
+cargo add ochreml
+```
+
+Or add it directly to your `Cargo.toml`:
+
+```toml
+[dependencies]
+ochreml = "0.3.7"
+```
+
+<Callout type="info">
+  **Cargo Feature Flags:** Default features (`cuda-dynamic`, `wgpu-backend`, `tpu-pjrt`) compile on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU runtimes are loaded dynamically at runtime. For a minimal CPU-only build, use `default-features = false`.
+</Callout>
+
+```toml
+# CPU-only minimal build (zero GPU/TPU runtime loaders)
+[dependencies]
+ochreml = { version = "0.3.7", default-features = false }
+```
+</RustOnly>
 
 Default Cargo features (`cuda-dynamic`, `wgpu-backend`, `tpu-pjrt`) compile on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU libraries are loaded dynamically at runtime.
 
@@ -41,6 +68,7 @@ Default Cargo features (`cuda-dynamic`, `wgpu-backend`, `tpu-pjrt`) compile on a
 
 OchreML automatically probes CPU cores, NVIDIA CUDA GPUs, `wgpu` adapters (Vulkan/Metal/DX12), and Google Cloud TPUs:
 
+<PythonOnly>
 ```python
 import ochreml
 
@@ -48,11 +76,28 @@ print("Version:", ochreml.__version__)
 print("Available devices:", ochreml.get_available_devices())
 print("Hardware info:", ochreml.get_device_info())
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::device::{parse_device, SystemCapabilities};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let caps = SystemCapabilities::probe();
+    println!("CPU cores: {}, RAM: {:.1} MB", caps.cpu_cores, caps.ram_total_mb);
+
+    let device = parse_device("auto")?;
+    println!("Resolved device: {:?}", device);
+    Ok(())
+}
+```
+</RustOnly>
 
 ### 2. Fit, Predict, and Score
 
 Every estimator follows the familiar `fit` / `predict` / `score` API and defaults to `device="auto"`, which selects the fastest available accelerator or falls back cleanly to Rayon-parallel CPU (`f64`):
 
+<PythonOnly>
 ```python
 from ochreml.linear_model import Ridge
 from ochreml.model_selection import train_test_split
@@ -69,11 +114,37 @@ model.fit(X_train, y_train)
 preds = model.predict(X_test)
 print("R2:", r2_score(y_test, preds))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+use ochreml::ridge::Ridge;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let x = Matrix::from_vec(
+        6,
+        2,
+        vec![1.0, 2.0, 2.0, 1.0, 3.0, 4.0, 4.0, 3.0, 5.0, 6.0, 6.0, 5.0],
+    )?;
+    let y = vec![5.0, 4.0, 11.0, 10.0, 17.0, 16.0];
+
+    let mut model = Ridge::new(0.1, true, parse_device("auto")?)?;
+    model.fit(&x, &y)?;
+
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
+    Ok(())
+}
+```
+</RustOnly>
 
 ### 3. Build a Pipeline and Save to `.dit`
 
 Chain preprocessing and estimators in a `Pipeline`, persist to a compact `.dit` binary file, and reload on any target device:
 
+<PythonOnly>
 ```python
 import ochreml
 from ochreml.pipeline import make_pipeline
@@ -93,6 +164,26 @@ ochreml.save(pipe, "classifier.dit")
 loaded = ochreml.load("classifier.dit", device="cpu")
 preds = loaded.predict(X_test)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::dit_io;
+use ochreml::matrix::Matrix;
+use ochreml::preprocessing::scalers::StandardScaler;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let x = Matrix::from_vec(4, 2, vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0])?;
+    let mut scaler = StandardScaler::new(true, true);
+    let x_scaled = scaler.fit_transform(&x)?;
+    println!("Scaled shape: {}x{}", x_scaled.rows, x_scaled.cols);
+
+    // See full Rust API & `.dit` binary helpers on docs.rs/ochreml
+    let _ = std::any::type_name::<dit_io::ByteReader>();
+    Ok(())
+}
+```
+</RustOnly>
 
 ## Next Steps
 

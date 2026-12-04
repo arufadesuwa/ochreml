@@ -7,6 +7,7 @@ description: Tiled FlashAttention-style ScaledDotProductAttention, MHA/GQA/MQA M
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -31,6 +32,19 @@ mha = nn.MultiHeadAttention(
 )
 # mha(q, k, v, kv_cache=None) -> Tensor
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::attention::{KVCache, ScaledDotProductAttention, MultiHeadAttention};
+use ochreml::nn::tensor::Tensor;
+
+// KVCache constructor signature:
+// KVCache::pub fn new(batch: usize, num_kv_heads: usize, max_seq_len: usize, head_dim: usize,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/attention/)
+</RustOnly>
 
 ## `MultiHeadAttention` Parameters
 
@@ -47,6 +61,7 @@ mha = nn.MultiHeadAttention(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -60,3 +75,16 @@ x = nn.Tensor.randn([2, 10, 64])
 out = attn(x, x, x, kv_cache=cache)  # shape: (2, 10, 64)
 print("Cached tokens:", cache.cur_len())  # 10
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::attention::KVCache;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `KVCache` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

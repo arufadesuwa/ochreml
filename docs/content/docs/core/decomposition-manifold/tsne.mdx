@@ -12,12 +12,26 @@ description: t-Distributed Stochastic Neighbor Embedding for nonlinear manifold 
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.manifold import TSNE
 # Or via top-level lazy import:
 from ochreml import TSNE
 ```
+</PythonOnly>
 
+<RustOnly>
+```rust
+use ochreml::manifold::TSNE;
+
+// TSNE constructor signature:
+// TSNE::pub fn new(n_components: usize, perplexity: f64, early_exaggeration: f64, learning_rate: Option<f64>, max_iter: usize, init: String, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/manifold/)
+</RustOnly>
+
+<PythonOnly>
 ```python
 TSNE(
     n_components: int = 2,
@@ -30,6 +44,7 @@ TSNE(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
 
 ## Parameters
 
@@ -69,6 +84,7 @@ TSNE(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -99,3 +115,20 @@ tsne.save("tsne_model.dit")
 loaded = ochreml.load("tsne_model.dit", device="cpu")
 assert np.allclose(embedding, loaded.embedding_)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::manifold::TSNE;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `TSNE::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

@@ -13,6 +13,7 @@ description: Centroid-based K-Means clustering with k-means++ initialization and
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.cluster import KMeans
 # or lazily from top-level:
@@ -28,6 +29,18 @@ KMeans(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster::KMeans;
+
+// KMeans constructor signature:
+// KMeans::pub fn new(n_clusters: usize, init: String, n_init: usize, max_iter: usize, tol: f64, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster/)
+</RustOnly>
 
 ## Parameters
 
@@ -68,6 +81,7 @@ KMeans(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.cluster import KMeans
@@ -85,3 +99,20 @@ print("Centers:\n", km.cluster_centers_)
 print("Inertia:", km.inertia_)
 print("Distances to centers:\n", km.transform(np.array([[1.0, 1.9], [8.1, 9.0]])))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster::KMeans;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `KMeans` via `KMeans::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

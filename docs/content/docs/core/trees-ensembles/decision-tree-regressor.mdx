@@ -12,6 +12,7 @@ description: CART regression tree minimizing Mean Squared Error backed by Rust R
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.tree import DecisionTreeRegressor
 # or: from ochreml import DecisionTreeRegressor
@@ -24,6 +25,18 @@ DecisionTreeRegressor(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::decision_tree::DecisionTreeRegressor;
+
+// DecisionTreeRegressor constructor signature:
+// DecisionTreeRegressor::pub fn new(criterion: Option<String>, max_depth: Option<usize>, min_samples_split: Option<usize>, min_samples_leaf: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/decision_tree/)
+</RustOnly>
 
 ## Parameters
 
@@ -55,6 +68,7 @@ DecisionTreeRegressor(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.tree import DecisionTreeRegressor
@@ -70,3 +84,20 @@ r2 = reg.score(X, y)
 print("Predictions:", preds)
 print("R^2 score:", r2)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::decision_tree::DecisionTreeRegressor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `DecisionTreeRegressor` via `DecisionTreeRegressor::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

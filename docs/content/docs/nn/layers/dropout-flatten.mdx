@@ -7,12 +7,27 @@ description: Inverted Dropout regularization and tensor dimension flattening for
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
 drop = nn.Dropout(p=0.5, seed=42)
 flat = nn.Flatten(start_dim=1)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::layers::Dropout;
+use ochreml::nn::cnn::Flatten;
+use ochreml::nn::tensor::Tensor;
+
+// Dropout constructor signature:
+// Dropout::pub fn new(p: f32, seed: u64) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/layers/)
+</RustOnly>
 
 ## Parameters
 
@@ -24,6 +39,7 @@ flat = nn.Flatten(start_dim=1)
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -37,3 +53,16 @@ h_train = drop(flat)
 drop.eval()
 h_eval = drop(flat)  # identity pass-through
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::layers::Dropout;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `Dropout` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

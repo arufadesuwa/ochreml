@@ -24,6 +24,7 @@ description: Rust-backed dictionary vectorization, MurmurHash3 feature hashing, 
 
 Converts lists of Python `dict` mappings into numeric feature matrices. Numeric values become feature weights, booleans map to `1.0`/`0.0`, and string values are automatically one-hot encoded as `f"{key}{separator}{value}"`. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.feature_extraction import DictVectorizer
 
@@ -40,6 +41,18 @@ X = dv.fit_transform([
 ])
 records = dv.inverse_transform(X)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::text_fe::{DictVectorizer, FeatureHasher, CountVectorizer, TfidfTransformer};
+
+// DictVectorizer constructor signature:
+// DictVectorizer::pub fn new(separator: String, sort: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/text_fe/)
+</RustOnly>
 
 ### Parameters & Attributes
 
@@ -60,6 +73,7 @@ records = dv.inverse_transform(X)
 
 Stateless MurmurHash3 feature hasher that projects dicts, `(feature, value)` pairs, or iterables of strings directly into a fixed-width sparse CSR matrix without storing a vocabulary.
 
+<PythonOnly>
 ```python
 from ochreml.feature_extraction import FeatureHasher
 
@@ -72,6 +86,7 @@ fh = FeatureHasher(
 )
 X = fh.transform([{"dog": 1, "cat": 2}, {"dog": 2, "run": 5}])
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -92,6 +107,7 @@ X = fh.transform([{"dog": 1, "cat": 2}, {"dog": 2, "run": 5}])
 
 Tokenizes a corpus of documents into a sparse CSR matrix of token counts. Uses a fast Rayon Rust analyzer whenever default tokenization settings are used, and transparently falls back to custom Python callables when `strip_accents`, `preprocessor`, `tokenizer`, or a custom `analyzer` / `token_pattern` is provided. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.feature_extraction.text import CountVectorizer
 
@@ -117,6 +133,7 @@ cv = CountVectorizer(
 )
 X_counts = cv.fit_transform(["rust is fast", "ochreml runs in rust"])
 ```
+</PythonOnly>
 
 ### Key Parameters
 
@@ -144,6 +161,7 @@ X_counts = cv.fit_transform(["rust is fast", "ochreml runs in rust"])
 
 Transforms a dense or sparse count matrix into a normalized TF or TF-IDF representation. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.feature_extraction.text import TfidfTransformer
 
@@ -156,6 +174,7 @@ tf = TfidfTransformer(
 )
 X_tfidf = tf.fit_transform(X_counts)
 ```
+</PythonOnly>
 
 ### Parameters & Attributes
 
@@ -176,6 +195,7 @@ X_tfidf = tf.fit_transform(X_counts)
 
 Subclasses `CountVectorizer` and fuses tokenization with `TfidfTransformer` in a single Rust pass when using the default analyzer. Accepts all `CountVectorizer` parameters plus `TfidfTransformer` parameters (`norm="l2"`, `use_idf=True`, `smooth_idf=True`, `sublinear_tf=False`), defaulting `dtype` to `np.float64`.
 
+<PythonOnly>
 ```python
 from ochreml.feature_extraction.text import TfidfVectorizer
 
@@ -187,6 +207,7 @@ vec = TfidfVectorizer(
 )
 X_tfidf = vec.fit_transform(["fast rust ml", "zero copy python buffers"])
 ```
+</PythonOnly>
 
 - **Additional Attribute:** `idf_` (inherited attributes: `vocabulary_`, `fixed_vocabulary_`, `stop_words_`, `device_`)
 - **Persistence:** `.dit` tag `32` (stores both vocabulary and IDF weights).
@@ -197,6 +218,7 @@ X_tfidf = vec.fit_transform(["fast rust ml", "zero copy python buffers"])
 
 Stateless text vectorizer that hashes tokens directly into a fixed-size sparse matrix of width `n_features` using MurmurHash3. Supports streaming via `partial_fit` and requires zero memory for a vocabulary dictionary. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.feature_extraction.text import HashingVectorizer
 
@@ -221,6 +243,23 @@ hv = HashingVectorizer(
 )
 X_hashed = hv.transform(["streaming text document"])
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::text_fe::DictVectorizer;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `DictVectorizer::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 - **Methods:** `fit(X=None, y=None)`, `partial_fit(X=None, y=None)`, `transform(X)`, `fit_transform(X, y=None)`, `build_preprocessor()`, `build_tokenizer()`, `build_analyzer()`, `save(path)`, `load(path, device=None)`, `to(device)`
 - **Attributes:** `device_`

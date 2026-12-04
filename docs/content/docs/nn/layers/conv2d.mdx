@@ -7,6 +7,7 @@ description: 2D Convolution over NCHW tensors backed by N10 im2col/col2im and GE
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -24,6 +25,19 @@ conv = nn.Conv2d(
     seed=42,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::Conv2d;
+use ochreml::nn::tensor::Tensor;
+
+// Conv2d constructor signature:
+// Conv2d::pub fn new(in_channels: usize, out_channels: usize, kernel_size: (usize, usize)
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/cnn/)
+</RustOnly>
 
 ## Parameters
 
@@ -43,6 +57,7 @@ conv = nn.Conv2d(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -50,3 +65,16 @@ conv = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1)
 x = nn.Tensor.randn([4, 3, 32, 32])
 out = conv(x)  # shape: (4, 16, 32, 32)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::Conv2d;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `Conv2d` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

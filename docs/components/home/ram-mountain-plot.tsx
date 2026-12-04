@@ -146,6 +146,22 @@ const AMBIENT_LAYER = String.raw`
                                                                                                                   
                                                                                                                   `;
 
+const MOBILE_HILL_ASCII = String.raw`               .-.                    
+          _.-'' .:'-._   .-.          
+     _.-'' ..::::===: '-' .:'-._      
+  .-'  ..::::::::====:::..:::=='-._   
+-'  ..:::::::::::=======::::::====='-'`;
+
+function cropCols(ascii: string, maxCols: number): string {
+  return ascii
+    .split('\n')
+    .map((line) => line.slice(0, maxCols))
+    .join('\n');
+}
+
+const MOBILE_MOUNTAIN_LAYER = cropCols(MOUNTAIN_LAYER, 75);
+const MOBILE_SNOW_LAYER = cropCols(SNOW_LAYER, 75);
+
 function formatMb(mb: number): string {
   return mb <= 0.01 ? '<0.01 MB' : `${mb.toFixed(2)} MB`;
 }
@@ -234,17 +250,17 @@ export function RamMountainPlot() {
               </div>
 
               {/* Dynamic Callouts anchored above the Snow-Capped Summit and the Ochre Hill */}
-              <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex items-center pl-[18%] sm:pl-[25%]">
+              <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex items-center justify-center sm:justify-start sm:pl-[25%]">
                 <span className="rounded border border-rose-500/35 bg-fd-background/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-700 shadow-xs backdrop-blur-[2px] dark:text-rose-400 sm:text-xs">
                   {current.baselineName}: {formatMb(current.baselineMb)}
                 </span>
               </div>
 
-              <div className="pointer-events-none absolute right-[4%] bottom-[28%] z-20 flex flex-col items-center gap-1 text-center font-mono sm:right-[7%] sm:bottom-[30%]">
-                <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-700 backdrop-blur-[2px] dark:text-amber-400 sm:text-xs">
+              <div className="pointer-events-none absolute bottom-[24%] left-1/2 z-30 flex -translate-x-1/2 flex-col items-center gap-1 text-center font-mono sm:right-[7%] sm:bottom-[30%] sm:left-auto sm:translate-x-0">
+                <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold text-amber-700 backdrop-blur-[2px] dark:text-amber-300 sm:text-xs">
                   {current.ratioLabel}
                 </span>
-                <span className="rounded border border-fd-border bg-fd-background/90 px-2 py-0.5 text-[10px] font-semibold text-fd-foreground sm:text-xs">
+                <span className="rounded border border-fd-border bg-fd-background/95 px-2 py-0.5 text-[10px] font-semibold text-fd-foreground sm:text-xs">
                   ochreml: {formatMb(current.ochreMb)}
                 </span>
                 <span
@@ -255,13 +271,38 @@ export function RamMountainPlot() {
                 </span>
               </div>
 
-              {/* Unified 4-Color Layered Panoramic Alpine Mountain + Sunlit Ochre Hill */}
+              {/* Mobile (< sm): Ochre Hill nested directly inside the base of the towering RAM Mountain */}
+              <div
+                role="img"
+                aria-label={`Mobile elevation plot showing a small ochre hill for OchreML (${formatMb(current.ochreMb)}) nested inside the base of a towering mountain for ${current.baselineName} (${formatMb(current.baselineMb)})`}
+                className="relative z-10 w-full overflow-hidden pt-2 select-none -mb-[2px] sm:hidden"
+              >
+                <div className="relative mx-auto w-fit font-mono text-[6px] leading-[1.12] font-semibold">
+                  <pre className="text-fd-foreground/55 dark:text-neutral-400/75">
+                    {MOBILE_MOUNTAIN_LAYER}
+                  </pre>
+                  <pre
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 text-fd-foreground drop-shadow-[0_0_8px_rgba(255,255,255,0.2)]"
+                  >
+                    {MOBILE_SNOW_LAYER}
+                  </pre>
+                  <pre
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-0 left-1/2 z-20 -translate-x-1/2 text-amber-600 drop-shadow-[0_0_10px_rgba(245,158,11,0.5)] dark:text-amber-400"
+                  >
+                    {MOBILE_HILL_ASCII}
+                  </pre>
+                </div>
+              </div>
+
+              {/* Desktop (sm+): Unified 4-Color Side-by-Side Panoramic Alpine Mountain + Sunlit Ochre Hill */}
               <div
                 role="img"
                 aria-label={`Panoramic ASCII elevation plot comparing a towering snow-capped mountain for ${current.baselineName} (${formatMb(current.baselineMb)}) against a small sunlit ochre hill for OchreML (${formatMb(current.ochreMb)})`}
-                className="relative z-10 w-full overflow-hidden pt-2 select-none -mb-[2px]"
+                className="relative z-10 hidden w-full overflow-hidden pt-2 select-none -mb-[2px] sm:block"
               >
-                <div className="relative mx-auto w-fit font-mono text-[4.5px] leading-[1.12] font-semibold sm:text-[7.2px] md:text-[9px] lg:text-[11.5px] xl:text-[13.2px]">
+                <div className="relative mx-auto w-fit font-mono text-[7.2px] leading-[1.12] font-semibold md:text-[9px] lg:text-[11.5px] xl:text-[13.2px]">
                   {/* Layer 1: Sculpted Granite Massif (defines layout height/width) */}
                   <pre className="text-fd-foreground/65 dark:text-neutral-400/85">
                     {MOUNTAIN_LAYER}
@@ -294,8 +335,17 @@ export function RamMountainPlot() {
               </div>
             </div>
 
-            {/* X-Axis Labels directly beneath Mountain & Ochre Hill */}
-            <div className="mt-2.5 grid grid-cols-12 text-center font-mono text-xs">
+            {/* X-Axis Labels */}
+            <div className="mt-2.5 flex items-center justify-center gap-4 font-mono text-xs sm:hidden">
+              <span className="font-semibold text-fd-muted-foreground">
+                {current.baselineName} (outer)
+              </span>
+              <span className="text-fd-border">·</span>
+              <span className="font-bold text-amber-600 dark:text-amber-400">
+                ochreml (inner)
+              </span>
+            </div>
+            <div className="mt-2.5 hidden grid-cols-12 text-center font-mono text-xs sm:grid">
               <div className="col-span-7 font-semibold text-fd-muted-foreground">
                 {current.baselineName}
               </div>

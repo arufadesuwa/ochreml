@@ -46,7 +46,7 @@ export function ComingSoonTeaser() {
         aria-label="Detailed full-width ASCII art of a traditional six-gonjong Minangkabau Rumah Gadang perched on top of the teaser card"
         className="w-full overflow-hidden select-none -mb-[2px]"
       >
-        <pre className="mx-auto w-fit font-mono font-semibold text-[4.8px] sm:text-[8px] md:text-[9.8px] lg:text-[13px] xl:text-[15px] leading-[1.1] text-fd-foreground/90">
+        <pre className="mx-auto w-fit font-mono font-semibold text-[clamp(3.6px,1.24vw,14.8px)] leading-[1.1] text-fd-foreground/90">
           {RUMAH_GADANG_ASCII}
         </pre>
       </div>

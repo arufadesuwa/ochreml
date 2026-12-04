@@ -24,6 +24,7 @@ description: L2-regularized binary and multinomial logistic regression trained w
 
 ## Import & Constructor
 
+<PythonOnly>
 ```python
 from ochreml.linear_model import LogisticRegression
 # or top-level lazy import:
@@ -38,6 +39,18 @@ clf = LogisticRegression(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::logistic_regression::LogisticRegression;
+
+// LogisticRegression constructor signature:
+// LogisticRegression::pub fn new(c: f64, fit_intercept: bool, max_iter: usize, tol: f64, class_weight_mode: Option<String>, class_weight_map: Option<Vec<(f64, f64)
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/logistic_regression/)
+</RustOnly>
 
 ## Parameters
 
@@ -76,6 +89,7 @@ clf = LogisticRegression(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -99,3 +113,20 @@ clf.save("logreg.dit")
 loaded = ochreml.load("logreg.dit", device="cpu")
 assert np.allclose(probs, loaded.predict_proba(X[:5]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::logistic_regression::LogisticRegression;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `LogisticRegression` via `LogisticRegression::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

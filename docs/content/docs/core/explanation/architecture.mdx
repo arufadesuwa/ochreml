@@ -60,3 +60,14 @@ Measured in isolated subprocesses on both `cpu_4c` (Python 3.13.18) and `cuda_2g
 
 - Top-level `import ochreml` is **1,414x faster** than `import sklearn` on `cpu_4c` (0.85 ms vs. 1,202.19 ms) and **1,619x faster** on `cuda_2gpu` (0.61 ms vs. 987.45 ms).
 - Even after resolving a compiled estimator (`from ochreml.linear_model import Ridge`), OchreML loads **4.9x fewer Python modules** and starts **12.7x faster** than `from sklearn.linear_model import Ridge`.
+
+<RustOnly>
+```rust
+use ochreml::ridge::Ridge;
+
+// Ridge constructor signature:
+// Ridge::pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/ridge/)
+</RustOnly>

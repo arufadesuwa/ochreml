@@ -24,6 +24,7 @@ description: Ridge regression with built-in cross-validation to automatically se
 
 ## Import & Constructor
 
+<PythonOnly>
 ```python
 from ochreml.linear_model import RidgeCV
 # or top-level lazy import:
@@ -36,6 +37,18 @@ model = RidgeCV(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::ridge::RidgeCV;
+
+// RidgeCV constructor signature:
+// RidgeCV::pub fn new(alphas: Vec<f64>, fit_intercept: bool, cv: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/ridge/)
+</RustOnly>
 
 ## Parameters
 
@@ -69,6 +82,7 @@ model = RidgeCV(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -90,3 +104,20 @@ loaded = ochreml.load("ridge_cv.dit", device="cpu")
 assert loaded.alpha_ == model.alpha_
 assert np.allclose(preds, loaded.predict(X[:5]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::ridge::RidgeCV;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `RidgeCV` via `RidgeCV::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

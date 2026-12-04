@@ -7,6 +7,7 @@ description: Transformer MLP blocks implementing SwiGLU and standard GELU FeedFo
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -28,6 +29,19 @@ ffn = nn.FeedForward(
     seed=42,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::transformer::{SwiGLU, FeedForward};
+use ochreml::nn::tensor::Tensor;
+
+// SwiGLU constructor signature:
+// SwiGLU::pub fn new(d_model: usize, hidden_dim: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/transformer/)
+</RustOnly>
 
 ## Parameters
 
@@ -40,6 +54,7 @@ ffn = nn.FeedForward(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -47,3 +62,16 @@ x = nn.Tensor.randn([2, 16, 64])
 y_swiglu = nn.SwiGLU(d_model=64, hidden_dim=192)(x)
 y_ffn = nn.FeedForward(d_model=64, d_ff=256)(x)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::transformer::SwiGLU;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `SwiGLU` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

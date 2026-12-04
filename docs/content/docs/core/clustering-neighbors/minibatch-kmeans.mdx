@@ -13,6 +13,7 @@ description: Streaming and mini-batch K-Means clustering with online SGD center 
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.cluster import MiniBatchKMeans
 # or lazily from top-level:
@@ -31,6 +32,18 @@ MiniBatchKMeans(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster::MiniBatchKMeans;
+
+// MiniBatchKMeans constructor signature:
+// MiniBatchKMeans::pub fn new(n_clusters: usize, init: String, max_iter: usize, batch_size: usize, tol: f64, max_no_improvement: usize, n_init: usize, reassignment_ratio: f64, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster/)
+</RustOnly>
 
 ## Parameters
 
@@ -76,6 +89,7 @@ MiniBatchKMeans(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.cluster import MiniBatchKMeans
@@ -92,3 +106,20 @@ print("Steps:", mbk.n_steps_)
 print("Centers:\n", mbk.cluster_centers_)
 print("Predictions:", mbk.predict(np.array([[0.1, -0.1], [5.1, 4.9]])))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster::MiniBatchKMeans;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `MiniBatchKMeans` via `MiniBatchKMeans::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

@@ -7,6 +7,7 @@ description: 2D Batch Normalization over NCHW feature maps with learnable affine
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -19,6 +20,19 @@ bn = nn.BatchNorm2d(
     device=None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::BatchNorm2d;
+use ochreml::nn::tensor::Tensor;
+
+// BatchNorm2d constructor signature:
+// BatchNorm2d::pub fn new(num_features: usize, eps: f32, momentum: f32, affine: bool, dtype: DType, device: DeviceType,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/cnn/)
+</RustOnly>
 
 ## Parameters
 
@@ -38,6 +52,7 @@ bn = nn.BatchNorm2d(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -51,3 +66,16 @@ bn.eval()
 with nn.no_grad():
     y_eval = bn(x)  # uses frozen running stats
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::BatchNorm2d;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `BatchNorm2d` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

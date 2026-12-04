@@ -7,6 +7,7 @@ description: PyTorch-style base class for neural network layers and models, plus
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -20,6 +21,19 @@ class MyModel(nn.Module):
             x = block(x).relu()
         return x
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::layers::Linear;
+use ochreml::nn::tensor::Tensor;
+
+// Linear constructor signature:
+// Linear::pub fn new(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/layers/)
+</RustOnly>
 
 ## `Module` Methods
 
@@ -47,6 +61,7 @@ class MyModel(nn.Module):
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -57,3 +72,16 @@ state = model.state_dict()
 missing, unexpected = model.load_state_dict(state, strict=True)
 model.to(device="cpu", dtype="float32")
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::layers::Linear;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `Linear` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

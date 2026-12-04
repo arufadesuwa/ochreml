@@ -7,6 +7,7 @@ description: Row-wise Layer Normalization and Root Mean Square Normalization bac
 
 ## Import & Signatures
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -25,6 +26,19 @@ rms = nn.RMSNorm(
     device=None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::norm::{LayerNorm, RMSNorm};
+use ochreml::nn::tensor::Tensor;
+
+// LayerNorm constructor signature:
+// LayerNorm::pub fn new(normalized_shape: usize, eps: f32, elementwise_affine: bool, dtype: DType, device: DeviceType,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/norm/)
+</RustOnly>
 
 ## Parameters
 
@@ -38,6 +52,7 @@ rms = nn.RMSNorm(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -45,3 +60,16 @@ x = nn.Tensor.randn([4, 16, 64])
 y_ln = nn.LayerNorm(64)(x)
 y_rms = nn.RMSNorm(64)(x)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::norm::LayerNorm;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `LayerNorm` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

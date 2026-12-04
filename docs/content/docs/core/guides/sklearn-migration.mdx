@@ -9,6 +9,7 @@ OchreML mirrors Scikit-Learn's module hierarchy, class names, hyperparameters, a
 
 Replace `sklearn` with `ochreml` across your imports:
 
+<PythonOnly>
 ```python
 # Before (scikit-learn)
 from sklearn.preprocessing import StandardScaler
@@ -26,12 +27,29 @@ from ochreml.model_selection import train_test_split, StratifiedKFold, GridSearc
 from ochreml.pipeline import Pipeline
 from ochreml.metrics import accuracy_score, f1_score, classification_report
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::logistic_regression::LogisticRegression;
+use ochreml::forest::RandomForestClassifier;
+use ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
+
+// StandardScaler constructor signature:
+// StandardScaler::pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/scalers/)
+</RustOnly>
 
 You can also import any public estimator or utility directly from the top-level `ochreml` namespace (resolved lazily via PEP 562):
 
+<PythonOnly>
 ```python
 from ochreml import StandardScaler, Ridge, KMeans, PCA, Pipeline
 ```
+</PythonOnly>
 
 ## Submodule Parity Map
 
@@ -67,12 +85,14 @@ from ochreml import StandardScaler, Ridge, KMeans, PCA, Pipeline
 
 Instead of passing `device=...` to every estimator after migrating, set the global default once at the top of your script:
 
+<PythonOnly>
 ```python
 import ochreml
 
 # Options: "auto", "cpu", "cuda:0", "cuda:0,1", "cuda:all", "wgpu", "tpu:0"
 ochreml.set_default_device("cuda:all")
 ```
+</PythonOnly>
 
 All subsequently constructed estimators inherit the global default unless overridden per instance.
 
@@ -80,6 +100,7 @@ All subsequently constructed estimators inherit the global default unless overri
 
 Switch model serialization to OchreML's native `.dit` format for compact, cross-device binary persistence:
 
+<PythonOnly>
 ```python
 # Before
 # joblib.dump(model, "model.joblib")
@@ -89,6 +110,23 @@ Switch model serialization to OchreML's native `.dit` format for compact, cross-
 ochreml.save(model, "model.dit")
 model = ochreml.load("model.dit", device="cpu")
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `StandardScaler::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 <Callout type="info">
   OchreML enforces the `.dit` file extension on `save()` and `load()`. If a `.dit` file was written via `joblib`/`pickle` fallback (such as custom composite Python objects), `ochreml.load()` transparently falls back to deserializing it and applies `.to(device)` when requested.

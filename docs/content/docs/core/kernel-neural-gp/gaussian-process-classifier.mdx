@@ -15,6 +15,7 @@ description: Bayesian Gaussian Process classification using Laplace approximatio
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.gaussian_process import GaussianProcessClassifier
 # Also available from top-level: from ochreml import GaussianProcessClassifier
@@ -33,6 +34,18 @@ GaussianProcessClassifier(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::gaussian_process::GaussianProcessClassifier;
+
+// GaussianProcessClassifier constructor signature:
+// GaussianProcessClassifier::pub fn new(kernel: String, length_scale: f64, constant_value: f64, nu: f64, noise_level: f64, rq_alpha: f64, max_iter_predict: usize, optimize_hyperparams: bool, n_restarts_optimizer: usize, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/gaussian_process/)
+</RustOnly>
 
 ## Parameters
 
@@ -75,6 +88,7 @@ GaussianProcessClassifier(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.gaussian_process import GaussianProcessClassifier
@@ -98,3 +112,20 @@ print("Probabilities:", gpc.predict_proba(X_test))
 print("Accuracy:", gpc.score(X_train, y_train))
 print("LML:", gpc.log_marginal_likelihood())
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::gaussian_process::GaussianProcessClassifier;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `GaussianProcessClassifier` via `GaussianProcessClassifier::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

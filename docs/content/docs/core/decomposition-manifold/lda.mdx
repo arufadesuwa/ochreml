@@ -12,12 +12,26 @@ description: Supervised linear classifier and dimensionality reducer maximizing 
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.discriminant_analysis import LinearDiscriminantAnalysis
 # Or via top-level lazy import:
 from ochreml import LinearDiscriminantAnalysis
 ```
+</PythonOnly>
 
+<RustOnly>
+```rust
+use ochreml::discriminant::LinearDiscriminantAnalysis;
+
+// LinearDiscriminantAnalysis constructor signature:
+// LinearDiscriminantAnalysis::pub fn new(solver: String, shrinkage: Option<f64>, shrinkage_auto: bool, priors: Option<Vec<f64>>, n_components: Option<usize>, tol: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/discriminant/)
+</RustOnly>
+
+<PythonOnly>
 ```python
 LinearDiscriminantAnalysis(
     solver: str = "svd",
@@ -28,6 +42,7 @@ LinearDiscriminantAnalysis(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
 
 ## Parameters
 
@@ -74,6 +89,7 @@ LinearDiscriminantAnalysis(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -97,3 +113,20 @@ lda.save("lda_model.dit")
 loaded = ochreml.load("lda_model.dit", device="cpu")
 assert np.array_equal(lda.predict(X), loaded.predict(X))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::discriminant::LinearDiscriminantAnalysis;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `LinearDiscriminantAnalysis` via `LinearDiscriminantAnalysis::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

@@ -20,6 +20,7 @@ When a dataset does not fit in memory, OchreML's streaming `partial_fit` API pro
 
 For classifiers, pass the complete list of target labels via `classes=` on the first `partial_fit` call so the model allocates class statistics upfront:
 
+<PythonOnly>
 ```python
 import csv
 import ochreml
@@ -60,11 +61,27 @@ for idx, (X_chunk, y_chunk) in enumerate(iter_chunks("large_dataset.csv")):
 ochreml.save(scaler, "scaler.dit")
 ochreml.save(clf, "gnb_stream.dit")
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::naive_bayes::GaussianNB;
+use ochreml::cluster::MiniBatchKMeans;
+use ochreml::neural_network::MLPRegressor;
+
+// StandardScaler constructor signature:
+// StandardScaler::pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/scalers/)
+</RustOnly>
 
 ## Streaming Clustering & Regression
 
 ### `MiniBatchKMeans`
 
+<PythonOnly>
 ```python
 from ochreml.cluster import MiniBatchKMeans
 
@@ -72,9 +89,11 @@ kmeans = MiniBatchKMeans(n_clusters=8, batch_size=2048, random_state=42)
 for X_chunk, _ in iter_chunks("embeddings.csv", chunk_size=2048):
     kmeans.partial_fit(X_chunk)
 ```
+</PythonOnly>
 
 ### `MLPRegressor`
 
+<PythonOnly>
 ```python
 from ochreml.neural_network import MLPRegressor
 
@@ -82,6 +101,23 @@ reg = MLPRegressor(hidden_layer_sizes=(64, 32), learning_rate_init=0.001, random
 for X_chunk, y_chunk in iter_chunks("telemetry.csv", chunk_size=2048):
     reg.partial_fit(X_chunk, y_chunk)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `StandardScaler::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 ## Zero-Code Streaming via CLI
 

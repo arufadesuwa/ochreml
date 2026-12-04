@@ -12,6 +12,7 @@ description: CART classification tree with Gini impurity and entropy criteria ba
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.tree import DecisionTreeClassifier
 # or: from ochreml import DecisionTreeClassifier
@@ -24,6 +25,18 @@ DecisionTreeClassifier(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::decision_tree::DecisionTreeClassifier;
+
+// DecisionTreeClassifier constructor signature:
+// DecisionTreeClassifier::pub fn new(criterion: Option<String>, max_depth: Option<usize>, min_samples_split: Option<usize>, min_samples_leaf: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/decision_tree/)
+</RustOnly>
 
 ## Parameters
 
@@ -56,6 +69,7 @@ DecisionTreeClassifier(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.tree import DecisionTreeClassifier
@@ -82,3 +96,20 @@ print("Classes:", clf.classes_)
 print("Predictions:", preds)
 print("Accuracy:", acc)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::decision_tree::DecisionTreeClassifier;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `DecisionTreeClassifier` via `DecisionTreeClassifier::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

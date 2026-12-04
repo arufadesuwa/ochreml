@@ -23,6 +23,7 @@ Every scaler also exposes `n_features_in_`, `device_`, `get_feature_names_out(in
 
 Standardizes each feature by subtracting the mean and dividing by the standard deviation: `z = (x - mean) / scale`. Supports weighted fitting via `sample_weight` and streaming updates via `partial_fit`.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import StandardScaler
 
@@ -33,6 +34,18 @@ scaler = StandardScaler(
     device=None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::{StandardScaler, MinMaxScaler, MaxAbsScaler, RobustScaler};
+
+// StandardScaler constructor signature:
+// StandardScaler::pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/scalers/)
+</RustOnly>
 
 ### Parameters
 
@@ -48,6 +61,7 @@ scaler = StandardScaler(
 - **Methods:** `fit(X, y=None, sample_weight=None)`, `partial_fit(X, y=None, sample_weight=None)`, `transform(X)`, `fit_transform(X, y=None, sample_weight=None)`, `inverse_transform(X)`, `get_feature_names_out(input_features=None)`
 - **Attributes:** `mean_`, `var_`, `scale_`, `n_samples_seen_`, `n_features_in_`, `device_`
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.preprocessing import StandardScaler
@@ -57,6 +71,7 @@ scaler = StandardScaler()
 X_scaled = scaler.fit_transform(X)
 X_orig = scaler.inverse_transform(X_scaled)
 ```
+</PythonOnly>
 
 ---
 
@@ -64,6 +79,7 @@ X_orig = scaler.inverse_transform(X_scaled)
 
 Scales each feature independently to a specified `feature_range = (min, max)` using `X_std = (X - data_min) / (data_max - data_min)` and `X_scaled = X_std * (max - min) + min`.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import MinMaxScaler
 
@@ -74,6 +90,7 @@ scaler = MinMaxScaler(
     device=None,
 )
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -95,11 +112,13 @@ scaler = MinMaxScaler(
 
 Divides each feature by its maximum absolute value so transformed values lie in `[-1.0, 1.0]` without shifting zeros.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import MaxAbsScaler
 
 scaler = MaxAbsScaler(copy=True, device=None)
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -119,6 +138,7 @@ scaler = MaxAbsScaler(copy=True, device=None)
 
 Centers and scales features using outlier-resistant quantiles (median and IQR by default). All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import RobustScaler
 
@@ -131,6 +151,7 @@ scaler = RobustScaler(
     device=None,
 )
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -154,11 +175,13 @@ scaler = RobustScaler(
 
 Normalizes each non-zero sample (row) independently to unit norm. Unlike feature-wise scalers, `Normalizer` is stateless with respect to sample statistics (`fit` only validates input dimensions and records `n_features_in_`).
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import Normalizer
 
 norm = Normalizer(norm="l2", copy=True, device=None)
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -179,6 +202,7 @@ norm = Normalizer(norm="l2", copy=True, device=None)
 
 `ochreml.preprocessing` also exports stateless functions for one-off scaling along either `axis=0` (features) or `axis=1` (samples):
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import (
     scale,
@@ -194,3 +218,20 @@ X_ma = maxabs_scale(X, axis=0, copy=True, device=None)
 X_rb = robust_scale(X, axis=0, with_centering=True, with_scaling=True, quantile_range=(25.0, 75.0), unit_variance=False, copy=True, device=None)
 X_l2, norms = normalize(X, norm="l2", axis=1, copy=True, return_norm=True, device=None)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `StandardScaler::new(...)`, then `.fit_transform(&x)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

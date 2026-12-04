@@ -12,12 +12,26 @@ description: Generative Bayesian classifier with per-class covariance matrices p
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.discriminant_analysis import QuadraticDiscriminantAnalysis
 # Or via top-level lazy import:
 from ochreml import QuadraticDiscriminantAnalysis
 ```
+</PythonOnly>
 
+<RustOnly>
+```rust
+use ochreml::discriminant::QuadraticDiscriminantAnalysis;
+
+// QuadraticDiscriminantAnalysis constructor signature:
+// QuadraticDiscriminantAnalysis::pub fn new(priors: Option<Vec<f64>>, reg_param: f64, tol: f64, store_covariance: bool, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/discriminant/)
+</RustOnly>
+
+<PythonOnly>
 ```python
 QuadraticDiscriminantAnalysis(
     priors: Optional[Any] = None,
@@ -27,6 +41,7 @@ QuadraticDiscriminantAnalysis(
     device: Optional[str] = None,
 )
 ```
+</PythonOnly>
 
 ## Parameters
 
@@ -67,6 +82,7 @@ QuadraticDiscriminantAnalysis(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -89,3 +105,20 @@ qda.save("qda_model.dit")
 loaded = ochreml.load("qda_model.dit", device="cpu")
 assert np.array_equal(qda.predict(X), loaded.predict(X))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::discriminant::QuadraticDiscriminantAnalysis;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `QuadraticDiscriminantAnalysis` via `QuadraticDiscriminantAnalysis::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

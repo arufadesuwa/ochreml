@@ -16,6 +16,7 @@ description: Unsupervised outlier and novelty detection using local density devi
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.neighbors import LocalOutlierFactor
 # also available from:
@@ -30,6 +31,18 @@ LocalOutlierFactor(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::LocalOutlierFactor;
+
+// LocalOutlierFactor constructor signature:
+// LocalOutlierFactor::pub fn new(n_neighbors: usize, contamination: Option<f64>, novelty: bool, metric: String, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+</RustOnly>
 
 ## Parameters
 
@@ -66,6 +79,7 @@ LocalOutlierFactor(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.neighbors import LocalOutlierFactor
@@ -83,3 +97,20 @@ X_test = np.array([[0.05, 0.05], [10.0, 10.0]], dtype=np.float64)
 print("Predictions (1=inlier, -1=outlier):", lof.predict(X_test))
 print("Decision scores:", lof.decision_function(X_test))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::LocalOutlierFactor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `LocalOutlierFactor` via `LocalOutlierFactor::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

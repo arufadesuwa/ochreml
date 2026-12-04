@@ -15,6 +15,7 @@ description: Bayesian Gaussian Process regression with Cholesky factorization, p
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.gaussian_process import GaussianProcessRegressor
 # Also available from top-level: from ochreml import GaussianProcessRegressor
@@ -34,6 +35,18 @@ GaussianProcessRegressor(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::gaussian_process::GaussianProcessRegressor;
+
+// GaussianProcessRegressor constructor signature:
+// GaussianProcessRegressor::pub fn new(kernel: String, length_scale: f64, constant_value: f64, nu: f64, alpha: f64, noise_level: f64, rq_alpha: f64, optimize_hyperparams: bool, n_restarts_optimizer: usize, normalize_y: bool, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/gaussian_process/)
+</RustOnly>
 
 ## Parameters
 
@@ -83,6 +96,7 @@ GaussianProcessRegressor(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.gaussian_process import GaussianProcessRegressor
@@ -107,3 +121,20 @@ print("Predictive std:", y_std)
 print("LML:", gpr.log_marginal_likelihood())
 print("Optimized length_scale_:", gpr.length_scale_)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::gaussian_process::GaussianProcessRegressor;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `GaussianProcessRegressor` via `GaussianProcessRegressor::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

@@ -10,6 +10,20 @@ repository = "https://github.com/arufadesuwa/ochreml"
 documentation = "https://ochreml.takataka.tech/docs/core"
 keywords = ["machine-learning", "deep-learning", "cuda", "wgpu", "tpu"]
 categories = ["science", "algorithms"]
+exclude = [
+    "docs/",
+    "python/",
+    "tests/",
+    "benchmark_charts/",
+    "graphify-out/",
+    "*.ipynb",
+    "*.dit",
+    "uv.lock",
+    ".github/",
+]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lib]
 name = "_ochreml"

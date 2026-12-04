@@ -13,6 +13,7 @@ description: Gaussian Naive Bayes classifier for continuous features with sample
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.naive_bayes import GaussianNB
 # or lazily from top-level:
@@ -24,6 +25,18 @@ GaussianNB(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::naive_bayes::GaussianNB;
+
+// GaussianNB constructor signature:
+// GaussianNB::pub fn new(priors: Option<Vec<f64>>, var_smoothing: f64, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/naive_bayes/)
+</RustOnly>
 
 ## Parameters
 
@@ -63,6 +76,7 @@ GaussianNB(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.naive_bayes import GaussianNB
@@ -79,3 +93,20 @@ clf.partial_fit(X2, y2)
 print("Predictions:", clf.predict(np.array([[-1.5, -1.0], [1.5, 1.2]])))
 print("Probabilities:\n", clf.predict_proba(np.array([[-1.5, -1.0], [1.5, 1.2]])))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::naive_bayes::GaussianNB;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `GaussianNB` via `GaussianNB::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

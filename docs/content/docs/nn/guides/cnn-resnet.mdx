@@ -13,6 +13,7 @@ All vision layers expect standard **NCHW** tensors of shape `(batch, channels, h
 
 Because `Conv2d`, `DepthwiseConv2d`, `BatchNorm2d`, `MaxPool2d`, `AvgPool2d`, `GlobalAvgPool2d`, `Flatten`, and `ResidualBlock` are all built-in Rust `Sequential` layers, you can train an entire CNN zero-GIL with `model.fit()`.
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -49,6 +50,20 @@ losses = cnn.fit(
 # Save full CNN architecture + BatchNorm running stats to .dit
 ochreml.save(cnn, "mini_cnn.dit")
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::sequential::Sequential;
+use ochreml::nn::cnn::{Conv2d, BatchNorm2d};
+use ochreml::nn::layers::ReLU;
+
+// Sequential constructor signature:
+// Sequential::pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/sequential/)
+</RustOnly>
 
 ---
 
@@ -56,6 +71,7 @@ ochreml.save(cnn, "mini_cnn.dit")
 
 `nn.ResidualBlock(in_channels, out_channels, stride=1)` implements a ResNet-style basic residual block (`Conv3x3 -> BN -> ReLU -> Conv3x3 -> BN + shortcut -> ReLU`) executed natively in Rust. When `stride > 1` or `in_channels != out_channels`, it automatically creates a `1x1` projection shortcut.
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -85,6 +101,7 @@ net = MiniResNet(in_channels=3, num_classes=10)
 x = nn.Tensor.randn([8, 3, 16, 16])
 logits = net(x)  # shape: (8, 10)
 ```
+</PythonOnly>
 
 ---
 
@@ -92,6 +109,7 @@ logits = net(x)  # shape: (8, 10)
 
 For lightweight MobileNet-style blocks, `nn.DepthwiseConv2d` executes directly without `im2col` matrix expansion overhead. Pair it with a `1x1` pointwise `nn.Conv2d`:
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -116,6 +134,19 @@ class DepthwiseSeparableBlock(nn.Module):
         h = self.act(self.bn1(self.dw(x)))
         return self.act(self.bn2(self.pw(h)))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::sequential::Sequential;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `Sequential` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>
 
 ---
 

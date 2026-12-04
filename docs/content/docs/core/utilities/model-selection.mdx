@@ -24,6 +24,7 @@ description: Rust-backed dataset splitters, cross-validation scoring, and hyperp
 
 Splits one or more aligned inputs (`np.ndarray`, `list`, `tuple`, Pandas `DataFrame`/`Series`, or Polars `DataFrame`/`Series`) using Rust index generation.
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import train_test_split
 
@@ -37,6 +38,21 @@ X_train, X_test, y_train, y_test = train_test_split(
     stratify=y,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::logistic_regression::LogisticRegression;
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::ridge::Ridge;
+use ochreml::forest::RandomForestClassifier;
+
+// LogisticRegression constructor signature:
+// LogisticRegression::pub fn new(c: f64, fit_intercept: bool, max_iter: usize, tol: f64, class_weight_mode: Option<String>, class_weight_map: Option<Vec<(f64, f64)
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/logistic_regression/)
+</RustOnly>
 
 ### Parameters
 
@@ -57,6 +73,7 @@ Every CV splitter implements `split(X, y=None, groups=None)` yielding `(train_id
 
 ### `KFold`
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import KFold
 
@@ -64,11 +81,13 @@ kf = KFold(n_splits=5, shuffle=False, random_state=None)
 for train_idx, test_idx in kf.split(X):
     ...
 ```
+</PythonOnly>
 
 - Setting `random_state` when `shuffle=False` raises `ValueError`.
 
 ### `StratifiedKFold`
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import StratifiedKFold
 
@@ -76,11 +95,13 @@ skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
 for train_idx, test_idx in skf.split(X, y):
     ...
 ```
+</PythonOnly>
 
 - Requires non-`None` `y` in `split(X, y, groups=None)`.
 
 ### `GroupKFold`
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import GroupKFold
 
@@ -88,11 +109,13 @@ gkf = GroupKFold(n_splits=5)
 for train_idx, test_idx in gkf.split(X, y, groups=group_ids):
     ...
 ```
+</PythonOnly>
 
 - Requires non-`None` `groups` in `split(X, y=None, groups=...)`.
 
 ### `TimeSeriesSplit`
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import TimeSeriesSplit
 
@@ -105,6 +128,7 @@ tscv = TimeSeriesSplit(
 for train_idx, test_idx in tscv.split(X):
     ...
 ```
+</PythonOnly>
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -119,6 +143,7 @@ for train_idx, test_idx in tscv.split(X):
 
 Clones `estimator` on each fold, fits on training indices, and returns a 1D `float64` NumPy array of validation scores of length `n_splits`.
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import cross_val_score
 from ochreml.linear_model import LogisticRegression
@@ -132,6 +157,7 @@ scores = cross_val_score(
     cv=5,
 )
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -150,6 +176,7 @@ scores = cross_val_score(
 
 Exhaustively evaluates every parameter combination in `param_grid` via cross-validation, supports `step__param` nested parameter routing for `Pipeline`, and optionally refits `best_estimator_` on the full dataset.
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import GridSearchCV
 from ochreml.pipeline import Pipeline
@@ -170,6 +197,7 @@ search.fit(X, y)
 print(search.best_params_, search.best_score_)
 y_pred = search.predict(X_test)
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -194,6 +222,7 @@ y_pred = search.predict(X_test)
 
 Samples `n_iter` parameter configurations from `param_distributions`, supporting both discrete sequences and distribution objects implementing `.rvs(random_state=...)`.
 
+<PythonOnly>
 ```python
 from ochreml.model_selection import RandomizedSearchCV
 from ochreml.ensemble import RandomForestClassifier
@@ -214,5 +243,22 @@ search = RandomizedSearchCV(
 )
 search.fit(X, y)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::logistic_regression::LogisticRegression;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `LogisticRegression` via `LogisticRegression::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 - Shares the same methods, `cv_results_` structure, and fitted attributes as `GridSearchCV`.

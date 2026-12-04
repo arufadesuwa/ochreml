@@ -13,6 +13,7 @@ description: Graph Laplacian spectral clustering with RBF or nearest-neighbors a
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 from ochreml.cluster import SpectralClustering
 # also available from:
@@ -29,6 +30,18 @@ SpectralClustering(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::SpectralClustering;
+
+// SpectralClustering constructor signature:
+// SpectralClustering::pub fn new(n_clusters: usize, affinity: String, gamma: f64, n_neighbors: usize, n_init: usize, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+</RustOnly>
 
 ## Parameters
 
@@ -63,6 +76,7 @@ SpectralClustering(
 
 ## Example
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.cluster import SpectralClustering
@@ -78,3 +92,20 @@ labels = sc.fit_predict(X)
 print("Labels:", labels)
 print("Affinity matrix shape:", sc.affinity_matrix_.shape)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::cluster_advanced::SpectralClustering;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `SpectralClustering` via `SpectralClustering::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

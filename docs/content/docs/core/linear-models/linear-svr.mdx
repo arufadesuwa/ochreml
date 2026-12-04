@@ -26,6 +26,7 @@ When `dual="auto"`, OchreML selects `dual=True` for `loss="epsilon_insensitive"`
 
 ## Import & Constructor
 
+<PythonOnly>
 ```python
 from ochreml.svm import LinearSVR
 # or top-level lazy import:
@@ -45,6 +46,18 @@ reg = LinearSVR(
     device: str | None = None,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::linear_svm::LinearSVR;
+
+// LinearSVR constructor signature:
+// LinearSVR::pub fn new(epsilon: f64, tol: f64, c: f64, loss: String, fit_intercept: bool, intercept_scaling: f64, dual: bool, max_iter: usize, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/linear_svm/)
+</RustOnly>
 
 ## Parameters
 
@@ -84,6 +97,7 @@ All constructor parameters are keyword-only.
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import numpy as np
 import ochreml
@@ -111,3 +125,20 @@ reg.save("linear_svr.dit")
 loaded = ochreml.load("linear_svr.dit", device="cpu")
 assert np.allclose(preds, loaded.predict(X[:5]))
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::linear_svm::LinearSVR;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Call `LinearSVR::new(...)`, then `.fit(...)` and `.predict(...)`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>

@@ -25,6 +25,7 @@ This reference covers non-linear distribution transforms, discretization, custom
 
 Applies a parametric, monotonic feature-wise power transform to stabilize variance and reduce skewness. Uses Brent optimization in Rust to estimate `lambdas_` via maximum likelihood.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import PowerTransformer, power_transform
 
@@ -40,6 +41,19 @@ X_orig = pt.inverse_transform(X_gauss)
 # Stateless helper
 X_gauss_once = power_transform(X, method="yeo-johnson", standardize=True, copy=True, device=None)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::layers::Linear;
+use ochreml::preprocessing::transforms::{PowerTransformer, QuantileTransformer, KBinsDiscretizer};
+
+// Linear constructor signature:
+// Linear::pub fn new(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/layers/)
+</RustOnly>
 
 ### Parameters & Attributes
 
@@ -59,6 +73,7 @@ X_gauss_once = power_transform(X, method="yeo-johnson", standardize=True, copy=T
 
 Maps each feature non-linearly to a uniform `[0, 1]` or standard normal distribution using empirical quantiles. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import QuantileTransformer, quantile_transform
 
@@ -76,6 +91,7 @@ X_q = qt.fit_transform(X)
 # Stateless helper
 X_q_once = quantile_transform(X, axis=0, n_quantiles=1000, output_distribution="uniform")
 ```
+</PythonOnly>
 
 ### Parameters & Attributes
 
@@ -98,6 +114,7 @@ X_q_once = quantile_transform(X, axis=0, n_quantiles=1000, output_distribution="
 
 Wraps any Python callable (and optional inverse callable) into a pipeline-compatible transformer with `.dit` persistence (tag `35`).
 
+<PythonOnly>
 ```python
 import numpy as np
 from ochreml.preprocessing import FunctionTransformer
@@ -115,6 +132,7 @@ log_tf = FunctionTransformer(
 X_log = log_tf.fit_transform(X)
 X_back = log_tf.inverse_transform(X_log)
 ```
+</PythonOnly>
 
 ### Parameters
 
@@ -135,6 +153,7 @@ X_back = log_tf.inverse_transform(X_log)
 
 Discretizes continuous features into `n_bins` intervals using uniform width, equal-frequency quantiles, or 1D k-means clustering.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import KBinsDiscretizer
 
@@ -150,6 +169,7 @@ kb = KBinsDiscretizer(
 )
 X_binned = kb.fit_transform(X)
 ```
+</PythonOnly>
 
 ### Parameters & Attributes
 
@@ -173,6 +193,7 @@ X_binned = kb.fit_transform(X)
 
 Maps values strictly greater than `threshold` to `1.0` and values less than or equal to `threshold` to `0.0`. All constructor parameters are keyword-only.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import Binarizer, binarize
 
@@ -182,6 +203,7 @@ X_bin = b.fit_transform(X)
 # Stateless helper
 X_bin_once = binarize(X, threshold=0.5, copy=True, device=None)
 ```
+</PythonOnly>
 
 - **Parameters:** `threshold: float = 0.0`, `copy: bool = True`, `device: str | None = None`
 - **Methods:** `fit(X, y=None)`, `transform(X)`, `fit_transform(X, y=None)`, `get_feature_names_out(input_features=None)`
@@ -193,6 +215,7 @@ X_bin_once = binarize(X, threshold=0.5, copy=True, device=None)
 
 Generates all polynomial combinations of input features with degree less than or equal to `degree` (or within `(min_degree, max_degree)`).
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import PolynomialFeatures, add_dummy_feature
 
@@ -209,6 +232,7 @@ print(poly.get_feature_names_out(["a", "b"]))
 # Helper to prepend a constant column (default 1.0)
 X_aug = add_dummy_feature(X, value=1.0)
 ```
+</PythonOnly>
 
 ### Parameters & Attributes
 
@@ -229,6 +253,7 @@ X_aug = add_dummy_feature(X, value=1.0)
 
 Generates univariate B-spline basis functions for each input feature, enabling smooth non-linear modeling with linear estimators.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import SplineTransformer
 
@@ -244,6 +269,7 @@ sp = SplineTransformer(
 )
 X_sp = sp.fit_transform(X)
 ```
+</PythonOnly>
 
 ### Parameters & Attributes
 
@@ -267,6 +293,7 @@ X_sp = sp.fit_transform(X)
 
 Centers a precomputed kernel matrix `K` in reproducing kernel Hilbert space without explicitly computing the feature map.
 
+<PythonOnly>
 ```python
 from ochreml.preprocessing import KernelCenterer
 
@@ -274,6 +301,7 @@ kc = KernelCenterer(device=None)
 K_centered = kc.fit_transform(K_train)
 K_test_centered = kc.transform(K_test)
 ```
+</PythonOnly>
 
 - **Parameters:** `device: str | None = None`
 - **Methods:** `fit(K, y=None)`, `transform(K, copy=True)`, `fit_transform(K, y=None)`
@@ -285,6 +313,7 @@ K_test_centered = kc.transform(K_test)
 
 Located in `ochreml.kernel_approximation` (and lazily importable from `ochreml`), `RBFSampler` approximates an RBF kernel `exp(-gamma * ||x - y||^2)` via Monte Carlo Random Fourier Features so linear models can learn non-linear decision boundaries in `O(n * n_components)` time.
 
+<PythonOnly>
 ```python
 from ochreml.kernel_approximation import RBFSampler
 
@@ -296,6 +325,23 @@ rbf = RBFSampler(
 )
 X_rff = rbf.fit_transform(X)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::layers::Linear;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _device = parse_device("auto")?;
+    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
+    // Construct `Linear` via `Linear::new(...)` and pass `&Matrix`
+    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    Ok(())
+}
+```
+</RustOnly>
 
 ### Parameters & Attributes
 

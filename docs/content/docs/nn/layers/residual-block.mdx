@@ -7,6 +7,7 @@ description: ResNet-style basic residual block executed natively in Rust with au
 
 ## Import & Signature
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -19,6 +20,19 @@ block = nn.ResidualBlock(
     seed=42,
 )
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::ResidualBlock;
+use ochreml::nn::tensor::Tensor;
+
+// ResidualBlock constructor signature:
+// ResidualBlock::pub fn new(in_channels: usize, out_channels: usize, stride: (usize, usize)
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/cnn/)
+</RustOnly>
 
 ## Parameters
 
@@ -33,6 +47,7 @@ block = nn.ResidualBlock(
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -42,3 +57,16 @@ res2 = nn.ResidualBlock(16, 32, stride=2)  # downsamples spatial dims by 2x
 x = nn.Tensor.randn([4, 16, 16, 16])
 out = res2(res1(x))  # shape: (4, 32, 8, 8)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::cnn::ResidualBlock;
+use ochreml::nn::tensor::Tensor;
+
+// Instantiate `ResidualBlock` in Rust and run forward/training passes on `Tensor`.
+// See exact constructor arguments and trait methods on docs.rs/ochreml.
+let x = Tensor::zeros(vec![4, 16]);
+println!("Input tensor shape: {:?}", x.shape());
+```
+</RustOnly>

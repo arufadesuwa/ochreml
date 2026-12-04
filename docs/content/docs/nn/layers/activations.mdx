@@ -17,6 +17,7 @@ description: Stateless activation modules ReLU, Sigmoid, Tanh, GELU, and SiLU ba
 
 ## Usage Example
 
+<PythonOnly>
 ```python
 import ochreml.nn as nn
 
@@ -32,3 +33,15 @@ model = nn.Sequential(
 x = nn.Tensor.randn([4, 32])
 probs = model(x)  # shape: (4, 1), values in (0, 1)
 ```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::nn::layers::{ReLU, Sigmoid, Tanh, GELU};
+
+// ReLU constructor signature:
+// ReLU::pub fn new(p: f32, seed: u64) -> OchreResult<Self>
+```
+
+Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/layers/)
+</RustOnly>
