@@ -784,14 +784,57 @@ def _predict_model(model: Any, X: List[List[float]]) -> List[float]:
     return _to_flat_floats(raw)
 
 
+def _resource_stats(wall_start: float, cpu_start: float) -> Dict[str, Optional[float]]:
+    """Collect wall time, process CPU time, and peak RSS (MB) using stdlib only."""
+    wall_sec = round(time.perf_counter() - wall_start, 4)
+    cpu_sec = round(time.process_time() - cpu_start, 4)
+    peak_rss_mb: Optional[float] = None
+    try:
+        import resource
+        import sys
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # Linux reports KiB, macOS reports bytes
+        peak_rss_mb = round(rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0, 2)
+    except Exception:
+        peak_rss_mb = None
+    return {
+        "total_time_sec": wall_sec,
+        "cpu_time_sec": cpu_sec,
+        "peak_rss_mb": peak_rss_mb,
+    }
+
+
+def _read_selected_columns(path: Path, columns: List[str]) -> List[List[Any]]:
+    """Read specific raw columns from CSV/Parquet in row order for prediction output."""
+    if not columns:
+        return []
+    if _detect_format(path) == "parquet":
+        all_cols, rows_iter = _read_parquet_rows(path)
+    else:
+        all_cols, rows_iter = _iter_csv_dicts(path)
+    missing = [c for c in columns if c not in all_cols]
+    if missing:
+        raise ValueError(f"Requested include_columns not found in dataset: {missing} ( >_< )")
+    return [[row.get(c, "") for c in columns] for row in rows_iter]
+
+
 def op_predict(
     model_path: str,
     data_path: str,
     out_path: Optional[str] = None,
     target: Optional[str] = None,
+    id_column: Optional[str] = None,
+    include_columns: Optional[List[str]] = None,
+    pred_col: str = "prediction",
+    as_int: bool = False,
 ) -> Dict[str, Any]:
     """Run predictions from a '.dit' model on a dataset and optionally write CSV/JSON (＾▽＾)."""
+    wall_t0 = time.perf_counter()
+    cpu_t0 = time.process_time()
+
     model_str = ochreml._validate_dit_path(model_path)
+    t_load0 = time.perf_counter()
     model = ochreml.load(model_str)
 
     # Ignore target column if present in the input file
@@ -806,31 +849,60 @@ def op_predict(
                 drop_target = None
 
     _, X, _, _ = _load_tabular(data_path, target=drop_target)
+    load_time_sec = round(time.perf_counter() - t_load0, 4)
+
+    t_pred0 = time.perf_counter()
     preds = _predict_model(model, X)
+    predict_time_sec = round(time.perf_counter() - t_pred0, 4)
+
+    formatted_preds: List[Any] = [int(round(v)) for v in preds] if as_int else list(preds)
+
+    extra_cols: List[str] = []
+    if id_column is not None:
+        extra_cols.append(id_column)
+    if include_columns:
+        for c in include_columns:
+            if c not in extra_cols:
+                extra_cols.append(c)
 
     written_path: Optional[str] = None
     if out_path is not None:
         out_p = Path(out_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
+        extra_rows = _read_selected_columns(p, extra_cols) if extra_cols else []
         if out_p.suffix.lower() == ".json":
-            out_p.write_text(json.dumps({"predictions": preds}, indent=2), encoding="utf-8")
+            payload: Dict[str, Any] = {pred_col: formatted_preds}
+            if extra_cols:
+                payload["records"] = [
+                    {**dict(zip(extra_cols, extra_rows[i])), pred_col: formatted_preds[i]}
+                    for i in range(len(formatted_preds))
+                ]
+            out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         else:
             with open(out_p, "w", encoding="utf-8", newline="") as f:
                 writer = csv.writer(f)
-                writer.writerow(["prediction"])
-                for val in preds:
-                    writer.writerow([val])
+                writer.writerow([*extra_cols, pred_col])
+                for i, val in enumerate(formatted_preds):
+                    prefix = extra_rows[i] if extra_rows else []
+                    writer.writerow([*prefix, val])
         written_path = str(out_p)
 
+    stats = _resource_stats(wall_t0, cpu_t0)
     result: Dict[str, Any] = {
         "model_path": model_str,
         "model_type": type(model).__name__,
-        "n_samples": len(preds),
+        "n_samples": len(formatted_preds),
         "out_path": written_path,
-        "predictions_preview": preds[:20],
+        "pred_col": pred_col,
+        "include_columns": extra_cols,
+        "load_time_sec": load_time_sec,
+        "predict_time_sec": predict_time_sec,
+        "total_time_sec": stats["total_time_sec"],
+        "resources": stats,
+        "predictions_preview": formatted_preds[:20],
     }
-    if out_path is None and len(preds) <= 500:
-        result["predictions"] = preds
+    if out_path is None and len(formatted_preds) <= 500:
+        result["predictions"] = formatted_preds
     return result
 
 
@@ -900,6 +972,8 @@ def op_compare(
     out_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Lightweight AutoML: compare top OchreML estimators with CV and optionally save winner (*≧ω≦*)."""
+    wall_t0 = time.perf_counter()
+    cpu_t0 = time.process_time()
     if out_path is not None:
         ochreml._validate_dit_path(out_path)
     if cv < 2:
@@ -999,6 +1073,7 @@ def op_compare(
         ochreml.save(winner, out_path)
         saved_path = out_path
 
+    stats = _resource_stats(wall_t0, cpu_t0)
     return {
         "task": resolved_task,
         "metric": metric_name,
@@ -1009,6 +1084,8 @@ def op_compare(
         "best_model": best_model_name,
         "best_score": best_score,
         "out_path": saved_path,
+        "total_time_sec": stats["total_time_sec"],
+        "resources": stats,
         "leaderboard": leaderboard,
     }
 

@@ -162,21 +162,46 @@ fn probe_tpus() -> (bool, Option<String>) {
     (false, None)
 }
 
+fn is_cuda_native_ready() -> bool {
+    #[cfg(feature = "cuda-dynamic")]
+    {
+        crate::backends::cuda::is_available()
+    }
+    #[cfg(not(feature = "cuda-dynamic"))]
+    {
+        false
+    }
+}
+
+fn is_wgpu_native_ready() -> bool {
+    #[cfg(feature = "wgpu-backend")]
+    {
+        crate::backends::wgpu_gpu::is_available()
+    }
+    #[cfg(not(feature = "wgpu-backend"))]
+    {
+        false
+    }
+}
+
 // Parse user-specified device string or resolve 'auto' to the highest performance available device
 pub fn parse_device(device_str: Option<&str>) -> OchreResult<DeviceType> {
     let caps = SystemCapabilities::probe();
+    let cuda_ready = is_cuda_native_ready();
     let dev = device_str.unwrap_or("auto").trim().to_lowercase();
 
     match dev.as_str() {
         "auto" => {
-            // Auto prioritization: TPU -> Multi-GPU -> Single GPU -> CPU (*≧ω≦*)
+            // Auto prioritization: TPU -> Multi-GPU CUDA -> Single CUDA -> wgpu -> CPU (*≧ω≦*)
             if caps.tpu_detected {
                 Ok(DeviceType::Tpu(0))
-            } else if caps.gpu_count >= 2 {
+            } else if cuda_ready && caps.gpu_count >= 2 {
                 let ids: Vec<usize> = (0..caps.gpu_count).collect();
                 Ok(DeviceType::MultiGpu(ids))
-            } else if caps.gpu_count == 1 {
+            } else if cuda_ready && caps.gpu_count == 1 {
                 Ok(DeviceType::Gpu(0))
+            } else if is_wgpu_native_ready() {
+                Ok(DeviceType::Wgpu)
             } else {
                 Ok(DeviceType::Cpu)
             }
@@ -298,7 +323,7 @@ pub fn get_available_devices_list() -> Vec<String> {
     let caps = SystemCapabilities::probe();
     let mut list = vec!["cpu".to_string()];
 
-    if caps.gpu_count > 0 {
+    if is_cuda_native_ready() && caps.gpu_count > 0 {
         for i in 0..caps.gpu_count {
             list.push(format!("cuda:{}", i));
         }
@@ -311,8 +336,7 @@ pub fn get_available_devices_list() -> Vec<String> {
         list.push("tpu:0".to_string());
     }
 
-    #[cfg(feature = "wgpu-backend")]
-    if crate::backends::wgpu_gpu::is_available() {
+    if is_wgpu_native_ready() {
         list.push("wgpu".to_string());
     }
 
@@ -427,7 +451,11 @@ mod tests {
         // On machines without GPU/TPU, auto defaults cleanly to CPU
         assert!(matches!(
             dev,
-            DeviceType::Cpu | DeviceType::Gpu(_) | DeviceType::MultiGpu(_) | DeviceType::Tpu(_)
+            DeviceType::Cpu
+                | DeviceType::Gpu(_)
+                | DeviceType::MultiGpu(_)
+                | DeviceType::Wgpu
+                | DeviceType::Tpu(_)
         ));
     }
 

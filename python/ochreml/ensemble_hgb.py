@@ -17,7 +17,14 @@ from ._ochreml import (
     HistGradientBoostingClassifier as _RustHistGradientBoostingClassifier,
     HistGradientBoostingRegressor as _RustHistGradientBoostingRegressor,
 )
-from ._preproc_utils import bytes_to_f64_2d, validate_dit_path
+from ._preproc_utils import (
+    bytes_to_f64_1d,
+    bytes_to_f64_2d,
+    get_numpy,
+    to_f64_1d_buffer,
+    to_f64_2d_buffer,
+    validate_dit_path,
+)
 from ._utils import process_features, process_sample_weight, process_target
 
 
@@ -33,14 +40,14 @@ def _prep_x(X: Any) -> Any:
     is_buf, X_data = process_features(X)
     if is_buf:
         return X_data
-    return np.asarray(X_data, dtype=np.float64)
+    return to_f64_2d_buffer(X_data)
 
 
 def _prep_y(y: Any) -> Any:
     is_buf, y_data = process_target(y)
     if is_buf:
         return y_data
-    return np.asarray(y_data, dtype=np.float64)
+    return to_f64_1d_buffer(y_data)
 
 
 def _prep_sw(sample_weight: Optional[Any]) -> Optional[Any]:
@@ -49,7 +56,7 @@ def _prep_sw(sample_weight: Optional[Any]) -> Optional[Any]:
     is_buf, sw_data = process_sample_weight(sample_weight)
     if is_buf:
         return sw_data
-    return np.asarray(sw_data, dtype=np.float64)
+    return to_f64_1d_buffer(sw_data)
 
 
 class _BaseHgbMixin:
@@ -274,7 +281,7 @@ class HistGradientBoostingRegressor(_BaseHgbMixin):
             Predicted values.
         """
         raw = self._model.predict_buffer(_prep_x(X))
-        return np.frombuffer(raw, dtype=np.float64).copy()
+        return bytes_to_f64_1d(raw)
 
     def score(self, X: Any, y: Any) -> float:
         """
@@ -412,7 +419,7 @@ class HistGradientBoostingClassifier(_BaseHgbMixin):
             Predicted class labels.
         """
         raw = self._model.predict_buffer(_prep_x(X))
-        return np.frombuffer(raw, dtype=np.float64).copy()
+        return bytes_to_f64_1d(raw)
 
     def predict_proba(self, X: Any) -> Any:
         """
@@ -471,7 +478,8 @@ class HistGradientBoostingClassifier(_BaseHgbMixin):
 
     @property
     def classes_(self) -> Any:
-        return np.asarray(self._model.classes_, dtype=np.float64)
+        _np = get_numpy()
+        return _np.asarray(self._model.classes_, dtype=np.float64) if _np is not None else list(self._model.classes_)
 
     def __repr__(self) -> str:
         return (

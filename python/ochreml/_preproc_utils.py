@@ -2,14 +2,49 @@
 # Zero-copy PyBytes -> NumPy / SciPy CSR reconstruction and .dit envelope helpers.
 
 from typing import Any, Optional, Tuple
+import array
 import pickle
 
-try:
-    import numpy as _np
-except ImportError:
-    _np = None
-
 _DIT_MAGIC = b"DIT\x01"
+
+
+def get_numpy() -> Optional[Any]:
+    """Dynamically import numpy if available (never permanently caches None)."""
+    try:
+        import numpy as np
+
+        return np
+    except ImportError:
+        return None
+
+
+def to_f64_2d_buffer(data: Any) -> Any:
+    """Convert a 2D sequence to a contiguous f64 2D buffer (NumPy if installed, else stdlib memoryview)."""
+    np = get_numpy()
+    if np is not None:
+        return np.asarray(data, dtype=np.float64)
+    rows = len(data)
+    cols = len(data[0]) if rows > 0 else 0
+    flat = array.array("d", (float(v) for row in data for v in row))
+    return memoryview(flat).cast("B").cast("d", shape=[rows, cols])
+
+
+def to_f64_1d_buffer(data: Any) -> Any:
+    """Convert a 1D sequence to a contiguous f64 1D buffer (NumPy if installed, else stdlib array)."""
+    np = get_numpy()
+    if np is not None:
+        return np.asarray(data, dtype=np.float64)
+    return array.array("d", (float(v) for v in data))
+
+
+def bytes_to_f64_1d(raw: bytes) -> Any:
+    """Convert raw f64 bytes to a 1D NumPy array (or list[float] when NumPy is absent)."""
+    np = get_numpy()
+    if np is not None:
+        return np.frombuffer(raw, dtype=np.float64).copy()
+    arr = array.array("d")
+    arr.frombytes(raw)
+    return list(arr)
 
 
 def validate_dit_path(path: str) -> str:
@@ -22,24 +57,33 @@ def validate_dit_path(path: str) -> str:
 
 
 def bytes_to_f64_2d(rows: int, cols: int, raw: bytes, order: str = "C") -> Any:
-    import numpy as np
-
-    arr = np.frombuffer(raw, dtype=np.float64).reshape((rows, cols)).copy()
-    if order == "F":
-        return np.asfortranarray(arr)
-    return arr
+    np = get_numpy()
+    if np is not None:
+        arr = np.frombuffer(raw, dtype=np.float64).reshape((rows, cols)).copy()
+        if order == "F":
+            return np.asfortranarray(arr)
+        return arr
+    flat = array.array("d")
+    flat.frombytes(raw)
+    return [list(flat[i * cols : (i + 1) * cols]) for i in range(rows)]
 
 
 def bytes_to_i64_1d(raw: bytes) -> Any:
-    import numpy as np
-
-    return np.frombuffer(raw, dtype=np.int64).copy()
+    np = get_numpy()
+    if np is not None:
+        return np.frombuffer(raw, dtype=np.int64).copy()
+    arr = array.array("q")
+    arr.frombytes(raw)
+    return list(arr)
 
 
 def bytes_to_i64_2d(rows: int, cols: int, raw: bytes) -> Any:
-    import numpy as np
-
-    return np.frombuffer(raw, dtype=np.int64).reshape((rows, cols)).copy()
+    np = get_numpy()
+    if np is not None:
+        return np.frombuffer(raw, dtype=np.int64).reshape((rows, cols)).copy()
+    flat = array.array("q")
+    flat.frombytes(raw)
+    return [list(flat[i * cols : (i + 1) * cols]) for i in range(rows)]
 
 
 def csr_bytes_to_scipy(

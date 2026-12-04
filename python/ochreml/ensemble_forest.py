@@ -7,6 +7,7 @@ N6 histogram acceleration on CUDA/wgpu and Rayon parallelism on CPU/TPU (*≧ω�
 
 from __future__ import annotations
 
+import math
 from typing import Any, Optional, Union
 
 try:
@@ -21,7 +22,14 @@ from ._ochreml import (
     RandomForestClassifier as _RustRandomForestClassifier,
     RandomForestRegressor as _RustRandomForestRegressor,
 )
-from ._preproc_utils import bytes_to_f64_2d, bytes_to_i64_1d, validate_dit_path
+from ._preproc_utils import (
+    bytes_to_f64_1d as _bytes_to_f64_1d,
+    bytes_to_f64_2d,
+    bytes_to_i64_1d,
+    to_f64_1d_buffer,
+    to_f64_2d_buffer,
+    validate_dit_path,
+)
 from ._utils import process_features, process_sample_weight, process_target
 
 
@@ -37,14 +45,14 @@ def _prep_x(X: Any) -> Any:
     is_buf, X_data = process_features(X)
     if is_buf:
         return X_data
-    return np.asarray(X_data, dtype=np.float64)
+    return to_f64_2d_buffer(X_data)
 
 
 def _prep_y(y: Any) -> Any:
     is_buf, y_data = process_target(y)
     if is_buf:
         return y_data
-    return np.asarray(y_data, dtype=np.float64)
+    return to_f64_1d_buffer(y_data)
 
 
 def _prep_sw(sample_weight: Optional[Any]) -> Optional[Any]:
@@ -53,11 +61,7 @@ def _prep_sw(sample_weight: Optional[Any]) -> Optional[Any]:
     is_buf, sw_data = process_sample_weight(sample_weight)
     if is_buf:
         return sw_data
-    return np.asarray(sw_data, dtype=np.float64)
-
-
-def _bytes_to_f64_1d(raw: bytes) -> Any:
-    return np.frombuffer(raw, dtype=np.float64).copy()
+    return to_f64_1d_buffer(sw_data)
 
 
 def _normalize_max_features(max_features: Union[str, int, float, None]) -> Optional[str]:
@@ -70,7 +74,7 @@ def _normalize_max_features(max_features: Union[str, int, float, None]) -> Optio
             raise ValueError(f"Integer max_features={max_features} must be >= 1 ( >_< )")
         return str(max_features)
     if isinstance(max_features, float):
-        if not np.isfinite(max_features) or max_features <= 0.0 or max_features > 1.0:
+        if not math.isfinite(max_features) or max_features <= 0.0 or max_features > 1.0:
             raise ValueError(
                 f"Float max_features={max_features} must be in (0.0, 1.0] ( >_< )"
             )
@@ -528,7 +532,7 @@ class IsolationForest(_BaseForestMixin):
                 raise ValueError(f"max_samples={max_samples} must be >= 1 ( >_< )")
             return max_samples
         if isinstance(max_samples, float):
-            if not np.isfinite(max_samples) or max_samples <= 0.0 or max_samples > 1.0:
+            if not math.isfinite(max_samples) or max_samples <= 0.0 or max_samples > 1.0:
                 raise ValueError(
                     f"Float max_samples={max_samples} must be in (0.0, 1.0] ( >_< )"
                 )
@@ -545,7 +549,7 @@ class IsolationForest(_BaseForestMixin):
             raise ValueError("contamination cannot be a bool ( >_< )")
         if isinstance(contamination, (int, float)):
             c = float(contamination)
-            if not np.isfinite(c) or c <= 0.0 or c > 0.5:
+            if not math.isfinite(c) or c <= 0.0 or c > 0.5:
                 raise ValueError(
                     f"contamination={c} must be in (0.0, 0.5] or 'auto' ( >_< )"
                 )
@@ -561,7 +565,7 @@ class IsolationForest(_BaseForestMixin):
                 raise ValueError(f"max_features={max_features} must be >= 1 ( >_< )")
             return 1.0
         if isinstance(max_features, float):
-            if not np.isfinite(max_features) or max_features <= 0.0 or max_features > 1.0:
+            if not math.isfinite(max_features) or max_features <= 0.0 or max_features > 1.0:
                 raise ValueError(
                     f"Float max_features={max_features} must be in (0.0, 1.0] ( >_< )"
                 )

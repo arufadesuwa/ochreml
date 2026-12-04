@@ -86,6 +86,14 @@ _TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 "data_path": {"type": "string", "description": "Path to input dataset"},
                 "out_path": {"type": "string", "description": "Optional output CSV/JSON path"},
                 "target": {"type": "string", "description": "Optional target column to exclude if present"},
+                "id_column": {"type": "string", "description": "Optional ID column from input dataset to include in output CSV/JSON"},
+                "include_columns": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of input columns to carry over to output CSV/JSON",
+                },
+                "pred_col": {"type": "string", "default": "prediction", "description": "Name of the prediction column in output CSV/JSON"},
+                "as_int": {"type": "boolean", "default": False, "description": "Format predictions as integers (useful for classification submissions)"},
             },
             "required": ["model_path", "data_path"],
         },
@@ -227,6 +235,10 @@ class OchreMCPServer:
                 data_path=data_path,
                 out_path=out_path,
                 target=args.get("target"),
+                id_column=args.get("id_column"),
+                include_columns=args.get("include_columns"),
+                pred_col=args.get("pred_col", "prediction"),
+                as_int=bool(args.get("as_int", False)),
             )
 
         if name == "ochreml_eval":

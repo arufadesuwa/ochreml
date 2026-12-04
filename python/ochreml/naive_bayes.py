@@ -18,7 +18,14 @@ from ._ochreml import (
     GaussianNB as _RustGaussianNB,
     MultinomialNB as _RustMultinomialNB,
 )
-from ._preproc_utils import bytes_to_f64_2d, validate_dit_path
+from ._preproc_utils import (
+    bytes_to_f64_1d,
+    bytes_to_f64_2d,
+    get_numpy,
+    to_f64_1d_buffer,
+    to_f64_2d_buffer,
+    validate_dit_path,
+)
 from ._utils import process_features, process_sample_weight, process_target
 
 
@@ -33,14 +40,14 @@ def _resolve_device(device: Optional[str]) -> str:
 def _to_f64_2d(X: Any) -> Any:
     is_buf, X_data = process_features(X)
     if not is_buf:
-        X_data = np.asarray(X_data, dtype=np.float64)
+        X_data = to_f64_2d_buffer(X_data)
     return X_data
 
 
 def _to_f64_1d(y: Any) -> Any:
     is_buf, y_data = process_target(y)
     if not is_buf:
-        y_data = np.asarray(y_data, dtype=np.float64)
+        y_data = to_f64_1d_buffer(y_data)
     return y_data
 
 
@@ -55,7 +62,7 @@ def _to_opt_sample_weight(sample_weight: Optional[Any]) -> Optional[Any]:
     if sw_data is None:
         return None
     if not is_buf:
-        sw_data = np.asarray(sw_data, dtype=np.float64)
+        sw_data = to_f64_1d_buffer(sw_data)
     return sw_data
 
 
@@ -136,7 +143,7 @@ class _BaseNaiveBayes:
         """
         X_data = _to_f64_2d(X)
         raw = self._model.predict_buffer(X_data)
-        return np.frombuffer(raw, dtype=np.float64).copy()
+        return bytes_to_f64_1d(raw)
 
     def score(self, X: Any, y: Any) -> float:
         """
