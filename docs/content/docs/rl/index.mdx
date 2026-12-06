@@ -59,7 +59,7 @@ action = reloaded.predict(obs, deterministic=True)
 use _ochreml::rl::envs::{CartPole, RustEnv};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut env = CartPole::new(1, 42);
+    let mut env = CartPole::new(500, 1, 42)?;
     let obs = env.reset(Some(7));
     let (next_obs, reward, terminated, truncated) = env.step_discrete(1)?;
     println!(

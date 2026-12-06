@@ -78,20 +78,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         4,
         "bernoulli",
         vec![0.15, 0.40, 0.75, 0.30],
-        vec![0.0; 4],
+        None,
         1,
         42,
     )?;
 
     let mut ts = ThompsonSampling::new(4, "bernoulli", 42)?;
-    let mean_reward = ts.fit_env(&mut env, 2_000)?;
+    let total_reward = ts.fit_env(&mut env, 2_000)?;
     let best_arm = ts.predict();
 
     // Binary .dit serialization (TAG 112)
     let bytes = ts.to_bytes();
     let restored = ThompsonSampling::from_bytes(&bytes)?;
     assert_eq!(restored.predict(), best_arm);
-    println!("TAG={} mean_reward={:.3} best_arm={}", TAG_RL_THOMPSON_SAMPLING, mean_reward, best_arm);
+    println!("TAG={} total_reward={:.1} best_arm={}", TAG_RL_THOMPSON_SAMPLING, total_reward, best_arm);
     Ok(())
 }
 ```

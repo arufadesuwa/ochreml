@@ -91,7 +91,7 @@ class _BaseBandit:
         if steps <= 0:
             return 0.0
         if isinstance(env, BanditEnv):
-            return float(self._inner.fit_env(env._inner, steps))
+            return float(self._inner.fit_env(env._inner, steps)) / steps
         total_reward = 0.0
         for _ in range(steps):
             arm = self.select_action()

@@ -67,7 +67,7 @@ print("Deterministic action:", action)
 
 <RustOnly>
 ```rust
-use _ochreml::dit_io::{read_header, DIT_MAGIC};
+use _ochreml::dit_io::{check_magic_and_tag, write_header, DIT_MAGIC};
 use _ochreml::rl::bandits::TAG_RL_EPSILON_GREEDY;
 use _ochreml::rl::tabular::TAG_RL_Q_LEARNING;
 
