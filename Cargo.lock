@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "ochreml"
-version = "0.3.8-alpha.2"
+version = "0.3.8-beta.1"
 dependencies = [
  "bytemuck",
  "libloading",

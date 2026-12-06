@@ -19,7 +19,7 @@ if "TPU_LIBRARY_PATH" not in _os.environ and "PJRT_PLUGIN_LIBRARY_PATH" not in _
     except Exception:
         pass
 
-__version__ = "0.3.8a2"
+__version__ = "0.3.8b1"
 
 _DEFAULT_DEVICE: str = "auto"
 _DIT_MAGIC = b"DIT\x01"
@@ -28,6 +28,7 @@ _DIT_MAGIC = b"DIT\x01"
 _LAZY_SUBMODULES = frozenset(
     {
         "nn",
+        "rl",
         "linear_model",
         "tree",
         "preprocessing",
@@ -300,10 +301,25 @@ _DIT_TAG_REGISTRY: Dict[int, Tuple[str, str, str]] = {
     100: (".nn", "Sequential", "__nn__"),
     101: (".nn", "CausalLM", "__nn__"),
     102: (".nn", "LoRAAdapterState", "__nn__"),
+    110: (".rl", "EpsilonGreedy", "__rl__"),
+    111: (".rl", "UCB1", "__rl__"),
+    112: (".rl", "ThompsonSampling", "__rl__"),
+    113: (".rl", "QLearning", "__rl__"),
+    114: (".rl", "SARSA", "__rl__"),
+    115: (".rl", "ExpectedSARSA", "__rl__"),
+    116: (".rl", "DQN", "__rl__"),
+    117: (".rl", "DoubleDQN", "__rl__"),
+    118: (".rl", "DuelingDQN", "__rl__"),
+    119: (".rl", "REINFORCE", "__rl__"),
+    120: (".rl", "A2C", "__rl__"),
+    121: (".rl", "PPO", "__rl__"),
+    122: (".rl", "SAC", "__rl__"),
+    123: (".rl", "TD3", "__rl__"),
 }
 
 __all__ = [
     "nn",
+    "rl",
     "LinearRegression",
     "Ridge",
     "RidgeClassifier",
@@ -546,7 +562,7 @@ def load(path: str, device: Optional[str] = None) -> Any:
         py_cls = getattr(mod, py_cls_name)
         if mode == "__load__":
             return py_cls.load(path_str, target_dev)
-        if mode == "__nn__":
+        if mode in ("__nn__", "__rl__"):
             return py_cls.from_dit_bytes(data, device=target_dev)
         from . import _ochreml
 

@@ -1,11 +1,15 @@
 // OchreML Reinforcement Learning Module (＾ω＾)
-// Pure-Rust environments, bandits, tabular RL, replay/rollout buffers, and deep RL primitives.
+// Pure-Rust environments, bandits, tabular RL, replay/rollout buffers, deep RL agents, and PyO3 bindings.
 
 pub mod bandits;
 pub mod buffers;
 pub mod envs;
 pub mod networks;
+pub mod offpolicy_ac;
+pub mod policy_gradient;
+pub mod py_bindings;
 pub mod tabular;
+pub mod value_based;
 
 pub use bandits::{TAG_RL_EPSILON_GREEDY, TAG_RL_THOMPSON_SAMPLING, TAG_RL_UCB1};
 pub use tabular::{TAG_RL_EXPECTED_SARSA, TAG_RL_Q_LEARNING, TAG_RL_SARSA};

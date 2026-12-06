@@ -479,6 +479,7 @@ def _extract_model_metadata(model: Any) -> Dict[str, Any]:
     for attr in (
         "n_features_in_",
         "device_",
+        "device",
         "alpha",
         "fit_intercept",
         "max_depth",
@@ -489,6 +490,14 @@ def _extract_model_metadata(model: Any) -> Dict[str, Any]:
         "n_components",
         "kernel",
         "C",
+        "obs_dim",
+        "act_dim",
+        "n_arms",
+        "n_states",
+        "n_actions",
+        "is_discrete",
+        "normalize_obs",
+        "total_steps",
     ):
         if hasattr(model, attr):
             val = getattr(model, attr)
@@ -541,7 +550,9 @@ def op_inspect_dit(path: str) -> Dict[str, Any]:
             mod_path, py_cls_name, _ = entry
             info["model_type"] = py_cls_name
             info["module"] = f"ochreml{mod_path}"
-            if tag >= 100:
+            if 110 <= tag <= 139:
+                info["category"] = "rl"
+            elif 100 <= tag < 110:
                 info["category"] = "nn"
             elif 7 <= tag <= 37:
                 info["category"] = "preprocessing"
@@ -775,7 +786,20 @@ def op_train(
     }
 
 
-def _predict_model(model: Any, X: List[List[float]]) -> List[float]:
+def _predict_model(model: Any, X: List[List[float]]) -> List[Any]:
+    is_rl_model = "ochreml.rl" in type(model).__module__
+    if is_rl_model:
+        raw = model.predict(X, deterministic=True)
+        if hasattr(raw, "tolist"):
+            raw = raw.tolist()
+        if not isinstance(raw, (list, tuple)):
+            return [float(raw)]
+        if raw and isinstance(raw[0], (list, tuple)):
+            if len(raw[0]) == 1:
+                return [float(r[0]) for r in raw]
+            return [[float(v) for v in r] for r in raw]
+        return [float(v) for v in raw]
+
     raw = model.predict(X)
     if hasattr(raw, "tolist"):
         raw = raw.tolist()
@@ -1335,9 +1359,45 @@ def op_catalog() -> Dict[str, Any]:
         ],
     }
 
+    rl_catalog = {
+        "envs": [
+            {"name": "BanditEnv", "params": ["n_arms=4", "reward_type='bernoulli'", "means=None", "stds=None", "num_envs=1", "seed=42"]},
+            {"name": "GridWorld", "params": ["rows=5", "cols=5", "start=0", "goal=None", "obstacles=None", "step_penalty=-0.04", "goal_reward=1.0", "max_steps=100", "num_envs=1", "seed=42"]},
+            {"name": "CartPole", "params": ["max_steps=500", "num_envs=1", "seed=42"]},
+            {"name": "Pendulum", "params": ["max_steps=200", "num_envs=1", "seed=42"]},
+        ],
+        "bandits": [
+            {"name": "EpsilonGreedy", "tag": 110, "params": ["n_arms", "epsilon=0.1", "epsilon_decay=1.0", "min_epsilon=0.01", "seed=42"]},
+            {"name": "UCB1", "tag": 111, "params": ["n_arms", "c=1.41421356"]},
+            {"name": "ThompsonSampling", "tag": 112, "params": ["n_arms", "mode='bernoulli'", "seed=42"]},
+        ],
+        "tabular": [
+            {"name": "QLearning", "tag": 113, "params": ["n_states", "n_actions", "lr=0.1", "gamma=0.99", "epsilon=1.0", "epsilon_decay=0.995", "min_epsilon=0.05", "seed=42"]},
+            {"name": "SARSA", "tag": 114, "params": ["n_states", "n_actions", "lr=0.1", "gamma=0.99", "epsilon=1.0", "epsilon_decay=0.995", "min_epsilon=0.05", "seed=42"]},
+            {"name": "ExpectedSARSA", "tag": 115, "params": ["n_states", "n_actions", "lr=0.1", "gamma=0.99", "epsilon=1.0", "epsilon_decay=0.995", "min_epsilon=0.05", "seed=42"]},
+        ],
+        "buffers": [
+            {"name": "ReplayBuffer", "params": ["capacity", "obs_dim", "act_dim=1", "is_discrete=True", "seed=42"]},
+            {"name": "PrioritizedReplayBuffer", "params": ["capacity", "obs_dim", "act_dim=1", "is_discrete=True", "alpha=0.6", "beta=0.4", "beta_increment=1e-4", "seed=42"]},
+            {"name": "RolloutBuffer", "params": ["capacity", "obs_dim", "act_dim=1", "seed=42"]},
+            {"name": "ObsNormalizer", "params": ["obs_dim", "clip_obs=10.0", "eps=1e-8"]},
+        ],
+        "deep_rl": [
+            {"name": "DQN", "tag": 116, "params": ["obs_dim", "act_dim", "hidden_sizes=(64, 64)", "lr=1e-3", "gamma=0.99", "prioritized=False", "normalize_obs=False", "device=None"]},
+            {"name": "DoubleDQN", "tag": 117, "params": ["obs_dim", "act_dim", "hidden_sizes=(64, 64)", "lr=1e-3", "gamma=0.99", "prioritized=False", "normalize_obs=False", "device=None"]},
+            {"name": "DuelingDQN", "tag": 118, "params": ["obs_dim", "act_dim", "hidden_sizes=(64, 64)", "lr=1e-3", "gamma=0.99", "prioritized=False", "normalize_obs=False", "device=None"]},
+            {"name": "REINFORCE", "tag": 119, "params": ["obs_dim", "act_dim", "is_discrete=True", "hidden_sizes=(64, 64)", "lr=1e-3", "gamma=0.99", "normalize_obs=False", "device=None"]},
+            {"name": "A2C", "tag": 120, "params": ["obs_dim", "act_dim", "is_discrete=True", "hidden_sizes=(64, 64)", "lr=7e-4", "gamma=0.99", "gae_lambda=0.95", "n_steps=32", "normalize_obs=False", "device=None"]},
+            {"name": "PPO", "tag": 121, "params": ["obs_dim", "act_dim", "is_discrete=True", "hidden_sizes=(64, 64)", "lr=3e-4", "gamma=0.99", "gae_lambda=0.95", "clip_range=0.2", "normalize_obs=False", "device=None"]},
+            {"name": "SAC", "tag": 122, "params": ["obs_dim", "act_dim", "action_low=None", "action_high=None", "hidden_sizes=(64, 64)", "lr=3e-4", "gamma=0.99", "tau=0.005", "auto_alpha=True", "normalize_obs=False", "device=None"]},
+            {"name": "TD3", "tag": 123, "params": ["obs_dim", "act_dim", "action_low=None", "action_high=None", "hidden_sizes=(64, 64)", "lr=3e-4", "gamma=0.99", "tau=0.005", "policy_delay=2", "normalize_obs=False", "device=None"]},
+        ],
+    }
+
     return {
         "version": ochreml.__version__,
         "persistence": {"extension": ".dit", "magic": "DIT\\x01"},
         "estimators": estimators,
         "nn": nn_catalog,
+        "rl": rl_catalog,
     }

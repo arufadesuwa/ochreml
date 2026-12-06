@@ -215,7 +215,12 @@ def test_mcp_full_roundtrip_and_guardrails(tmp_path: Path):
 
     # 12-14. resources
     res_uris = {r["uri"] for r in by_id[12]["result"]["resources"]}
-    assert res_uris == {"ochreml://catalog/estimators", "ochreml://catalog/nn"}
+    assert res_uris == {
+        "ochreml://catalog",
+        "ochreml://catalog/estimators",
+        "ochreml://catalog/nn",
+        "ochreml://catalog/rl",
+    }
     est_cat = json.loads(by_id[13]["result"]["contents"][0]["text"])
     assert "linear_model" in est_cat["estimators"]
     nn_cat = json.loads(by_id[14]["result"]["contents"][0]["text"])

@@ -163,6 +163,20 @@ pub const TAG_SELECT_PERCENTILE: u8 = feature_selection::TAG_SELECT_PERCENTILE;
 pub const TAG_NN_SEQUENTIAL: u8 = nn::sequential::TAG_NN_SEQUENTIAL;
 pub const TAG_NN_TRANSFORMER_LM: u8 = nn::transformer::TAG_NN_TRANSFORMER_LM;
 pub const TAG_NN_STATE_DICT: u8 = nn::lora::TAG_NN_STATE_DICT;
+pub const TAG_RL_EPSILON_GREEDY: u8 = rl::TAG_RL_EPSILON_GREEDY;
+pub const TAG_RL_UCB1: u8 = rl::TAG_RL_UCB1;
+pub const TAG_RL_THOMPSON_SAMPLING: u8 = rl::TAG_RL_THOMPSON_SAMPLING;
+pub const TAG_RL_Q_LEARNING: u8 = rl::TAG_RL_Q_LEARNING;
+pub const TAG_RL_SARSA: u8 = rl::TAG_RL_SARSA;
+pub const TAG_RL_EXPECTED_SARSA: u8 = rl::TAG_RL_EXPECTED_SARSA;
+pub const TAG_RL_DQN: u8 = rl::TAG_RL_DQN;
+pub const TAG_RL_DOUBLE_DQN: u8 = rl::TAG_RL_DOUBLE_DQN;
+pub const TAG_RL_DUELING_DQN: u8 = rl::TAG_RL_DUELING_DQN;
+pub const TAG_RL_REINFORCE: u8 = rl::TAG_RL_REINFORCE;
+pub const TAG_RL_A2C: u8 = rl::TAG_RL_A2C;
+pub const TAG_RL_PPO: u8 = rl::TAG_RL_PPO;
+pub const TAG_RL_SAC: u8 = rl::TAG_RL_SAC;
+pub const TAG_RL_TD3: u8 = rl::TAG_RL_TD3;
 
 fn validate_dit_path(path: &str) -> OchreResult<()> {
     if !path.trim().to_lowercase().ends_with(".dit") {
@@ -3651,5 +3665,8 @@ fn _ochreml(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let nn_mod = PyModule::new(m.py(), "nn")?;
     nn::py_bindings::register_nn_submodule(&nn_mod)?;
     m.add_submodule(&nn_mod)?;
+    let rl_mod = PyModule::new(m.py(), "rl")?;
+    rl::py_bindings::register_rl_submodule(&rl_mod)?;
+    m.add_submodule(&rl_mod)?;
     Ok(())
 }

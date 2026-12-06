@@ -142,6 +142,12 @@ _TOOLS_SCHEMA: List[Dict[str, Any]] = [
 
 _RESOURCES_LIST: List[Dict[str, Any]] = [
     {
+        "uri": "ochreml://catalog",
+        "name": "OchreML Full API Catalog",
+        "description": "Complete catalog of OchreML Classical ML estimators, ochreml.nn deep learning modules, and ochreml.rl reinforcement learning agents (TAG 110-123).",
+        "mimeType": "application/json",
+    },
+    {
         "uri": "ochreml://catalog/estimators",
         "name": "OchreML Classical ML Estimators Catalog",
         "description": "Concise catalog of all OchreML Classical ML estimators, categories, and core parameters.",
@@ -151,6 +157,12 @@ _RESOURCES_LIST: List[Dict[str, Any]] = [
         "uri": "ochreml://catalog/nn",
         "name": "OchreML Deep Learning (ochreml.nn) Catalog",
         "description": "Concise catalog of ochreml.nn modules, activations, optimizers, Transformer/LLM, and LoRA APIs.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "ochreml://catalog/rl",
+        "name": "OchreML Reinforcement Learning (ochreml.rl) Catalog",
+        "description": "Concise catalog of ochreml.rl environments, bandits, tabular TD agents, experience buffers, and deep RL agents (DQN/PPO/SAC/TD3).",
         "mimeType": "application/json",
     },
 ]
@@ -335,7 +347,9 @@ class OchreMCPServer:
             if method == "resources/read":
                 uri = params.get("uri")
                 catalog = _ops.op_catalog()
-                if uri == "ochreml://catalog/estimators":
+                if uri == "ochreml://catalog":
+                    payload = catalog
+                elif uri == "ochreml://catalog/estimators":
                     payload = {
                         "version": catalog["version"],
                         "persistence": catalog["persistence"],
@@ -346,6 +360,12 @@ class OchreMCPServer:
                         "version": catalog["version"],
                         "persistence": catalog["persistence"],
                         "nn": catalog["nn"],
+                    }
+                elif uri == "ochreml://catalog/rl":
+                    payload = {
+                        "version": catalog["version"],
+                        "persistence": catalog["persistence"],
+                        "rl": catalog["rl"],
                     }
                 else:
                     return self._err(req_id, -32602, f"Unknown resource URI: {uri!r}")
