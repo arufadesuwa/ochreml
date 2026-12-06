@@ -11,7 +11,7 @@ use crate::backends::tpu::{
     PjrtClientCompileArgs, PjrtClientCreateArgs, PjrtClientDestroyArgs, PjrtDevice, PjrtError,
     PjrtErrorDestroyArgs, PjrtEvent, PjrtEventAwaitArgs, PjrtEventDestroyArgs, PjrtExecuteOptions,
     PjrtLoadedExecutable, PjrtLoadedExecutableExecuteArgs, PjrtPluginInitializeArgs, PjrtProgram,
-    next_pow2_dim,
+    next_pow2_dim, tpu_force_enabled,
 };
 use crate::error::{OchreError, OchreResult};
 use crate::nn::dtype::{bf16_to_f32, f32_to_bf16};
@@ -30,7 +30,74 @@ const PJRT_BUFFER_MEMORY_LAYOUT_TYPE_TILED: c_int = 0;
 
 // Serialized xla::CompileOptionsProto { executable_build_options: { num_replicas: 1, num_partitions: 1 } }
 const COMPILE_OPTIONS_PROTO: [u8; 6] = [0x1A, 0x04, 0x20, 0x01, 0x28, 0x01];
-const MIN_TPU_NN_OPS: usize = 16_777_216;
+
+/// Minimum total multiply-add work (`batch * m * n * k`) for TPU NN batched matmul dispatch
+/// (`134_217_728` = `512^3`, 128 MiMACs). Smaller ops run faster via CPU Rayon BLIS SGEMM
+/// without PJRT StableHLO compilation or host<->TPU H2D/D2H round-trip latency.
+pub const MIN_TPU_NN_MATMUL_OPS: usize = 134_217_728;
+
+/// Minimum matrix dimension (`m`, `n`, `k`) for TPU NN batched matmul dispatch so small
+/// `Conv2d`/`LSTM`/`MultiHeadAttention` projections stay on CPU instead of padding over PJRT.
+pub const MIN_TPU_NN_MATMUL_DIM: usize = 64;
+
+/// Minimum fused per-step multiply-add work (`3 * batch_size * sum_l(d_in * d_out)`) to
+/// dispatch a whole-step `TpuStepGraph` MLP training program to TPU.
+pub const MIN_TPU_NN_STEP_OPS: usize = 67_108_864;
+
+#[inline]
+pub(crate) fn should_dispatch_tpu_nn_matmul_with_override(
+    batch: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    force_tpu: bool,
+) -> bool {
+    if batch == 0 || m == 0 || n == 0 || k == 0 {
+        return false;
+    }
+    if force_tpu {
+        return true;
+    }
+    m >= MIN_TPU_NN_MATMUL_DIM
+        && n >= MIN_TPU_NN_MATMUL_DIM
+        && k >= MIN_TPU_NN_MATMUL_DIM
+        && batch.saturating_mul(m).saturating_mul(n).saturating_mul(k) >= MIN_TPU_NN_MATMUL_OPS
+}
+
+/// Decides whether a batched neural-network matmul `(batch, m, k) * (batch, k, n)` should
+/// dispatch to TPU via PJRT or fall back to CPU Rayon SGEMM.
+#[inline]
+pub fn should_dispatch_tpu_nn_matmul(batch: usize, m: usize, n: usize, k: usize) -> bool {
+    should_dispatch_tpu_nn_matmul_with_override(batch, m, n, k, tpu_force_enabled())
+}
+
+#[inline]
+pub(crate) fn should_dispatch_tpu_mlp_step_with_override(
+    graph: &TpuStepGraph,
+    force_tpu: bool,
+) -> bool {
+    if graph.batch_size == 0 || graph.layer_dims.len() < 2 || graph.layer_dims.contains(&0) {
+        return false;
+    }
+    if force_tpu {
+        return true;
+    }
+    let layer_macs: usize = graph.layer_dims.windows(2).fold(0usize, |acc, w| {
+        acc.saturating_add(w[0].saturating_mul(w[1]))
+    });
+    // Forward + dW + dX = 3x forward MACs per training step.
+    let step_ops = 3usize
+        .saturating_mul(graph.batch_size)
+        .saturating_mul(layer_macs);
+    step_ops >= MIN_TPU_NN_STEP_OPS
+}
+
+/// Decides whether a fused 1-graph `TpuStepGraph` MLP training step is large enough to
+/// amortize PJRT StableHLO execution over CPU Rayon.
+#[inline]
+pub fn should_dispatch_tpu_mlp_step(graph: &TpuStepGraph) -> bool {
+    should_dispatch_tpu_mlp_step_with_override(graph, tpu_force_enabled())
+}
 
 struct SendExecutable(*mut PjrtLoadedExecutable);
 // SAFETY: PJRT loaded executables are thread-safe across execute calls.
@@ -511,12 +578,7 @@ fn tpu_batched_matmul_impl(
     trans_b: bool,
     bf16: bool,
 ) -> Option<OchreResult<Vec<f32>>> {
-    if batch == 0
-        || m == 0
-        || n == 0
-        || k == 0
-        || batch.saturating_mul(m).saturating_mul(n).saturating_mul(k) < MIN_TPU_NN_OPS
-    {
+    if !should_dispatch_tpu_nn_matmul(batch, m, n, k) {
         return None;
     }
     let ctx = get_tpu_nn_ctx()?;
@@ -1941,6 +2003,9 @@ pub fn execute_tpu_mlp_train_step(
     m_biases: &[Vec<f32>],
     v_biases: &[Vec<f32>],
 ) -> Option<OchreResult<TpuStepOutput>> {
+    if !should_dispatch_tpu_mlp_step(graph) {
+        return None;
+    }
     let ctx = get_tpu_nn_ctx()?;
     let device = ctx
         .devices
@@ -2319,5 +2384,90 @@ mod tests {
         let small = vec![1.0f32; 64];
         assert!(tpu_batched_matmul_f32(0, 2, 4, 4, 4, &small, &small, false, false).is_none());
         assert!(tpu_batched_matmul_bf16(0, 2, 4, 4, 4, &small, &small, false, false).is_none());
+    }
+
+    #[test]
+    fn test_tpu_nn_matmul_threshold_decisions() {
+        // Zero dims never dispatch even with force override.
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            0, 512, 512, 512, true
+        ));
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            1, 0, 512, 512, true
+        ));
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            1, 512, 0, 512, true
+        ));
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            1, 512, 512, 0, true
+        ));
+
+        // Small Conv2d, LSTM, MultiHeadAttention, and MLP projections stay on CPU SGEMM.
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            1, 32, 8192, 144, false
+        ));
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            1, 1024, 256, 32, false
+        ));
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            32, 64, 64, 16, false
+        ));
+        assert!(!should_dispatch_tpu_nn_matmul_with_override(
+            1, 256, 256, 256, false
+        ));
+
+        // Large Transformer / Linear / Conv2d workloads dispatch to TPU.
+        assert!(should_dispatch_tpu_nn_matmul_with_override(
+            1, 512, 512, 512, false
+        ));
+        assert!(should_dispatch_tpu_nn_matmul_with_override(
+            32, 512, 512, 64, false
+        ));
+        assert!(should_dispatch_tpu_nn_matmul_with_override(
+            1, 256, 1024, 576, false
+        ));
+
+        // Force override dispatches any valid non-zero shape.
+        assert!(should_dispatch_tpu_nn_matmul_with_override(
+            2, 4, 4, 4, true
+        ));
+    }
+
+    #[test]
+    fn test_tpu_mlp_step_threshold_decisions() {
+        let small_mlp = TpuStepGraph::new(
+            64,
+            vec![32, 64, 2],
+            TpuActivation::Relu,
+            TpuLossKind::CrossEntropy,
+            TpuDType::F32,
+            1e-3,
+            0.9,
+            0.999,
+            1e-8,
+            0.0,
+        )
+        .unwrap();
+        assert!(!should_dispatch_tpu_mlp_step_with_override(
+            &small_mlp, false
+        ));
+        assert!(should_dispatch_tpu_mlp_step_with_override(&small_mlp, true));
+
+        let large_mlp = TpuStepGraph::new(
+            256,
+            vec![784, 512, 256, 10],
+            TpuActivation::Gelu,
+            TpuLossKind::CrossEntropy,
+            TpuDType::BF16,
+            1e-3,
+            0.9,
+            0.999,
+            1e-8,
+            0.01,
+        )
+        .unwrap();
+        assert!(should_dispatch_tpu_mlp_step_with_override(
+            &large_mlp, false
+        ));
     }
 }

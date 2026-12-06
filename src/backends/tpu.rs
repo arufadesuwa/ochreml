@@ -847,16 +847,135 @@ fn destroy_pjrt_buffer(api: &PjrtApiPrefix, buffer: *mut PjrtBuffer) {
     }
 }
 
-const MIN_TPU_DOT_OPS: usize = 64_000_000;
-const MIN_TPU_NE_COLS: usize = 64;
+/// Returns `true` when `OCHREML_TPU_FORCE` is set to `"1"` or `"true"` (case-insensitive),
+/// bypassing minimum size thresholds for explicit TPU hardware testing.
+#[inline]
+pub fn tpu_force_enabled() -> bool {
+    matches!(
+        std::env::var("OCHREML_TPU_FORCE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("True")
+    )
+}
+
+/// Minimum multiply-add operations (`m * k * n`) to amortize PJRT StableHLO
+/// compilation and host<->TPU H2D/D2H transfer latency for `f64` dense matmuls
+/// (`134_217_728` = `512^3`, 128 MiMACs).
+pub const MIN_TPU_MATMUL_OPS: usize = 134_217_728;
+
+/// Minimum matrix dimension along `m`, `k`, and `n` for TPU `f64` dense matmul dispatch.
+/// Narrow or low-arithmetic-intensity matmuls (e.g. `matvec`, small-feature `pairwise_l2_sq`
+/// in `KNeighbors*`/`SVC`/`MDS`) are transfer-bound over PJRT and faster in FP64 CPU Rayon.
+pub const MIN_TPU_MATMUL_DIM: usize = 64;
+
+/// Minimum normal-equation multiply-add work (`rows * cols * cols` or `rows * cols * targets`)
+/// required to dispatch `(X^T X, X^T y)` to TPU instead of FP64 CPU Rayon.
+pub const MIN_TPU_NORMAL_EQ_OPS: usize = 134_217_728;
+
+/// Minimum sample count (`rows`) for TPU normal-equation dispatch.
+pub const MIN_TPU_NORMAL_EQ_ROWS: usize = 64;
+
+/// Minimum feature count (`cols`) for TPU normal-equation dispatch.
+pub const MIN_TPU_NORMAL_EQ_COLS: usize = 64;
+
+/// Minimum element count (`rows * cols`) for standalone TPU unary/elementwise StableHLO
+/// programs (`execute_tpu_unary_program`). Elementwise ops are memory-bandwidth-bound, so
+/// small/medium kernel and activation matrices (`SVC`, `KernelRidge`, `OneClassSVM`, `MLP*`)
+/// stay on FP64 CPU Rayon with zero PJRT compile/transfer overhead.
+pub const MIN_TPU_UNARY_ELEMENTS: usize = 16_777_216;
+
+#[inline]
+pub(crate) fn should_dispatch_tpu_matmul_with_override(
+    m: usize,
+    k: usize,
+    n: usize,
+    force_tpu: bool,
+) -> bool {
+    if m == 0 || k == 0 || n == 0 {
+        return false;
+    }
+    if force_tpu {
+        return true;
+    }
+    m >= MIN_TPU_MATMUL_DIM
+        && k >= MIN_TPU_MATMUL_DIM
+        && n >= MIN_TPU_MATMUL_DIM
+        && m.saturating_mul(k).saturating_mul(n) >= MIN_TPU_MATMUL_OPS
+}
+
+/// Decides whether an `(m x k) * (k x n)` dense matrix multiplication should dispatch to TPU
+/// or fall back to CPU Rayon to avoid PJRT compilation and H2D/D2H transfer overhead.
+#[inline]
+pub fn should_dispatch_tpu_matmul(m: usize, k: usize, n: usize) -> bool {
+    should_dispatch_tpu_matmul_with_override(m, k, n, tpu_force_enabled())
+}
+
+#[inline]
+pub(crate) fn should_dispatch_tpu_normal_eq_with_override(
+    rows: usize,
+    cols: usize,
+    targets: usize,
+    force_tpu: bool,
+) -> bool {
+    if rows == 0 || cols == 0 || targets == 0 {
+        return false;
+    }
+    if force_tpu {
+        return true;
+    }
+    if rows < MIN_TPU_NORMAL_EQ_ROWS || cols < MIN_TPU_NORMAL_EQ_COLS {
+        return false;
+    }
+    let xtx_ops = rows.saturating_mul(cols).saturating_mul(cols);
+    let xty_large = targets >= MIN_TPU_MATMUL_DIM
+        && rows.saturating_mul(cols).saturating_mul(targets) >= MIN_TPU_NORMAL_EQ_OPS;
+    xtx_ops >= MIN_TPU_NORMAL_EQ_OPS || xty_large
+}
+
+/// Decides whether a 1D normal equation `(rows x cols)` should dispatch to TPU
+/// or fall back to FP64 CPU Rayon.
+#[inline]
+pub fn should_dispatch_tpu_normal_eq(rows: usize, cols: usize) -> bool {
+    should_dispatch_tpu_normal_eq_with_override(rows, cols, 1, tpu_force_enabled())
+}
+
+/// Decides whether a multi-target normal equation `(rows x cols, rows x targets)` should
+/// dispatch to TPU or fall back to FP64 CPU Rayon.
+#[inline]
+pub fn should_dispatch_tpu_normal_eq_multi(rows: usize, cols: usize, targets: usize) -> bool {
+    should_dispatch_tpu_normal_eq_with_override(rows, cols, targets, tpu_force_enabled())
+}
+
+#[inline]
+pub(crate) fn should_dispatch_tpu_unary_with_override(
+    rows: usize,
+    cols: usize,
+    force_tpu: bool,
+) -> bool {
+    if rows == 0 || cols == 0 {
+        return false;
+    }
+    if force_tpu {
+        return true;
+    }
+    rows.saturating_mul(cols) >= MIN_TPU_UNARY_ELEMENTS
+}
+
+/// Decides whether a standalone 2D unary/elementwise StableHLO program of shape
+/// `(rows x cols)` should dispatch to TPU or fall back to CPU Rayon.
+#[inline]
+pub fn should_dispatch_tpu_unary(rows: usize, cols: usize) -> bool {
+    should_dispatch_tpu_unary_with_override(rows, cols, tpu_force_enabled())
+}
 
 fn execute_tpu_dot(device_id: usize, op: TpuOpKind, a: &Matrix, b: &Matrix) -> Option<Matrix> {
     let (m, k, n) = match op {
         TpuOpKind::MatMul => (a.rows, a.cols, b.cols),
         TpuOpKind::MatMulAtB => (a.cols, a.rows, b.cols),
     };
-    // Small or narrow matmuls are faster and full FP64 on CPU than padding to f32 over PJRT.
-    if m.min(n) < 32 || m.saturating_mul(k).saturating_mul(n) < MIN_TPU_DOT_OPS {
+    if !should_dispatch_tpu_matmul(m, k, n) {
         return None;
     }
 
@@ -1051,6 +1170,9 @@ pub(crate) fn execute_tpu_unary_program(
     pad_rows: usize,
     pad_cols: usize,
 ) -> Option<Matrix> {
+    if !should_dispatch_tpu_unary(input.rows, input.cols) {
+        return None;
+    }
     let ctx = get_tpu_context()?;
     let device = ctx
         .devices
@@ -1172,6 +1294,9 @@ pub fn tpu_matmul_at_b(device_id: usize, a: &Matrix, b: &Matrix) -> Option<Ochre
 }
 
 pub fn tpu_matvec(device_id: usize, a: &Matrix, v: &[f64]) -> Option<OchreResult<Vec<f64>>> {
+    if !should_dispatch_tpu_matmul(a.rows, a.cols, 1) {
+        return None;
+    }
     let v_mat = Matrix::from_vec(v.len(), 1, v.to_vec()).ok()?;
     let res = execute_tpu_dot(device_id, TpuOpKind::MatMul, a, &v_mat)?;
     Some(Ok(res.data))
@@ -1184,7 +1309,7 @@ pub fn tpu_compute_normal_equation(
     y: &[f64],
     fit_intercept: bool,
 ) -> Option<OchreResult<(Matrix, Vec<f64>)>> {
-    if !is_available() {
+    if !should_dispatch_tpu_normal_eq(x.rows, x.cols) || !is_available() {
         return None;
     }
     let y_mat = Matrix::from_vec(y.len(), 1, y.to_vec()).ok()?;
@@ -1203,16 +1328,10 @@ pub fn tpu_compute_normal_equation_multi(
     sample_weight: Option<&[f64]>,
     fit_intercept: bool,
 ) -> Option<OchreResult<(Matrix, Matrix)>> {
-    if !is_available() {
-        return None;
-    }
     let n = x.rows;
     let p_in = x.cols;
     let k = y.cols;
-    // Narrow or light normal equations are faster and full FP64 on CPU than host-scaling + PJRT f32.
-    if p_in < MIN_TPU_NE_COLS
-        || n.saturating_mul(p_in).saturating_mul(p_in.max(k)) < MIN_TPU_DOT_OPS
-    {
+    if !should_dispatch_tpu_normal_eq_multi(n, p_in, k) || !is_available() {
         return None;
     }
     let p = if fit_intercept { p_in + 1 } else { p_in };
@@ -1264,8 +1383,16 @@ pub fn tpu_compute_normal_equation_multi(
     let x_mat = Matrix::from_vec(n, p_in, x_scaled).ok()?;
     let y_mat = Matrix::from_vec(n, k, y_scaled).ok()?;
 
-    let xt_x_scaled = execute_tpu_dot(device_id, TpuOpKind::MatMulAtB, &x_mat, &x_mat)?;
-    let xt_y_scaled = execute_tpu_dot(device_id, TpuOpKind::MatMulAtB, &x_mat, &y_mat)?;
+    let xt_x_scaled = if should_dispatch_tpu_matmul(p_in, n, p_in) {
+        execute_tpu_dot(device_id, TpuOpKind::MatMulAtB, &x_mat, &x_mat)?
+    } else {
+        crate::backend::cpu_matmul_at_b(&x_mat, &x_mat).ok()?
+    };
+    let xt_y_scaled = if should_dispatch_tpu_matmul(p_in, n, k) {
+        execute_tpu_dot(device_id, TpuOpKind::MatMulAtB, &x_mat, &y_mat)?
+    } else {
+        crate::backend::cpu_matmul_at_b(&x_mat, &y_mat).ok()?
+    };
 
     let mut xt_x = Matrix::zeros(p, p);
     let mut xt_y = Matrix::zeros(p, k);
@@ -1357,5 +1484,97 @@ mod tests {
         let small = Matrix::from_vec(64, 64, vec![1.0; 4096]).unwrap();
         assert!(tpu_matmul(0, &small, &small).is_none());
         assert!(tpu_matmul_at_b(0, &small, &small).is_none());
+        let mlir = "module {}";
+        assert!(
+            execute_tpu_unary_program(0, "test_small".to_string(), mlir, &small, 64, 64, 64, 64)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_tpu_matmul_threshold_decisions() {
+        // Zero dimensions always stay off TPU even when forced.
+        assert!(!should_dispatch_tpu_matmul_with_override(
+            0, 512, 512, false
+        ));
+        assert!(!should_dispatch_tpu_matmul_with_override(0, 512, 512, true));
+        assert!(!should_dispatch_tpu_matmul_with_override(512, 0, 512, true));
+        assert!(!should_dispatch_tpu_matmul_with_override(512, 512, 0, true));
+
+        // Narrow or below-FLOP matmuls (matvec, KNeighbors/SVC/MDS pairwise_l2_sq, small MLP) stay on CPU.
+        assert!(!should_dispatch_tpu_matmul_with_override(
+            10_000, 128, 1, false
+        ));
+        assert!(!should_dispatch_tpu_matmul_with_override(
+            2_000, 12, 5_000, false
+        ));
+        assert!(!should_dispatch_tpu_matmul_with_override(
+            640, 12, 640, false
+        ));
+        assert!(!should_dispatch_tpu_matmul_with_override(
+            240, 240, 2, false
+        ));
+        assert!(!should_dispatch_tpu_matmul_with_override(
+            256, 256, 256, false
+        ));
+        assert!(!should_dispatch_tpu_matmul_with_override(
+            512, 512, 511, false
+        ));
+
+        // Large compute-bound matmuls dispatch to TPU.
+        assert!(should_dispatch_tpu_matmul_with_override(
+            512, 512, 512, false
+        ));
+        assert!(should_dispatch_tpu_matmul_with_override(
+            1024, 1024, 1024, false
+        ));
+        assert!(should_dispatch_tpu_matmul_with_override(
+            128, 50_000, 128, false
+        ));
+
+        // Force override dispatches any non-zero shape.
+        assert!(should_dispatch_tpu_matmul_with_override(16, 16, 16, true));
+        assert!(should_dispatch_tpu_matmul_with_override(100, 4, 1, true));
+    }
+
+    #[test]
+    fn test_tpu_normal_eq_and_unary_threshold_decisions() {
+        // Zero dimensions never dispatch, even when forced.
+        assert!(!should_dispatch_tpu_normal_eq_with_override(
+            0, 128, 1, true
+        ));
+        assert!(!should_dispatch_tpu_normal_eq_with_override(
+            128, 0, 1, true
+        ));
+        assert!(!should_dispatch_tpu_normal_eq_with_override(
+            128, 128, 0, true
+        ));
+        assert!(!should_dispatch_tpu_unary_with_override(0, 4096, true));
+        assert!(!should_dispatch_tpu_unary_with_override(4096, 0, true));
+
+        // Small/narrow normal equations stay on FP64 CPU Rayon.
+        assert!(!should_dispatch_tpu_normal_eq_with_override(
+            12_000, 32, 1, false
+        ));
+        assert!(!should_dispatch_tpu_normal_eq_with_override(
+            1_000, 64, 1, false
+        ));
+
+        // Large normal equations dispatch to TPU.
+        assert!(should_dispatch_tpu_normal_eq_with_override(
+            50_000, 128, 1, false
+        ));
+        assert!(should_dispatch_tpu_normal_eq_with_override(
+            10_000, 64, 256, false
+        ));
+        assert!(should_dispatch_tpu_normal_eq_with_override(32, 8, 1, true));
+
+        // Small/medium kernel & activation matrices stay on CPU Rayon; huge tensors use TPU.
+        assert!(!should_dispatch_tpu_unary_with_override(640, 640, false));
+        assert!(!should_dispatch_tpu_unary_with_override(800, 800, false));
+        assert!(!should_dispatch_tpu_unary_with_override(3200, 64, false));
+        assert!(!should_dispatch_tpu_unary_with_override(2048, 2048, false));
+        assert!(should_dispatch_tpu_unary_with_override(4096, 4096, false));
+        assert!(should_dispatch_tpu_unary_with_override(64, 64, true));
     }
 }

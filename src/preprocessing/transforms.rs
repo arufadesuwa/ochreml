@@ -12,7 +12,9 @@ use crate::dit_io::{
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
 use crate::preprocessing::math_utils::{
-    averaged_inverted_cdf_sorted, brent_minimize, ndtr, ndtri, percentile_sorted,
+    averaged_inverted_cdf_sorted, brent_minimize, map_range_maybe_par, ndtr, ndtri,
+    percentile_sorted, should_parallelize_cols, should_parallelize_elems,
+    should_parallelize_matrix, try_map_range_maybe_par,
 };
 use crate::preprocessing::scalers::StandardScaler;
 use rayon::prelude::*;
@@ -221,9 +223,10 @@ impl PowerTransformer {
         let cols = x.cols;
         let is_box_cox = self.method == "box-cox";
 
-        let lambdas: Vec<f64> = (0..cols)
-            .into_par_iter()
-            .map(|j| {
+        let lambdas: Vec<f64> = try_map_range_maybe_par(
+            cols,
+            should_parallelize_cols(rows, cols),
+            |j| {
                 let mut col_vals = Vec::with_capacity(rows);
                 for r in 0..rows {
                     let v = x.data[r * cols + j];
@@ -268,15 +271,17 @@ impl PowerTransformer {
                     }
                     let mut ys = vec![0.0; s_logs.len()];
                     brent_minimize(
-                        |lam| yeo_johnson_neg_llf_pre(&s_logs, &is_nonneg, log_jacobian, lam, &mut ys),
+                        |lam| {
+                            yeo_johnson_neg_llf_pre(&s_logs, &is_nonneg, log_jacobian, lam, &mut ys)
+                        },
                         -2.0,
                         2.0,
                         1e-11,
                     )
                 };
                 Ok(opt)
-            })
-            .collect::<OchreResult<Vec<f64>>>()?;
+            },
+        )?;
 
         self.lambdas_ = Some(lambdas.clone());
         self.n_features_in_ = Some(cols);
@@ -320,7 +325,7 @@ impl PowerTransformer {
                 }
             }
         };
-        if x.rows * cols < 16_384 {
+        if !should_parallelize_matrix(x.rows, cols) {
             out.chunks_exact_mut(cols)
                 .zip(x.data.chunks_exact(cols))
                 .for_each(process_row);
@@ -374,7 +379,7 @@ impl PowerTransformer {
                 };
             }
         };
-        if unscaled.rows * cols < 16_384 {
+        if !should_parallelize_matrix(unscaled.rows, cols) {
             out.chunks_exact_mut(cols)
                 .zip(unscaled.data.chunks_exact(cols))
                 .for_each(process_row);
@@ -583,9 +588,8 @@ impl QuantileTransformer {
         };
 
         let cols = x.cols;
-        let per_col: Vec<Vec<f64>> = (0..cols)
-            .into_par_iter()
-            .map(|j| {
+        let per_col: Vec<Vec<f64>> =
+            map_range_maybe_par(cols, should_parallelize_cols(row_idx.len(), cols), |j| {
                 let mut vals: Vec<f64> = row_idx
                     .iter()
                     .map(|&r| x.data[r * cols + j])
@@ -599,8 +603,7 @@ impl QuantileTransformer {
                     .iter()
                     .map(|&q| percentile_sorted(&vals, q * 100.0))
                     .collect()
-            })
-            .collect();
+            });
 
         // Store quantiles_ as (n_quantiles_, n_features)
         let mut q_mat = vec![0.0; n_q * cols];
@@ -683,7 +686,7 @@ impl QuantileTransformer {
             }
         };
 
-        if x.rows * cols < 16_384 {
+        if !should_parallelize_matrix(x.rows, cols) {
             out.chunks_exact_mut(cols)
                 .zip(x.data.chunks_exact(cols))
                 .for_each(process_row);
@@ -882,9 +885,8 @@ impl KBinsDiscretizer {
         let strategy = self.strategy.as_str();
         let max_rows = self.subsample.unwrap_or(rows).min(rows);
 
-        let edges_and_bins: Vec<(Vec<f64>, usize)> = (0..cols)
-            .into_par_iter()
-            .map(|j| {
+        let edges_and_bins: Vec<(Vec<f64>, usize)> =
+            map_range_maybe_par(cols, should_parallelize_cols(max_rows, cols), |j| {
                 let k = bins_per_col[j];
                 let col_min = stats.min[j];
                 let col_max = stats.max[j];
@@ -933,8 +935,7 @@ impl KBinsDiscretizer {
                 }
                 let n_b = clean_edges.len() - 1;
                 (clean_edges, n_b)
-            })
-            .collect();
+            });
 
         let mut bin_edges = Vec::with_capacity(cols);
         let mut n_bins = Vec::with_capacity(cols);
@@ -968,7 +969,7 @@ impl KBinsDiscretizer {
                 dst[j] = bin.min(nb - 1) as f64;
             }
         };
-        if x.rows * cols < 16_384 {
+        if !should_parallelize_matrix(x.rows, cols) {
             out.chunks_exact_mut(cols)
                 .zip(x.data.chunks_exact(cols))
                 .for_each(process_row);
@@ -1224,7 +1225,7 @@ pub fn binarize_matrix_inplace(x: &mut Matrix, threshold: f64) -> OchreResult<()
             "Input X contains NaN values which Binarizer cannot threshold ( >_< )".to_string(),
         ));
     }
-    if x.data.len() < 16_384 {
+    if !should_parallelize_elems(x.data.len()) {
         for v in &mut x.data {
             *v = if *v > threshold { 1.0 } else { 0.0 };
         }
@@ -1248,7 +1249,7 @@ pub fn binarize_matrix(x: &Matrix, threshold: f64) -> OchreResult<Matrix> {
         ));
     }
     let mut out = vec![0.0; x.data.len()];
-    if out.len() < 16_384 {
+    if !should_parallelize_elems(out.len()) {
         for (dst, &src) in out.iter_mut().zip(x.data.iter()) {
             *dst = if src > threshold { 1.0 } else { 0.0 };
         }

@@ -1550,26 +1550,37 @@ where
     let mut dir = vec![0.0; dim];
     let mut x_cand = vec![0.0; dim];
     let mut alpha_buf = [0.0_f64; M];
+    let mut prev_active = vec![false; dim];
+    let mut cur_active = vec![false; dim];
 
     for _iter in 0..max_iter {
-        // Projected gradient infinity norm check
+        // Projected gradient infinity norm check and active-bound detection
         let mut pg_inf = 0.0_f64;
+        let mut active_changed = false;
         for j in 0..dim {
-            let gj = if (x[j] <= LOG_BOUND_MIN && grad[j] > 0.0)
-                || (x[j] >= LOG_BOUND_MAX && grad[j] < 0.0)
-            {
-                0.0
-            } else {
-                grad[j]
-            };
+            let active = (x[j] <= LOG_BOUND_MIN && grad[j] > 0.0)
+                || (x[j] >= LOG_BOUND_MAX && grad[j] < 0.0);
+            if active != prev_active[j] {
+                active_changed = true;
+            }
+            cur_active[j] = active;
+            let gj = if active { 0.0 } else { grad[j] };
             pg_inf = pg_inf.max(gj.abs());
         }
         if pg_inf < gtol {
             break;
         }
+        if active_changed {
+            s_hist.clear();
+            y_hist.clear();
+            rho_hist.clear();
+            prev_active.copy_from_slice(&cur_active);
+        }
 
-        // L-BFGS two-loop recursion
-        q.copy_from_slice(&grad);
+        // L-BFGS two-loop recursion strictly within the free (non-active-bound) subspace
+        for j in 0..dim {
+            q[j] = if cur_active[j] { 0.0 } else { grad[j] };
+        }
         let h_len = s_hist.len();
         for idx in (0..h_len).rev() {
             let a = rho_hist[idx] * dot_unrolled(&s_hist[idx], &q);
@@ -1592,7 +1603,7 @@ where
             1.0
         };
         for j in 0..dim {
-            dir[j] = gamma * q[j];
+            dir[j] = if cur_active[j] { 0.0 } else { gamma * q[j] };
         }
         for idx in 0..h_len {
             let beta = rho_hist[idx] * dot_unrolled(&y_hist[idx], &dir);
@@ -1604,7 +1615,10 @@ where
         }
         for j in 0..dim {
             dir[j] = -dir[j];
-            if (x[j] <= LOG_BOUND_MIN && dir[j] < 0.0) || (x[j] >= LOG_BOUND_MAX && dir[j] > 0.0) {
+            if cur_active[j]
+                || (x[j] <= LOG_BOUND_MIN && dir[j] < 0.0)
+                || (x[j] >= LOG_BOUND_MAX && dir[j] > 0.0)
+            {
                 dir[j] = 0.0;
             }
         }
@@ -1631,12 +1645,12 @@ where
             }
         }
 
-        // Cap initial step when history is empty so log-space parameters don't explode
+        // Cap step size in log-space so parameters don't overshoot into underflow plateaus
         let max_d = dir.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let mut step = if s_hist.is_empty() && max_d > 1.0 {
             (1.0 / max_d).min(1.0)
-        } else if max_d > 4.0 {
-            4.0 / max_d
+        } else if max_d > 2.0 {
+            2.0 / max_d
         } else {
             1.0
         };
@@ -1644,7 +1658,7 @@ where
         let mut accepted = false;
         let mut next_f = f_val;
         let mut next_grad = Vec::new();
-        for _ls in 0..12 {
+        for _ls in 0..16 {
             let mut actual_dg = 0.0;
             for j in 0..dim {
                 let xj_new = (x[j] + step * dir[j]).clamp(LOG_BOUND_MIN, LOG_BOUND_MAX);
@@ -1683,9 +1697,14 @@ where
         let mut y_vec = vec![0.0; dim];
         let mut step_norm_inf = 0.0_f64;
         for j in 0..dim {
-            s_vec[j] = x_cand[j] - x[j];
-            y_vec[j] = next_grad[j] - grad[j];
-            step_norm_inf = step_norm_inf.max(s_vec[j].abs());
+            if cur_active[j] {
+                s_vec[j] = 0.0;
+                y_vec[j] = 0.0;
+            } else {
+                s_vec[j] = x_cand[j] - x[j];
+                y_vec[j] = next_grad[j] - grad[j];
+                step_norm_inf = step_norm_inf.max(s_vec[j].abs());
+            }
         }
         let sy = dot_unrolled(&s_vec, &y_vec);
         let ss = dot_unrolled(&s_vec, &s_vec);
@@ -1728,13 +1747,28 @@ where
     let mut best_theta = init.clone();
     let mut best_lml = f64::NEG_INFINITY;
 
-    let (opt_theta, opt_neg_lml) = lbfgs_minimize(&init, 30, 1e-5, |pt| {
+    let (opt_theta, opt_neg_lml) = lbfgs_minimize(&init, 60, 1e-5, |pt| {
         let cand = apply_log_vec(&base, pt);
         eval_lml_grad(&cand).map(|(lml, g)| (-lml, g.into_iter().map(|v| -v).collect()))
     });
     if opt_neg_lml < 1e29 && -opt_neg_lml > best_lml {
         best_lml = -opt_neg_lml;
         best_theta = opt_theta;
+    }
+
+    // If length_scale collapsed onto a flat underflow plateau while constant_value was still scaling up,
+    // retry from the learned constant_value with the initial length_scale and keep whichever has higher LML.
+    if dim >= 2 && best_lml.is_finite() && best_theta[1] < init[1] - 2.0 {
+        let mut escape = best_theta.clone();
+        escape[1] = init[1];
+        let (esc_theta, esc_neg_lml) = lbfgs_minimize(&escape, 60, 1e-5, |pt| {
+            let cand = apply_log_vec(&base, pt);
+            eval_lml_grad(&cand).map(|(lml, g)| (-lml, g.into_iter().map(|v| -v).collect()))
+        });
+        if esc_neg_lml < 1e29 && -esc_neg_lml > best_lml {
+            best_lml = -esc_neg_lml;
+            best_theta = esc_theta;
+        }
     }
 
     if n_restarts > 0 {
@@ -1744,7 +1778,7 @@ where
             for _ in 0..dim {
                 start.push(rng.next_f64_uniform(-3.0, 3.0));
             }
-            let (cand_theta, cand_neg_lml) = lbfgs_minimize(&start, 30, 1e-5, |pt| {
+            let (cand_theta, cand_neg_lml) = lbfgs_minimize(&start, 60, 1e-5, |pt| {
                 let cand = apply_log_vec(&base, pt);
                 eval_lml_grad(&cand).map(|(lml, g)| (-lml, g.into_iter().map(|v| -v).collect()))
             });
@@ -1922,6 +1956,35 @@ impl GaussianProcessRegressor {
             - 0.5 * (n as f64) * (2.0 * PI).ln();
 
         Ok(lml)
+    }
+
+    /// Fit final Cholesky factorization with progressive diagonal jitter fallback
+    /// only when exact `alpha_reg` fails positive-definiteness due to near-singularity.
+    fn eval_gpr_fit_with_jitter_fallback_into(
+        d2: Option<&Matrix>,
+        d_sqrt: Option<&Matrix>,
+        n: usize,
+        y_norm: &[f64],
+        alpha_reg: f64,
+        params: &KernelParams,
+        scratch: &mut GprScratch,
+    ) -> OchreResult<f64> {
+        match Self::eval_gpr_fit_from_d2_into(d2, d_sqrt, n, y_norm, alpha_reg, params, scratch) {
+            Ok(lml) => Ok(lml),
+            Err(OchreError::SingularMatrix(msg)) => {
+                let diag_scale = kernel_diag_value(params).max(1.0);
+                for jitter in [1e-10, 1e-8, 1e-6, 1e-4, 1e-2] {
+                    let alpha_eff = alpha_reg + jitter * diag_scale;
+                    if let Ok(lml) = Self::eval_gpr_fit_from_d2_into(
+                        d2, d_sqrt, n, y_norm, alpha_eff, params, scratch,
+                    ) {
+                        return Ok(lml);
+                    }
+                }
+                Err(OchreError::SingularMatrix(msg))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[allow(dead_code)]
@@ -2133,7 +2196,7 @@ impl GaussianProcessRegressor {
 
         let mut scratch = GprScratch::new(n);
 
-        let best_params = if self.optimize_hyperparams || self.n_restarts_optimizer > 0 {
+        let best_params = if self.optimize_hyperparams {
             let lbfgs_opt = match (base_params.kind, d2.as_ref()) {
                 (KernelKind::Rbf | KernelKind::RbfWhite | KernelKind::Matern, Some(d2_mat)) => {
                     optimize_lml_lbfgs(
@@ -2179,7 +2242,7 @@ impl GaussianProcessRegressor {
             base_params
         };
 
-        let lml = Self::eval_gpr_fit_from_d2_into(
+        let lml = Self::eval_gpr_fit_with_jitter_fallback_into(
             d2.as_ref(),
             d_sqrt.as_ref(),
             n,
@@ -2478,7 +2541,7 @@ pymethods_with_dit!(PyGaussianProcessRegressor, GaussianProcessRegressor, {
         alpha = 1e-10,
         noise_level = 1.0,
         rq_alpha = 1.0,
-        optimize_hyperparams = false,
+        optimize_hyperparams = true,
         n_restarts_optimizer = 0,
         normalize_y = false,
         random_state = None,
@@ -4426,6 +4489,214 @@ mod tests {
         ));
         for idx in 0..l_fast.data.len() {
             assert!((l_fast.data[idx] - l_ref.data[idx]).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn test_gpr_default_lml_optimization_8d_and_bound_projection() {
+        let mut rng = SplitMix64::new(42);
+        let n_train = 120usize;
+        let n_test = 30usize;
+        let p = 8usize;
+        let mut w = Vec::with_capacity(p);
+        for _ in 0..p {
+            w.push(rng.next_f64_uniform(-2.0, 2.0));
+        }
+
+        let make_split = |n: usize, r: &mut SplitMix64| -> (Matrix, Vec<f64>) {
+            let mut x_data = Vec::with_capacity(n * p);
+            let mut y = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut yi = 0.5;
+                for &wj in &w {
+                    // Approximate standard normal via sum of 6 uniforms - 3
+                    let mut z = -3.0;
+                    for _ in 0..6 {
+                        z += r.next_f64_uniform(0.0, 1.0);
+                    }
+                    x_data.push(z);
+                    yi += z * wj;
+                }
+                yi += r.next_f64_uniform(-0.2, 0.2);
+                y.push(yi);
+            }
+            (Matrix::from_vec(n, p, x_data).expect("valid matrix"), y)
+        };
+
+        let (x_tr, y_tr) = make_split(n_train, &mut rng);
+        let (x_te, y_te) = make_split(n_test, &mut rng);
+
+        let mut gpr_fixed = GaussianProcessRegressor::new(
+            "rbf".to_string(),
+            1.0,
+            1.0,
+            1.5,
+            1e-2,
+            1.0,
+            1.0,
+            false,
+            0,
+            false,
+            Some(42),
+            None,
+        )
+        .expect("fixed gpr");
+        gpr_fixed.fit(&x_tr, &y_tr).expect("fit fixed");
+        let r2_fixed = gpr_fixed.score(&x_te, &y_te).expect("score fixed");
+
+        let mut gpr_opt = GaussianProcessRegressor::new(
+            "rbf".to_string(),
+            1.0,
+            1.0,
+            1.5,
+            1e-2,
+            1.0,
+            1.0,
+            true,
+            0,
+            false,
+            Some(42),
+            None,
+        )
+        .expect("opt gpr");
+        gpr_opt.fit(&x_tr, &y_tr).expect("fit opt");
+        let r2_opt = gpr_opt.score(&x_te, &y_te).expect("score opt");
+
+        assert!(
+            r2_opt > 0.97,
+            "expected optimized GPR R2 > 0.97 on 8D regression, got {r2_opt} (fixed={r2_fixed})"
+        );
+        assert!(
+            r2_opt > r2_fixed + 0.2,
+            "expected optimized GPR ({r2_opt}) to strongly outperform fixed ({r2_fixed})"
+        );
+        assert!(
+            gpr_opt.log_marginal_likelihood().expect("lml")
+                > gpr_fixed.log_marginal_likelihood().expect("lml")
+        );
+
+        // Large-scale targets push constant_value to upper bound (1e5); length_scale must still optimize cleanly
+        let scale = 500.0;
+        let y_tr_big: Vec<f64> = y_tr.iter().map(|&v| v * scale).collect();
+        let y_te_big: Vec<f64> = y_te.iter().map(|&v| v * scale).collect();
+        let mut gpr_big = GaussianProcessRegressor::new(
+            "rbf".to_string(),
+            1.0,
+            1.0,
+            1.5,
+            1e-2 * scale * scale,
+            1.0,
+            1.0,
+            true,
+            0,
+            false,
+            Some(42),
+            None,
+        )
+        .expect("big gpr");
+        gpr_big.fit(&x_tr, &y_tr_big).expect("fit big");
+        let r2_big = gpr_big.score(&x_te, &y_te_big).expect("score big");
+        assert!(
+            gpr_big.constant_value_ > 9.9e4,
+            "expected constant_value_ to saturate near 1e5, got {}",
+            gpr_big.constant_value_
+        );
+        assert!(
+            r2_big > 0.95,
+            "expected bound-projected GPR R2 > 0.95 on scaled targets, got {r2_big}"
+        );
+
+        // High-amplitude 5D targets with alpha=100 (SNR matching large_y): verify length_scale escapes flat underflow plateau
+        let mut rng5 = SplitMix64::new(7);
+        let p5 = 5usize;
+        let w5 = [1.0, -2.0, 0.5, 0.3, -1.0];
+        let make_5d = |n: usize, r: &mut SplitMix64| -> (Matrix, Vec<f64>) {
+            let mut xd = Vec::with_capacity(n * p5);
+            let mut yv = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut yi = 0.0;
+                for &wj in &w5 {
+                    let mut z = -3.0;
+                    for _ in 0..6 {
+                        z += r.next_f64_uniform(0.0, 1.0);
+                    }
+                    xd.push(z);
+                    yi += 1000.0 * z * wj;
+                }
+                yi += r.next_f64_uniform(-17.0, 17.0);
+                yv.push(yi);
+            }
+            (Matrix::from_vec(n, p5, xd).expect("5d matrix"), yv)
+        };
+        let (x5_tr, y5_tr) = make_5d(120, &mut rng5);
+        let (x5_te, y5_te) = make_5d(30, &mut rng5);
+        let mut gpr5 = GaussianProcessRegressor::new(
+            "rbf".to_string(),
+            1.0,
+            1.0,
+            1.5,
+            100.0,
+            1.0,
+            1.0,
+            true,
+            0,
+            false,
+            Some(7),
+            None,
+        )
+        .expect("gpr5");
+        gpr5.fit(&x5_tr, &y5_tr).expect("fit gpr5");
+        let r2_5 = gpr5.score(&x5_te, &y5_te).expect("score gpr5");
+        assert!(
+            gpr5.length_scale_ > 0.5,
+            "expected length_scale_ to avoid underflow plateau, got {}",
+            gpr5.length_scale_
+        );
+        assert!(
+            r2_5 > 0.95,
+            "expected 5D large-target GPR R2 > 0.95, got {r2_5}"
+        );
+    }
+
+    #[test]
+    fn test_gpr_cholesky_jitter_fallback_on_duplicate_rows() {
+        let x =
+            Matrix::from_vec(4, 2, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0]).expect("matrix");
+        let y = vec![0.0, 0.0, 1.0, 2.0];
+
+        let mut gpr = GaussianProcessRegressor::new(
+            "rbf".to_string(),
+            1.0,
+            1.0,
+            1.5,
+            0.0,
+            1.0,
+            1.0,
+            true,
+            0,
+            false,
+            Some(42),
+            None,
+        )
+        .expect("new gpr");
+        gpr.fit(&x, &y)
+            .expect("jitter fallback should handle duplicate rows with alpha=0.0");
+
+        let (mean, std_opt, _) = gpr
+            .predict_with_uncertainty(&x, true, false)
+            .expect("predict std");
+        let stds = std_opt.expect("std vec");
+        for i in 0..y.len() {
+            assert!(mean[i].is_finite());
+            assert!((mean[i] - y[i]).abs() < 1e-3);
+            assert!(stds[i].is_finite() && stds[i] >= 0.0);
+        }
+
+        let bytes = gpr.to_bytes();
+        let loaded = GaussianProcessRegressor::from_bytes(&bytes, None).expect("reload");
+        let mean2 = loaded.predict(&x).expect("predict reload");
+        for (a, b) in mean.iter().zip(mean2.iter()) {
+            assert!((a - b).abs() < 1e-12);
         }
     }
 }

@@ -281,4 +281,74 @@ mod tests {
         let (td, _, _, _, _) = tfidf.transform_csr(&cd, &ci, &cp, cnr, cnc).unwrap();
         assert!((td[0].powi(2) + td[1].powi(2) - 1.0).abs() < 1e-12);
     }
+
+    #[test]
+    fn test_rayon_guard_thresholds_and_parity() {
+        use super::math_utils::{
+            PARALLEL_COL_THRESHOLD, PARALLEL_ELEM_THRESHOLD, map_range_maybe_par,
+            map_slice_maybe_par, should_parallelize_batch, should_parallelize_cols,
+            should_parallelize_elems, should_parallelize_matrix, slice_has_nan,
+            try_map_range_maybe_par,
+        };
+        use super::scalers::normalize_matrix;
+        use super::transforms::binarize_matrix;
+
+        assert!(!should_parallelize_elems(PARALLEL_ELEM_THRESHOLD - 1));
+        assert!(should_parallelize_elems(PARALLEL_ELEM_THRESHOLD));
+
+        assert!(!should_parallelize_matrix(1, PARALLEL_ELEM_THRESHOLD));
+        assert!(!should_parallelize_matrix(1000, 60));
+        assert!(should_parallelize_matrix(1024, 64));
+
+        assert!(!should_parallelize_cols(2048, PARALLEL_COL_THRESHOLD - 1));
+        assert!(!should_parallelize_cols(1000, PARALLEL_COL_THRESHOLD));
+        assert!(should_parallelize_cols(1024, PARALLEL_COL_THRESHOLD));
+
+        assert!(!should_parallelize_batch(1, PARALLEL_ELEM_THRESHOLD));
+        assert!(!should_parallelize_batch(100, PARALLEL_ELEM_THRESHOLD - 1));
+        assert!(should_parallelize_batch(100, PARALLEL_ELEM_THRESHOLD));
+
+        let seq = map_range_maybe_par(128, false, |j| (j as f64) * 1.5 - 3.0);
+        let par = map_range_maybe_par(128, true, |j| (j as f64) * 1.5 - 3.0);
+        assert_eq!(seq, par);
+
+        let try_seq = try_map_range_maybe_par(128, false, |j| Ok(j * j)).unwrap();
+        let try_par = try_map_range_maybe_par(128, true, |j| Ok(j * j)).unwrap();
+        assert_eq!(try_seq, try_par);
+
+        let items: Vec<usize> = (0..128).collect();
+        let slice_seq = map_slice_maybe_par(&items, false, |&v| v + 7);
+        let slice_par = map_slice_maybe_par(&items, true, |&v| v + 7);
+        assert_eq!(slice_seq, slice_par);
+
+        // Exercise above-threshold parallel paths (>= 65_536 elements, >= 64 cols)
+        let rows = 1024;
+        let cols = 64;
+        let data: Vec<f64> = (0..rows * cols).map(|i| ((i % 97) as f64) - 48.0).collect();
+        assert!(!slice_has_nan(&data));
+        let mat = Matrix::from_vec(rows, cols, data).unwrap();
+
+        let (norm_r, norms_r) = normalize_matrix(&mat, "l2", 1).unwrap();
+        assert_eq!(norm_r.rows, rows);
+        assert_eq!(norms_r.len(), rows);
+        let row0_sq: f64 = norm_r.data[..cols].iter().map(|v| v * v).sum();
+        assert!((row0_sq - 1.0).abs() < 1e-12);
+
+        let (norm_c, norms_c) = normalize_matrix(&mat, "l2", 0).unwrap();
+        assert_eq!(norm_c.cols, cols);
+        assert_eq!(norms_c.len(), cols);
+
+        let bin = binarize_matrix(&mat, 0.0).unwrap();
+        assert_eq!(bin.data.len(), rows * cols);
+        assert!(bin.data.iter().all(|&v| v == 0.0 || v == 1.0));
+
+        let mut imp =
+            SimpleImputer::new(CatValue::Missing, "mean".into(), None, false, false, None).unwrap();
+        imp.fit_numeric(&mat).unwrap();
+        let mut mat_mut = mat.clone();
+        mat_mut.data[0] = f64::NAN;
+        assert!(slice_has_nan(&mat_mut.data));
+        imp.transform_numeric_inplace(&mut mat_mut).unwrap();
+        assert!(!mat_mut.data[0].is_nan());
+    }
 }

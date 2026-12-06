@@ -10,7 +10,9 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
-use rayon::prelude::*;
+use crate::preprocessing::math_utils::{
+    map_range_maybe_par, should_parallelize_cols, try_map_range_maybe_par,
+};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -296,13 +298,10 @@ pub fn u32_buf_to_cat_cols(
     if n_rows == 0 || n_cols == 0 || width == 0 {
         return Err(OchreError::EmptyData);
     }
-    (0..n_cols)
-        .into_par_iter()
-        .map(|j| {
-            let (cats, _, row_ids) = intern_u32_column(data, n_rows, n_cols, width, j)?;
-            Ok(row_ids.into_iter().map(|id| cats[id].clone()).collect())
-        })
-        .collect()
+    try_map_range_maybe_par(n_cols, should_parallelize_cols(n_rows, n_cols), |j| {
+        let (cats, _, row_ids) = intern_u32_column(data, n_rows, n_cols, width, j)?;
+        Ok(row_ids.into_iter().map(|id| cats[id].clone()).collect())
+    })
 }
 
 /// Encode categorical features as a one-hot numeric array (*≧ω≦*)
@@ -377,9 +376,10 @@ impl OneHotEncoder {
             });
         }
 
-        let per_col: Vec<(Vec<CatValue>, Vec<usize>, Vec<bool>)> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        let per_col: Vec<(Vec<CatValue>, Vec<usize>, Vec<bool>)> = map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_samples, n_features),
+            |j| {
                 let col = &cols_data[j];
                 if let Some(ec) = explicit_categories {
                     let cats = ec[j].clone();
@@ -407,8 +407,8 @@ impl OneHotEncoder {
                     );
                     (cats, counts, mask)
                 }
-            })
-            .collect();
+            },
+        );
 
         self.apply_fit_per_col(per_col, explicit_drop)
     }
@@ -563,10 +563,11 @@ impl OneHotEncoder {
         let maps: Vec<HashMap<CatValue, usize>> =
             categories.iter().map(|c| build_cat_map(c)).collect();
 
-        // Map each column in parallel to `Option<usize>` output column index
-        let col_encoded: Vec<Vec<Option<usize>>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        // Map each column to `Option<usize>` output column index
+        let col_encoded: Vec<Vec<Option<usize>>> = try_map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_samples, n_features),
+            |j| {
                 let map = &maps[j];
                 let out_map = &self.feature_out_map_[j];
                 let off = offsets[j];
@@ -592,8 +593,8 @@ impl OneHotEncoder {
                     }
                 }
                 Ok(res)
-            })
-            .collect::<OchreResult<Vec<Vec<Option<usize>>>>>()?;
+            },
+        )?;
         Ok(Self::assemble_csr_from_encoded_cols(
             &col_encoded,
             n_samples,
@@ -632,9 +633,8 @@ impl OneHotEncoder {
         if n_rows == 0 || n_cols == 0 || width == 0 {
             return Err(OchreError::EmptyData);
         }
-        let per_col = (0..n_cols)
-            .into_par_iter()
-            .map(|j| {
+        let per_col =
+            try_map_range_maybe_par(n_cols, should_parallelize_cols(n_rows, n_cols), |j| {
                 let (cats, counts, _) = intern_u32_column(data, n_rows, n_cols, width, j)?;
                 let mask = identify_infrequent_mask(
                     &counts,
@@ -643,8 +643,7 @@ impl OneHotEncoder {
                     self.max_categories,
                 );
                 Ok((cats, counts, mask))
-            })
-            .collect::<OchreResult<Vec<_>>>()?;
+            })?;
         self.apply_fit_per_col(per_col, explicit_drop)
     }
 
@@ -716,10 +715,10 @@ impl OneHotEncoder {
         if n_rows == 0 || n_cols == 0 || width == 0 {
             return Err(OchreError::EmptyData);
         }
-        let interned = (0..n_cols)
-            .into_par_iter()
-            .map(|j| intern_u32_column(data, n_rows, n_cols, width, j))
-            .collect::<OchreResult<Vec<_>>>()?;
+        let interned =
+            try_map_range_maybe_par(n_cols, should_parallelize_cols(n_rows, n_cols), |j| {
+                intern_u32_column(data, n_rows, n_cols, width, j)
+            })?;
         self.fit_transform_interned_csr(interned, n_rows, explicit_drop)
     }
 
@@ -754,9 +753,10 @@ impl OneHotEncoder {
         }
 
         let stride = n_cols * width;
-        let col_encoded: Vec<Vec<Option<usize>>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        let col_encoded: Vec<Vec<Option<usize>>> = try_map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_rows, n_features),
+            |j| {
                 let patterns = build_u32_patterns(&categories[j]);
                 let mut map: HashMap<&[u32], usize> = HashMap::with_capacity(patterns.len());
                 for (idx, opt_p) in patterns.iter().enumerate() {
@@ -791,8 +791,8 @@ impl OneHotEncoder {
                     }
                 }
                 Ok(res)
-            })
-            .collect::<OchreResult<Vec<_>>>()?;
+            },
+        )?;
         Ok(Self::assemble_csr_from_encoded_cols(
             &col_encoded,
             n_rows,
@@ -1076,9 +1076,10 @@ impl OrdinalEncoder {
             });
         }
 
-        let per_col: Vec<(Vec<CatValue>, Vec<bool>)> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        let per_col: Vec<(Vec<CatValue>, Vec<bool>)> = map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_samples, n_features),
+            |j| {
                 let col = &cols_data[j];
                 if let Some(ec) = explicit_categories {
                     let cats = ec[j].clone();
@@ -1106,8 +1107,8 @@ impl OrdinalEncoder {
                     );
                     (cats, mask)
                 }
-            })
-            .collect();
+            },
+        );
 
         self.apply_fit_per_col(per_col)
     }
@@ -1174,9 +1175,10 @@ impl OrdinalEncoder {
         let maps: Vec<HashMap<CatValue, usize>> =
             categories.iter().map(|c| build_cat_map(c)).collect();
 
-        let encoded_cols: Vec<Vec<f64>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        let encoded_cols: Vec<Vec<f64>> = try_map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_samples, n_features),
+            |j| {
                 let map = &maps[j];
                 let codes = &self.cat_to_code_[j];
                 let mut out_col = Vec::with_capacity(n_samples);
@@ -1196,8 +1198,8 @@ impl OrdinalEncoder {
                     }
                 }
                 Ok(out_col)
-            })
-            .collect::<OchreResult<Vec<Vec<f64>>>>()?;
+            },
+        )?;
 
         let mut out = vec![0.0; n_samples * n_features];
         for r in 0..n_samples {
@@ -1218,9 +1220,8 @@ impl OrdinalEncoder {
         if n_rows == 0 || n_cols == 0 || width == 0 {
             return Err(OchreError::EmptyData);
         }
-        let per_col = (0..n_cols)
-            .into_par_iter()
-            .map(|j| {
+        let per_col =
+            try_map_range_maybe_par(n_cols, should_parallelize_cols(n_rows, n_cols), |j| {
                 let (cats, counts, _) = intern_u32_column(data, n_rows, n_cols, width, j)?;
                 let mask = identify_infrequent_mask(
                     &counts,
@@ -1229,8 +1230,7 @@ impl OrdinalEncoder {
                     self.max_categories,
                 );
                 Ok((cats, mask))
-            })
-            .collect::<OchreResult<Vec<_>>>()?;
+            })?;
         self.apply_fit_per_col(per_col)
     }
 
@@ -1292,10 +1292,10 @@ impl OrdinalEncoder {
         if n_rows == 0 || n_cols == 0 || width == 0 {
             return Err(OchreError::EmptyData);
         }
-        let interned = (0..n_cols)
-            .into_par_iter()
-            .map(|j| intern_u32_column(data, n_rows, n_cols, width, j))
-            .collect::<OchreResult<Vec<_>>>()?;
+        let interned =
+            try_map_range_maybe_par(n_cols, should_parallelize_cols(n_rows, n_cols), |j| {
+                intern_u32_column(data, n_rows, n_cols, width, j)
+            })?;
         self.fit_transform_interned(interned, n_rows)
     }
 
@@ -1318,9 +1318,10 @@ impl OrdinalEncoder {
         }
         let categories = self.categories_.as_ref().ok_or(OchreError::NotFitted)?;
         let stride = n_cols * width;
-        let encoded_cols: Vec<Vec<f64>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        let encoded_cols: Vec<Vec<f64>> = try_map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_rows, n_features),
+            |j| {
                 let patterns = build_u32_patterns(&categories[j]);
                 let mut map: HashMap<&[u32], usize> = HashMap::with_capacity(patterns.len());
                 for (idx, opt_p) in patterns.iter().enumerate() {
@@ -1347,8 +1348,8 @@ impl OrdinalEncoder {
                     }
                 }
                 Ok(out_col)
-            })
-            .collect::<OchreResult<Vec<_>>>()?;
+            },
+        )?;
 
         let mut out = vec![0.0; n_rows * n_features];
         for r in 0..n_rows {
@@ -2332,9 +2333,10 @@ impl TargetEncoder {
         }
         let categories = self.categories_.as_ref().ok_or(OchreError::NotFitted)?;
         let stride = n_cols * width;
-        let ord_cols: Vec<Vec<Option<usize>>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        let ord_cols: Vec<Vec<Option<usize>>> = map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_rows, n_features),
+            |j| {
                 let patterns = build_u32_patterns(&categories[j]);
                 let mut map: HashMap<&[u32], usize> = HashMap::with_capacity(patterns.len());
                 for (idx, opt_p) in patterns.iter().enumerate() {
@@ -2350,8 +2352,8 @@ impl TargetEncoder {
                         map.get(cell).copied()
                     })
                     .collect()
-            })
-            .collect();
+            },
+        );
         self.transform_ord_cols(&ord_cols, n_rows)
     }
 
@@ -2366,10 +2368,10 @@ impl TargetEncoder {
         classes: Option<Vec<CatValue>>,
         inferred_target_type: String,
     ) -> OchreResult<()> {
-        let per_col = (0..n_cols)
-            .into_par_iter()
-            .map(|j| intern_u32_column(data, n_rows, n_cols, width, j))
-            .collect::<OchreResult<Vec<_>>>()?;
+        let per_col =
+            try_map_range_maybe_par(n_cols, should_parallelize_cols(n_rows, n_cols), |j| {
+                intern_u32_column(data, n_rows, n_cols, width, j)
+            })?;
         let mut categories = Vec::with_capacity(n_cols);
         let mut ord_cols = Vec::with_capacity(n_cols);
         for (cats, _, rids) in per_col {
@@ -2398,10 +2400,10 @@ impl TargetEncoder {
         inferred_target_type: String,
         fold_ids: &[usize],
     ) -> OchreResult<Matrix> {
-        let per_col = (0..n_cols)
-            .into_par_iter()
-            .map(|j| intern_u32_column(data, n_rows, n_cols, width, j))
-            .collect::<OchreResult<Vec<_>>>()?;
+        let per_col =
+            try_map_range_maybe_par(n_cols, should_parallelize_cols(n_rows, n_cols), |j| {
+                intern_u32_column(data, n_rows, n_cols, width, j)
+            })?;
         let mut categories = Vec::with_capacity(n_cols);
         let mut ord_cols = Vec::with_capacity(n_cols);
         for (cats, _, rids) in per_col {
@@ -2434,29 +2436,24 @@ impl TargetEncoder {
         let n_samples = cols_data[0].len();
         let n_targets = y_cols.len();
 
-        let categories: Vec<Vec<CatValue>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
-                if let Some(ec) = explicit_categories {
-                    ec[j].clone()
-                } else {
-                    unique_sorted_with_counts(&cols_data[j]).0
-                }
-            })
-            .collect();
+        let use_par = should_parallelize_cols(n_samples, n_features);
+        let categories: Vec<Vec<CatValue>> = map_range_maybe_par(n_features, use_par, |j| {
+            if let Some(ec) = explicit_categories {
+                ec[j].clone()
+            } else {
+                unique_sorted_with_counts(&cols_data[j]).0
+            }
+        });
 
         let maps: Vec<HashMap<CatValue, usize>> =
             categories.iter().map(|c| build_cat_map(c)).collect();
 
-        let ord_cols: Vec<Vec<Option<usize>>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
-                cols_data[j]
-                    .iter()
-                    .map(|v| maps[j].get(v).copied())
-                    .collect()
-            })
-            .collect();
+        let ord_cols: Vec<Vec<Option<usize>>> = map_range_maybe_par(n_features, use_par, |j| {
+            cols_data[j]
+                .iter()
+                .map(|v| maps[j].get(v).copied())
+                .collect()
+        });
 
         let mut target_means = Vec::with_capacity(n_targets);
         let mut target_vars = Vec::with_capacity(n_targets);
@@ -2514,15 +2511,16 @@ impl TargetEncoder {
         let categories = self.categories_.as_ref().ok_or(OchreError::NotFitted)?;
         let maps: Vec<HashMap<CatValue, usize>> =
             categories.iter().map(|c| build_cat_map(c)).collect();
-        let ord_cols: Vec<Vec<Option<usize>>> = (0..n_features)
-            .into_par_iter()
-            .map(|j| {
+        let ord_cols: Vec<Vec<Option<usize>>> = map_range_maybe_par(
+            n_features,
+            should_parallelize_cols(n_samples, n_features),
+            |j| {
                 cols_data[j]
                     .iter()
                     .map(|v| maps[j].get(v).copied())
                     .collect()
-            })
-            .collect();
+            },
+        );
 
         let n_folds = fold_ids.iter().copied().max().unwrap_or(0) + 1;
         let out_cols = n_features * n_targets;

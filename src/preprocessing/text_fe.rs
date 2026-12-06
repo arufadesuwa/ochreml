@@ -9,7 +9,9 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
-use rayon::prelude::*;
+use crate::preprocessing::math_utils::{
+    map_range_maybe_par, map_slice_maybe_par, should_parallelize_batch, should_parallelize_cols,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const TAG_DICT_VECTORIZER: u8 = 28;
@@ -145,10 +147,12 @@ impl FeatureHasher {
         let n_feat = self.n_features;
         let alt = self.alternate_sign;
 
-        let per_row: Vec<Vec<(usize, f64)>> = rows
-            .par_iter()
-            .map(|items| hash_row_pairs(items, n_feat, alt))
-            .collect();
+        let total_pairs: usize = rows.iter().map(Vec::len).sum();
+        let per_row: Vec<Vec<(usize, f64)>> = map_slice_maybe_par(
+            rows,
+            should_parallelize_batch(n_rows, total_pairs),
+            |items| hash_row_pairs(items, n_feat, alt),
+        );
 
         let total_nnz: usize = per_row.iter().map(|r| r.len()).sum();
         let mut data = Vec::with_capacity(total_nnz);
@@ -253,9 +257,9 @@ impl DictVectorizer {
         let n_cols = self.feature_names_.as_ref().map_or(0, |f| f.len());
         let n_rows = rows.len();
 
-        let per_row: Vec<Vec<(usize, f64)>> = rows
-            .par_iter()
-            .map(|row| {
+        let total_pairs: usize = rows.iter().map(Vec::len).sum();
+        let per_row: Vec<Vec<(usize, f64)>> =
+            map_slice_maybe_par(rows, should_parallelize_batch(n_rows, total_pairs), |row| {
                 let mut acc: BTreeMap<usize, f64> = BTreeMap::new();
                 for (k, v) in row {
                     if let Some(&idx) = vocab.get(k) {
@@ -263,8 +267,7 @@ impl DictVectorizer {
                     }
                 }
                 acc.into_iter().filter(|&(_, v)| v != 0.0).collect()
-            })
-            .collect();
+            });
 
         let total_nnz: usize = per_row.iter().map(|r| r.len()).sum();
         let mut data = Vec::with_capacity(total_nnz);
@@ -526,16 +529,19 @@ impl CountVectorizer {
         let stop = &self.stop_words;
         let analyzer = self.analyzer.as_str();
 
-        docs.par_iter()
-            .map(|doc| match analyzer {
+        let total_bytes: usize = docs.iter().map(String::len).sum();
+        map_slice_maybe_par(
+            docs,
+            should_parallelize_batch(docs.len(), total_bytes),
+            |doc| match analyzer {
                 "char" => extract_char_ngrams(doc, lowercase, min_n, max_n, false),
                 "char_wb" => extract_char_ngrams(doc, lowercase, min_n, max_n, true),
                 _ => {
                     let toks = tokenize_default_words(doc, lowercase);
                     extract_word_ngrams(&toks, min_n, max_n, stop)
                 }
-            })
-            .collect()
+            },
+        )
     }
 
     pub fn fit_from_tokenized(&mut self, docs_tokens: &[Vec<String>]) -> OchreResult<()> {
@@ -614,9 +620,11 @@ impl CountVectorizer {
         let n_rows = docs_tokens.len();
         let binary = self.binary;
 
-        let per_row: Vec<Vec<(usize, f64)>> = docs_tokens
-            .par_iter()
-            .map(|toks| {
+        let total_tokens: usize = docs_tokens.iter().map(Vec::len).sum();
+        let per_row: Vec<Vec<(usize, f64)>> = map_slice_maybe_par(
+            docs_tokens,
+            should_parallelize_batch(n_rows, total_tokens),
+            |toks| {
                 let mut counts: BTreeMap<usize, f64> = BTreeMap::new();
                 for t in toks {
                     if let Some(&idx) = vocab.get(t) {
@@ -628,8 +636,8 @@ impl CountVectorizer {
                     }
                 }
                 counts.into_iter().collect()
-            })
-            .collect();
+            },
+        );
 
         let total_nnz: usize = per_row.iter().map(|r| r.len()).sum();
         let mut data = Vec::with_capacity(total_nnz);
@@ -844,10 +852,9 @@ impl TfidfTransformer {
 
         let cols = x.cols;
         let rows = x.rows;
-        let df: Vec<usize> = (0..cols)
-            .into_par_iter()
-            .map(|j| (0..rows).filter(|&r| x.data[r * cols + j] != 0.0).count())
-            .collect();
+        let df: Vec<usize> = map_range_maybe_par(cols, should_parallelize_cols(rows, cols), |j| {
+            (0..rows).filter(|&r| x.data[r * cols + j] != 0.0).count()
+        });
         let add = if self.smooth_idf { 1.0 } else { 0.0 };
         let n_s = (rows as f64) + add;
         let idf: Vec<f64> = df
@@ -1043,16 +1050,19 @@ impl HashingVectorizer {
         let lowercase = self.lowercase;
         let stop = &self.stop_words;
         let analyzer = self.analyzer.as_str();
-        docs.par_iter()
-            .map(|doc| match analyzer {
+        let total_bytes: usize = docs.iter().map(String::len).sum();
+        map_slice_maybe_par(
+            docs,
+            should_parallelize_batch(docs.len(), total_bytes),
+            |doc| match analyzer {
                 "char" => extract_char_ngrams(doc, lowercase, min_n, max_n, false),
                 "char_wb" => extract_char_ngrams(doc, lowercase, min_n, max_n, true),
                 _ => {
                     let toks = tokenize_default_words(doc, lowercase);
                     extract_word_ngrams(&toks, min_n, max_n, stop)
                 }
-            })
-            .collect()
+            },
+        )
     }
 
     pub fn transform_from_tokenized(&self, docs_tokens: &[Vec<String>]) -> OchreResult<CsrParts> {
@@ -1061,9 +1071,11 @@ impl HashingVectorizer {
         let alt = self.alternate_sign;
         let binary = self.binary;
 
-        let per_row: Vec<Vec<(usize, f64)>> = docs_tokens
-            .par_iter()
-            .map(|toks| {
+        let total_tokens: usize = docs_tokens.iter().map(Vec::len).sum();
+        let per_row: Vec<Vec<(usize, f64)>> = map_slice_maybe_par(
+            docs_tokens,
+            should_parallelize_batch(n_rows, total_tokens),
+            |toks| {
                 let pairs: Vec<(String, f64)> = toks.iter().map(|t| (t.clone(), 1.0)).collect();
                 let mut cols = hash_row_pairs(&pairs, n_feat, alt);
                 if binary {
@@ -1072,8 +1084,8 @@ impl HashingVectorizer {
                     }
                 }
                 cols
-            })
-            .collect();
+            },
+        );
 
         let total_nnz: usize = per_row.iter().map(|r| r.len()).sum();
         let mut data = Vec::with_capacity(total_nnz);

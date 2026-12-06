@@ -11,7 +11,8 @@ use crate::dit_io::{
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
 use crate::preprocessing::math_utils::{
-    compute_nan_col_stats, handle_zeros_in_scale, ndtri, percentile_sorted,
+    compute_nan_col_stats, handle_zeros_in_scale, map_range_maybe_par, ndtri, percentile_sorted,
+    should_parallelize_cols, should_parallelize_matrix,
 };
 use crate::primitives::{cpu_col_scale_shift_clipped, cpu_col_scale_shift_inplace};
 use rayon::prelude::*;
@@ -686,9 +687,8 @@ impl RobustScaler {
         self.device_ = Some(self.device.to_string());
 
         let (q_min, q_max) = self.quantile_range;
-        let per_col: Vec<(f64, f64)> = (0..cols)
-            .into_par_iter()
-            .map(|j| {
+        let per_col: Vec<(f64, f64)> =
+            map_range_maybe_par(cols, should_parallelize_cols(rows, cols), |j| {
                 let mut vals: Vec<f64> = (0..rows)
                     .map(|r| x.data[r * cols + j])
                     .filter(|v| !v.is_nan())
@@ -701,8 +701,7 @@ impl RobustScaler {
                 let ql = percentile_sorted(&vals, q_min);
                 let qh = percentile_sorted(&vals, q_max);
                 (med, handle_zeros_in_scale(qh - ql))
-            })
-            .collect();
+            });
 
         if self.with_centering {
             self.center_ = Some(per_col.iter().map(|&(c, _)| c).collect());
@@ -896,7 +895,7 @@ pub fn normalize_matrix(x: &Matrix, norm: &str, axis: usize) -> OchreResult<(Mat
             }
         };
 
-        if x.rows * cols < 16_384 {
+        if !should_parallelize_matrix(x.rows, cols) {
             out.chunks_exact_mut(cols)
                 .zip(x.data.chunks_exact(cols))
                 .zip(norms.iter_mut())
@@ -913,9 +912,8 @@ pub fn normalize_matrix(x: &Matrix, norm: &str, axis: usize) -> OchreResult<(Mat
     // axis == 0: column-wise normalization
     let rows = x.rows;
     let cols = x.cols;
-    let norms: Vec<f64> = (0..cols)
-        .into_par_iter()
-        .map(|j| match norm {
+    let norms: Vec<f64> =
+        map_range_maybe_par(cols, should_parallelize_cols(rows, cols), |j| match norm {
             "l1" => (0..rows).map(|r| x.data[r * cols + j].abs()).sum::<f64>(),
             "l2" => (0..rows)
                 .map(|r| {
@@ -925,8 +923,7 @@ pub fn normalize_matrix(x: &Matrix, norm: &str, axis: usize) -> OchreResult<(Mat
                 .sum::<f64>()
                 .sqrt(),
             _ => (0..rows).fold(0.0f64, |acc, r| acc.max(x.data[r * cols + j].abs())),
-        })
-        .collect();
+        });
     let inv_scale: Vec<f64> = norms
         .iter()
         .map(|&n| if n == 0.0 { 1.0 } else { 1.0 / n })
@@ -973,7 +970,7 @@ pub fn normalize_matrix_inplace_opt(
                     }
                 }
             };
-            if x.rows * cols < 16_384 {
+            if !should_parallelize_matrix(x.rows, cols) {
                 x.data.chunks_exact_mut(cols).for_each(process_no_norm);
             } else {
                 x.data.par_chunks_mut(cols).for_each(process_no_norm);
@@ -995,7 +992,7 @@ pub fn normalize_matrix_inplace_opt(
                 }
             }
         };
-        if x.rows * cols < 16_384 {
+        if !should_parallelize_matrix(x.rows, cols) {
             x.data
                 .chunks_exact_mut(cols)
                 .zip(norms.iter_mut())
@@ -1011,9 +1008,8 @@ pub fn normalize_matrix_inplace_opt(
 
     let rows = x.rows;
     let cols = x.cols;
-    let norms: Vec<f64> = (0..cols)
-        .into_par_iter()
-        .map(|j| match norm {
+    let norms: Vec<f64> =
+        map_range_maybe_par(cols, should_parallelize_cols(rows, cols), |j| match norm {
             "l1" => (0..rows).map(|r| x.data[r * cols + j].abs()).sum::<f64>(),
             "l2" => (0..rows)
                 .map(|r| {
@@ -1023,8 +1019,7 @@ pub fn normalize_matrix_inplace_opt(
                 .sum::<f64>()
                 .sqrt(),
             _ => (0..rows).fold(0.0f64, |acc, r| acc.max(x.data[r * cols + j].abs())),
-        })
-        .collect();
+        });
     let inv_scale: Vec<f64> = norms
         .iter()
         .map(|&n| if n == 0.0 { 1.0 } else { 1.0 / n })

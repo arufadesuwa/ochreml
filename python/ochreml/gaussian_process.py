@@ -56,7 +56,7 @@ def _parse_kernel_descriptor(
     noise_level: float,
     rq_alpha: float,
 ) -> Tuple[str, float, float, float, float, float]:
-    """Normalize string or simple kernel descriptors into Rust constructor parameters (*≧ω≦*)."""
+    """Normalize string, dict, or scikit-learn kernel descriptors into Rust parameters (*≧ω≦*)."""
     if kernel is None:
         return "rbf", float(length_scale), float(constant_value), float(nu), float(noise_level), float(rq_alpha)
     if isinstance(kernel, str):
@@ -72,6 +72,32 @@ def _parse_kernel_descriptor(
             float(kernel.get("rq_alpha", kernel.get("alpha", rq_alpha))),
         )
     cls_name = type(kernel).__name__.lower()
+    if cls_name == "product" and hasattr(kernel, "k1") and hasattr(kernel, "k2"):
+        k1_name = type(kernel.k1).__name__.lower()
+        k2_name = type(kernel.k2).__name__.lower()
+        if "constant" in k1_name:
+            cv = float(getattr(kernel.k1, "constant_value", constant_value))
+            return _parse_kernel_descriptor(kernel.k2, length_scale, cv, nu, noise_level, rq_alpha)
+        if "constant" in k2_name:
+            cv = float(getattr(kernel.k2, "constant_value", constant_value))
+            return _parse_kernel_descriptor(kernel.k1, length_scale, cv, nu, noise_level, rq_alpha)
+    if cls_name == "sum" and hasattr(kernel, "k1") and hasattr(kernel, "k2"):
+        k1_name = type(kernel.k1).__name__.lower()
+        k2_name = type(kernel.k2).__name__.lower()
+        if "white" in k2_name:
+            nl = float(getattr(kernel.k2, "noise_level", noise_level))
+            base_k, ls, cv, nu_v, _, rqa = _parse_kernel_descriptor(
+                kernel.k1, length_scale, constant_value, nu, nl, rq_alpha
+            )
+            if base_k == "rbf":
+                return "rbf_white", ls, cv, nu_v, nl, rqa
+        if "white" in k1_name:
+            nl = float(getattr(kernel.k1, "noise_level", noise_level))
+            base_k, ls, cv, nu_v, _, rqa = _parse_kernel_descriptor(
+                kernel.k2, length_scale, constant_value, nu, nl, rq_alpha
+            )
+            if base_k == "rbf":
+                return "rbf_white", ls, cv, nu_v, nl, rqa
     if "rbf" in cls_name:
         return (
             "rbf",
@@ -111,6 +137,44 @@ def _parse_kernel_descriptor(
     raise ValueError(f"Unsupported kernel descriptor: {kernel!r} ( >_< )")
 
 
+def _validate_gpr_optimizer(optimizer: Optional[str]) -> Optional[str]:
+    if optimizer is None:
+        return None
+    if isinstance(optimizer, str) and optimizer.strip().lower() in ("fmin_l_bfgs_b", "lbfgs"):
+        return optimizer
+    raise ValueError(
+        f"Unsupported optimizer: {optimizer!r}. Supported: 'fmin_l_bfgs_b', 'lbfgs', or None ( >_< )"
+    )
+
+
+def _resolve_gpr_optimize(
+    kernel: Optional[Union[str, dict, Any]],
+    length_scale: Optional[float],
+    constant_value: Optional[float],
+    noise_level: Optional[float],
+    rq_alpha: Optional[float],
+    optimize_hyperparams: Optional[bool],
+    n_restarts_optimizer: int,
+    optimizer: Optional[str],
+) -> bool:
+    """Match scikit-learn's default LML optimization unless fixed kernel hyperparameters or optimizer=None are requested."""
+    if optimize_hyperparams is not None:
+        return bool(optimize_hyperparams)
+    if optimizer is None:
+        return False
+    if n_restarts_optimizer > 0:
+        return True
+    if kernel is not None and not isinstance(kernel, (str, dict)) and hasattr(kernel, "n_dims"):
+        return int(kernel.n_dims) > 0
+    if isinstance(kernel, dict) and any(
+        key in kernel for key in ("length_scale", "constant_value", "noise_level", "rq_alpha", "alpha")
+    ):
+        return False
+    if any(v is not None for v in (length_scale, constant_value, noise_level, rq_alpha)):
+        return False
+    return True
+
+
 class GaussianProcessRegressor:
     """
     Gaussian Process Regressor (＾▽＾)
@@ -119,22 +183,25 @@ class GaussianProcessRegressor:
 
     Parameters
     ----------
-    kernel : str, dict, or None, default='rbf'
+    kernel : str, dict, kernel object, or None, default=None
         Kernel specification ('rbf', 'matern', 'white', 'rational_quadratic', 'rbf_white').
-    length_scale : float, default=1.0
-        Length scale of the kernel (> 0).
-    constant_value : float, default=1.0
-        Constant variance scale of the kernel (> 0).
+        When None, defaults to 'rbf' (ConstantKernel(1.0) * RBF(1.0)) with LML optimization.
+    length_scale : float or None, default=None
+        Length scale of the kernel (> 0). Defaults to 1.0.
+    constant_value : float or None, default=None
+        Constant variance scale of the kernel (> 0). Defaults to 1.0.
     nu : float, default=1.5
         Smoothness parameter for Matern kernel (0.5, 1.5, or 2.5).
     alpha : float, default=1e-10
         Value added to the diagonal of the kernel matrix during fitting (>= 0).
-    noise_level : float, default=1.0
-        Noise variance for 'white' and 'rbf_white' kernels (> 0).
-    rq_alpha : float, default=1.0
-        Scale mixture parameter for 'rational_quadratic' kernel (> 0).
-    optimize_hyperparams : bool, default=False
+    noise_level : float or None, default=None
+        Noise variance for 'white' and 'rbf_white' kernels (> 0). Defaults to 1.0.
+    rq_alpha : float or None, default=None
+        Scale mixture parameter for 'rational_quadratic' kernel (> 0). Defaults to 1.0.
+    optimize_hyperparams : bool or None, default=None
         Whether to optimize kernel hyperparameters by maximizing log marginal likelihood.
+        When None, defaults to True (matching scikit-learn) unless ``optimizer=None`` or
+        explicit fixed kernel hyperparameters are provided without ``n_restarts_optimizer > 0``.
     n_restarts_optimizer : int, default=0
         Number of restarts of the optimizer for finding kernel parameters maximizing LML.
     normalize_y : bool, default=False
@@ -143,25 +210,44 @@ class GaussianProcessRegressor:
         Random seed used for optimizer restarts.
     device : str or None, default=None
         Target compute device ('auto', 'cpu', 'cuda:0', etc.).
+    optimizer : str or None, default='fmin_l_bfgs_b'
+        Scikit-learn-compatible optimizer selector ('fmin_l_bfgs_b', 'lbfgs', or None to disable).
     """
 
     def __init__(
         self,
-        kernel: Optional[Union[str, dict, Any]] = "rbf",
-        length_scale: float = 1.0,
-        constant_value: float = 1.0,
+        kernel: Optional[Union[str, dict, Any]] = None,
+        length_scale: Optional[float] = None,
+        constant_value: Optional[float] = None,
         nu: float = 1.5,
         alpha: float = 1e-10,
-        noise_level: float = 1.0,
-        rq_alpha: float = 1.0,
-        optimize_hyperparams: bool = False,
+        noise_level: Optional[float] = None,
+        rq_alpha: Optional[float] = None,
+        optimize_hyperparams: Optional[bool] = None,
         n_restarts_optimizer: int = 0,
         normalize_y: bool = False,
         random_state: Optional[int] = None,
         device: Optional[str] = None,
+        optimizer: Optional[str] = "fmin_l_bfgs_b",
     ):
+        valid_optimizer = _validate_gpr_optimizer(optimizer)
+        ls_in = 1.0 if length_scale is None else float(length_scale)
+        cv_in = 1.0 if constant_value is None else float(constant_value)
+        nl_in = 1.0 if noise_level is None else float(noise_level)
+        rqa_in = 1.0 if rq_alpha is None else float(rq_alpha)
         k_str, ls, cv, nu_v, nl, rqa = _parse_kernel_descriptor(
-            kernel, length_scale, constant_value, nu, noise_level, rq_alpha
+            kernel, ls_in, cv_in, nu, nl_in, rqa_in
+        )
+        n_restarts = int(n_restarts_optimizer)
+        opt_flag = _resolve_gpr_optimize(
+            kernel,
+            length_scale,
+            constant_value,
+            noise_level,
+            rq_alpha,
+            optimize_hyperparams,
+            n_restarts,
+            valid_optimizer,
         )
         self.kernel = k_str
         self.length_scale = ls
@@ -170,11 +256,12 @@ class GaussianProcessRegressor:
         self.alpha = float(alpha)
         self.noise_level = nl
         self.rq_alpha = rqa
-        self.optimize_hyperparams = bool(optimize_hyperparams)
-        self.n_restarts_optimizer = int(n_restarts_optimizer)
+        self.optimize_hyperparams = opt_flag
+        self.n_restarts_optimizer = n_restarts
         self.normalize_y = bool(normalize_y)
         self.random_state = random_state
         self.device = _resolve_device(device)
+        self.optimizer = valid_optimizer if opt_flag else None
         self._model = _RustGaussianProcessRegressor(
             kernel=self.kernel,
             length_scale=self.length_scale,
@@ -203,6 +290,7 @@ class GaussianProcessRegressor:
         self.normalize_y = bool(self._model.normalize_y)
         self.random_state = self._model.random_state
         self.device = self._model.device_ or _resolve_device(None)
+        self.optimizer = "fmin_l_bfgs_b" if self.optimize_hyperparams else None
 
     @classmethod
     def _from_rust(

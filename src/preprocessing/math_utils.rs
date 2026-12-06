@@ -6,6 +6,80 @@ use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
 use rayon::prelude::*;
 
+/// Minimum element/work count before dispatching lightweight loops to Rayon,
+/// avoiding thread-pool synchronization overhead on high-core-count machines (＾ω＾).
+pub const PARALLEL_ELEM_THRESHOLD: usize = 65_536;
+
+/// Minimum column count required before parallelizing across feature columns.
+pub const PARALLEL_COL_THRESHOLD: usize = 64;
+
+/// Returns `true` when a 1D or flat workload is large enough to amortize Rayon overhead.
+#[inline]
+pub fn should_parallelize_elems(len: usize) -> bool {
+    len >= PARALLEL_ELEM_THRESHOLD
+}
+
+/// Returns `true` when a 2D row-parallel workload is large enough to amortize Rayon overhead.
+#[inline]
+pub fn should_parallelize_matrix(rows: usize, cols: usize) -> bool {
+    rows >= 2 && rows.saturating_mul(cols) >= PARALLEL_ELEM_THRESHOLD
+}
+
+/// Returns `true` when a column-parallel loop has enough columns and total elements for Rayon.
+#[inline]
+pub fn should_parallelize_cols(rows: usize, cols: usize) -> bool {
+    cols >= PARALLEL_COL_THRESHOLD && rows.saturating_mul(cols) >= PARALLEL_ELEM_THRESHOLD
+}
+
+/// Returns `true` when a variable-length batch (documents, token rows, dicts) warrants Rayon.
+#[inline]
+pub fn should_parallelize_batch(n_items: usize, total_work: usize) -> bool {
+    n_items >= 2 && total_work >= PARALLEL_ELEM_THRESHOLD
+}
+
+/// Map `0..len` either sequentially or via Rayon depending on `parallel`.
+#[inline]
+pub fn map_range_maybe_par<T, F>(len: usize, parallel: bool, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync + Send,
+{
+    if parallel {
+        (0..len).into_par_iter().map(f).collect()
+    } else {
+        (0..len).map(f).collect()
+    }
+}
+
+/// Fallibly map `0..len` either sequentially or via Rayon depending on `parallel`.
+#[inline]
+pub fn try_map_range_maybe_par<T, F>(len: usize, parallel: bool, f: F) -> OchreResult<Vec<T>>
+where
+    T: Send,
+    F: Fn(usize) -> OchreResult<T> + Sync + Send,
+{
+    if parallel {
+        (0..len).into_par_iter().map(f).collect()
+    } else {
+        (0..len).map(f).collect()
+    }
+}
+
+/// Map slice items either sequentially or via Rayon depending on `parallel`.
+#[inline]
+pub fn map_slice_maybe_par<S, T, F>(items: &[S], parallel: bool, f: F) -> Vec<T>
+where
+    S: Sync,
+    T: Send,
+    F: Fn(&S) -> T + Sync + Send,
+{
+    if parallel {
+        items.par_iter().map(f).collect()
+    } else {
+        items.iter().map(f).collect()
+    }
+}
+
 /// Match `sklearn.preprocessing._data._handle_zeros_in_scale` (`scale < 10 * eps`).
 #[inline]
 pub fn handle_zeros_in_scale(scale: f64) -> f64 {
@@ -19,7 +93,7 @@ pub fn handle_zeros_in_scale(scale: f64) -> f64 {
 /// Fast check whether any value in a slice is NaN.
 #[inline]
 pub fn slice_has_nan(data: &[f64]) -> bool {
-    if data.len() < 16_384 {
+    if !should_parallelize_elems(data.len()) {
         data.iter().any(|v| v.is_nan())
     } else {
         data.par_chunks(4096)
@@ -430,9 +504,8 @@ pub fn compute_nan_col_stats(
 
     let cols = x.cols;
     let rows = x.rows;
-    let per_col: Vec<(f64, f64, f64, f64, f64)> = (0..cols)
-        .into_par_iter()
-        .map(|j| {
+    let per_col: Vec<(f64, f64, f64, f64, f64)> =
+        map_range_maybe_par(cols, should_parallelize_cols(rows, cols), |j| {
             let mut w_sum = 0.0;
             let mut mean = 0.0;
             let mut m2 = 0.0;
@@ -466,8 +539,7 @@ pub fn compute_nan_col_stats(
                 let var = (m2 / w_sum).max(0.0);
                 (mean, var, min_v, max_v, w_sum)
             }
-        })
-        .collect();
+        });
 
     let mut mean = Vec::with_capacity(cols);
     let mut var = Vec::with_capacity(cols);

@@ -10,7 +10,9 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
-use crate::preprocessing::math_utils::percentile_sorted;
+use crate::preprocessing::math_utils::{
+    map_range_maybe_par, percentile_sorted, should_parallelize_cols, should_parallelize_matrix,
+};
 use rayon::prelude::*;
 
 pub const TAG_KERNEL_CENTERER: u8 = 13;
@@ -216,7 +218,7 @@ impl PolynomialFeatures {
             }
         };
 
-        if x.rows * n_out < 16_384 {
+        if !should_parallelize_matrix(x.rows, n_out) {
             out.chunks_exact_mut(n_out)
                 .zip(x.data.chunks_exact(cols))
                 .for_each(process_row);
@@ -499,20 +501,17 @@ impl SplineTransformer {
                 })
                 .collect()
         } else if self.knots_mode == "quantile" {
-            (0..cols)
-                .into_par_iter()
-                .map(|j| {
-                    let mut col_vals: Vec<f64> = (0..rows).map(|r| x.data[r * cols + j]).collect();
-                    col_vals.sort_by(|a, b| a.total_cmp(b));
-                    let base: Vec<f64> = (0..self.n_knots)
-                        .map(|i| {
-                            let q = 100.0 * (i as f64) / ((self.n_knots - 1) as f64);
-                            percentile_sorted(&col_vals, q)
-                        })
-                        .collect();
-                    build_extended_knots(&base, self.degree, periodic)
-                })
-                .collect()
+            map_range_maybe_par(cols, should_parallelize_cols(rows, cols), |j| {
+                let mut col_vals: Vec<f64> = (0..rows).map(|r| x.data[r * cols + j]).collect();
+                col_vals.sort_by(|a, b| a.total_cmp(b));
+                let base: Vec<f64> = (0..self.n_knots)
+                    .map(|i| {
+                        let q = 100.0 * (i as f64) / ((self.n_knots - 1) as f64);
+                        percentile_sorted(&col_vals, q)
+                    })
+                    .collect();
+                build_extended_knots(&base, self.degree, periodic)
+            })
         } else {
             return Err(OchreError::InvalidParameter(format!(
                 "knots must be 'uniform', 'quantile', or array-like, got '{}' ( >_< )",
@@ -666,7 +665,7 @@ impl SplineTransformer {
             }
         };
 
-        if x.rows * n_out_total < 16_384 {
+        if !should_parallelize_matrix(x.rows, n_out_total) {
             out.chunks_exact_mut(n_out_total)
                 .zip(x.data.chunks_exact(cols))
                 .for_each(process_row);
@@ -762,7 +761,7 @@ fn compute_kernel_col_means(k: &Matrix, device: &DeviceType) -> OchreResult<Vec<
         return Ok(get_backend(device).col_reduce_stats(k, None)?.mean);
     }
     let inv_rows = 1.0 / rows as f64;
-    let mut means = if rows.saturating_mul(cols) >= 65_536 && rows >= 512 {
+    let mut means = if should_parallelize_matrix(rows, cols) && rows >= 512 {
         k.data
             .par_chunks(1024 * cols)
             .map(|chunk| {
@@ -860,7 +859,7 @@ impl KernelCenterer {
                 *dst = *dst - fr + shift;
             }
         };
-        if k.rows * cols < 16_384 {
+        if !should_parallelize_matrix(k.rows, cols) {
             k.data.chunks_exact_mut(cols).for_each(process_row);
         } else {
             k.data.par_chunks_mut(cols).for_each(process_row);

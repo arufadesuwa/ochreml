@@ -63,10 +63,11 @@ impl<'a> Backend<'a> {
         }
 
         #[cfg(feature = "tpu-pjrt")]
-        if let Backend::Tpu(id) = self {
-            if let Some(res) = crate::backends::tpu::tpu_matmul(*id, a, b) {
-                return res;
-            }
+        if let Backend::Tpu(id) = self
+            && crate::backends::tpu::should_dispatch_tpu_matmul(a.rows, a.cols, b.cols)
+            && let Some(res) = crate::backends::tpu::tpu_matmul(*id, a, b)
+        {
+            return res;
         }
 
         a.matmul(b)
@@ -105,10 +106,11 @@ impl<'a> Backend<'a> {
         }
 
         #[cfg(feature = "tpu-pjrt")]
-        if let Backend::Tpu(id) = self {
-            if let Some(res) = crate::backends::tpu::tpu_matmul_at_b(*id, a, b) {
-                return res;
-            }
+        if let Backend::Tpu(id) = self
+            && crate::backends::tpu::should_dispatch_tpu_matmul(a.cols, a.rows, b.cols)
+            && let Some(res) = crate::backends::tpu::tpu_matmul_at_b(*id, a, b)
+        {
+            return res;
         }
 
         cpu_matmul_at_b(a, b)
@@ -147,10 +149,11 @@ impl<'a> Backend<'a> {
         }
 
         #[cfg(feature = "tpu-pjrt")]
-        if let Backend::Tpu(id) = self {
-            if let Some(res) = crate::backends::tpu::tpu_matvec(*id, a, v) {
-                return res;
-            }
+        if let Backend::Tpu(id) = self
+            && crate::backends::tpu::should_dispatch_tpu_matmul(a.rows, a.cols, 1)
+            && let Some(res) = crate::backends::tpu::tpu_matvec(*id, a, v)
+        {
+            return res;
         }
 
         a.matvec(v)
@@ -223,8 +226,9 @@ impl<'a> Backend<'a> {
             }
             Backend::Tpu(_id) => {
                 #[cfg(feature = "tpu-pjrt")]
-                if let Some(res) =
-                    crate::backends::tpu::tpu_compute_normal_equation(*_id, x, y, fit_intercept)
+                if crate::backends::tpu::should_dispatch_tpu_normal_eq(x.rows, x.cols)
+                    && let Some(res) =
+                        crate::backends::tpu::tpu_compute_normal_equation(*_id, x, y, fit_intercept)
                 {
                     return res;
                 }
@@ -327,13 +331,15 @@ impl<'a> Backend<'a> {
             }
             Backend::Tpu(_id) => {
                 #[cfg(feature = "tpu-pjrt")]
-                if let Some(res) = crate::backends::tpu::tpu_compute_normal_equation_multi(
-                    *_id,
-                    x,
-                    y,
-                    sample_weight,
-                    fit_intercept,
-                ) {
+                if crate::backends::tpu::should_dispatch_tpu_normal_eq_multi(x.rows, x.cols, y.cols)
+                    && let Some(res) = crate::backends::tpu::tpu_compute_normal_equation_multi(
+                        *_id,
+                        x,
+                        y,
+                        sample_weight,
+                        fit_intercept,
+                    )
+                {
                     return res;
                 }
 
@@ -453,7 +459,7 @@ fn cpu_normal_equation_multi(
 }
 
 // Cache-friendly A^T * B on CPU without allocating explicit A^T
-fn cpu_matmul_at_b(a: &Matrix, b: &Matrix) -> OchreResult<Matrix> {
+pub(crate) fn cpu_matmul_at_b(a: &Matrix, b: &Matrix) -> OchreResult<Matrix> {
     let p = a.cols;
     let k = b.cols;
     let mut out = Matrix::zeros(p, k);
@@ -509,5 +515,51 @@ mod tests {
         let c = Matrix::from_2d(&[vec![1.0, 0.0], vec![0.0, 2.0]]).unwrap();
         let mm = backend.matmul(&a, &c).unwrap();
         assert_eq!(mm.data, vec![1.0, 4.0, 3.0, 8.0, 5.0, 12.0]);
+    }
+
+    #[test]
+    fn test_tpu_backend_sub_threshold_cpu_fallback_parity() {
+        let cpu = Backend::Cpu;
+        let tpu = Backend::Tpu(0);
+
+        let a = Matrix::from_2d(&[
+            vec![1.0, 2.0, 3.0],
+            vec![4.0, 5.0, 6.0],
+            vec![7.0, 8.0, 9.0],
+            vec![10.0, 11.0, 12.0],
+        ])
+        .unwrap();
+        let b = Matrix::from_2d(&[vec![2.0, -1.0], vec![0.5, 3.0], vec![-2.0, 1.0]]).unwrap();
+        let b_same_rows = Matrix::from_2d(&[
+            vec![1.0, -1.0],
+            vec![2.0, 0.5],
+            vec![3.0, 1.5],
+            vec![4.0, -2.0],
+        ])
+        .unwrap();
+        let v = vec![1.0, -2.0, 0.5];
+        let y_1d = vec![1.5, 2.5, 3.5, 4.5];
+        let sw = vec![1.0, 2.0, 0.5, 1.5];
+
+        assert_eq!(tpu.matmul(&a, &b).unwrap(), cpu.matmul(&a, &b).unwrap());
+        assert_eq!(
+            tpu.matmul_at_b(&a, &b_same_rows).unwrap(),
+            cpu.matmul_at_b(&a, &b_same_rows).unwrap()
+        );
+        assert_eq!(tpu.matvec(&a, &v).unwrap(), cpu.matvec(&a, &v).unwrap());
+
+        let (tpu_xtx, tpu_xty) = tpu.compute_normal_equation(&a, &y_1d, true).unwrap();
+        let (cpu_xtx, cpu_xty) = cpu.compute_normal_equation(&a, &y_1d, true).unwrap();
+        assert_eq!(tpu_xtx, cpu_xtx);
+        assert_eq!(tpu_xty, cpu_xty);
+
+        let (tpu_mxtx, tpu_mxty) = tpu
+            .compute_normal_equation_multi(&a, &b_same_rows, Some(&sw), true)
+            .unwrap();
+        let (cpu_mxtx, cpu_mxty) = cpu
+            .compute_normal_equation_multi(&a, &b_same_rows, Some(&sw), true)
+            .unwrap();
+        assert_eq!(tpu_mxtx, cpu_mxtx);
+        assert_eq!(tpu_mxty, cpu_mxty);
     }
 }

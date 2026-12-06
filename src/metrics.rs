@@ -5,6 +5,7 @@ use crate::backend::get_backend;
 use crate::device::parse_device;
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
+use crate::preprocessing::math_utils::{PARALLEL_ELEM_THRESHOLD, should_parallelize_matrix};
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, buffer_to_typed_1d,
 };
@@ -976,63 +977,16 @@ pub fn silhouette_score_core(
                 let c_rows = end - start;
                 let chunk = Matrix::from_vec(c_rows, d, x.data[start * d..end * d].to_vec())?;
                 let dist_sq = backend.pairwise_l2_sq(&chunk, x)?;
-                let chunk_s: f64 = (0..c_rows)
-                    .into_par_iter()
-                    .map(|local_i| {
-                        let global_i = start + local_i;
-                        let ci = enc[global_i];
-                        if counts[ci] <= 1 {
-                            return 0.0;
-                        }
-                        let row = &dist_sq.data[local_i * n..(local_i + 1) * n];
-                        let mut cluster_sums = vec![0.0; k];
-                        for j in 0..n {
-                            let dist = row[j].max(0.0).sqrt();
-                            cluster_sums[enc[j]] += dist;
-                        }
-                        let a_i = cluster_sums[ci] / ((counts[ci] - 1) as f64);
-                        let mut b_i = f64::INFINITY;
-                        for c in 0..k {
-                            if c != ci {
-                                let mean_c = cluster_sums[c] / (counts[c] as f64);
-                                if mean_c < b_i {
-                                    b_i = mean_c;
-                                }
-                            }
-                        }
-                        let denom = a_i.max(b_i);
-                        if denom == 0.0 {
-                            0.0
-                        } else {
-                            (b_i - a_i) / denom
-                        }
-                    })
-                    .sum();
-                total_s += chunk_s;
-                start = end;
-            }
-        }
-        "manhattan" | "cosine" => {
-            let is_cosine = metric == "cosine";
-            let sum_s: f64 = (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let ci = enc[i];
+                let score_local = |local_i: usize| -> f64 {
+                    let global_i = start + local_i;
+                    let ci = enc[global_i];
                     if counts[ci] <= 1 {
                         return 0.0;
                     }
-                    let xi = &x.data[i * d..(i + 1) * d];
+                    let row = &dist_sq.data[local_i * n..(local_i + 1) * n];
                     let mut cluster_sums = vec![0.0; k];
                     for j in 0..n {
-                        if i == j {
-                            continue;
-                        }
-                        let xj = &x.data[j * d..(j + 1) * d];
-                        let dist = if is_cosine {
-                            cosine_distance_row(xi, xj)
-                        } else {
-                            manhattan_distance_row(xi, xj)
-                        };
+                        let dist = row[j].max(0.0).sqrt();
                         cluster_sums[enc[j]] += dist;
                     }
                     let a_i = cluster_sums[ci] / ((counts[ci] - 1) as f64);
@@ -1051,8 +1005,60 @@ pub fn silhouette_score_core(
                     } else {
                         (b_i - a_i) / denom
                     }
-                })
-                .sum();
+                };
+                let chunk_s: f64 = if should_parallelize_matrix(c_rows, n) {
+                    (0..c_rows).into_par_iter().map(score_local).sum()
+                } else {
+                    (0..c_rows).map(score_local).sum()
+                };
+                total_s += chunk_s;
+                start = end;
+            }
+        }
+        "manhattan" | "cosine" => {
+            let is_cosine = metric == "cosine";
+            let score_row = |i: usize| -> f64 {
+                let ci = enc[i];
+                if counts[ci] <= 1 {
+                    return 0.0;
+                }
+                let xi = &x.data[i * d..(i + 1) * d];
+                let mut cluster_sums = vec![0.0; k];
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    let xj = &x.data[j * d..(j + 1) * d];
+                    let dist = if is_cosine {
+                        cosine_distance_row(xi, xj)
+                    } else {
+                        manhattan_distance_row(xi, xj)
+                    };
+                    cluster_sums[enc[j]] += dist;
+                }
+                let a_i = cluster_sums[ci] / ((counts[ci] - 1) as f64);
+                let mut b_i = f64::INFINITY;
+                for c in 0..k {
+                    if c != ci {
+                        let mean_c = cluster_sums[c] / (counts[c] as f64);
+                        if mean_c < b_i {
+                            b_i = mean_c;
+                        }
+                    }
+                }
+                let denom = a_i.max(b_i);
+                if denom == 0.0 {
+                    0.0
+                } else {
+                    (b_i - a_i) / denom
+                }
+            };
+            let sum_s: f64 =
+                if n >= 2 && n.saturating_mul(n).saturating_mul(d) >= PARALLEL_ELEM_THRESHOLD {
+                    (0..n).into_par_iter().map(score_row).sum()
+                } else {
+                    (0..n).map(score_row).sum()
+                };
             total_s = sum_s;
         }
         other => {

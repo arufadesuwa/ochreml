@@ -11,7 +11,10 @@ use crate::dit_io::{
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
 use crate::preprocessing::encoders::CatValue;
-use crate::preprocessing::math_utils::{percentile_sorted, slice_has_nan};
+use crate::preprocessing::math_utils::{
+    map_slice_maybe_par, percentile_sorted, should_parallelize_cols, should_parallelize_matrix,
+    slice_has_nan, try_map_range_maybe_par,
+};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -88,9 +91,13 @@ impl MissingIndicator {
         let mv = self.missing_values;
         let features: Vec<usize> = if self.features_mode == "all" {
             (0..cols).collect()
-        } else {
+        } else if should_parallelize_cols(rows, cols) {
             (0..cols)
                 .into_par_iter()
+                .filter(|&j| (0..rows).any(|r| is_missing_f64(x.data[r * cols + j], mv)))
+                .collect()
+        } else {
+            (0..cols)
                 .filter(|&j| (0..rows).any(|r| is_missing_f64(x.data[r * cols + j], mv)))
                 .collect()
         };
@@ -153,7 +160,7 @@ impl MissingIndicator {
                 }
             }
         };
-        if x.rows * n_out < 16_384 {
+        if !should_parallelize_matrix(x.rows, n_out) {
             x.data
                 .chunks_exact(expected)
                 .zip(out.chunks_exact_mut(n_out))
@@ -196,7 +203,7 @@ impl MissingIndicator {
                 }
             }
         };
-        if expected_len < 16_384 {
+        if !should_parallelize_matrix(x.rows, n_out) {
             x.data
                 .chunks_exact(expected)
                 .zip(out.chunks_exact_mut(n_out))
@@ -335,55 +342,52 @@ impl SimpleImputer {
                     _ => 0.0,
                 };
                 let strategy = self.strategy.as_str();
-                (0..cols)
-                    .into_par_iter()
-                    .map(|j| {
-                        let mut vals: Vec<f64> = (0..rows)
-                            .map(|r| x.data[r * cols + j])
-                            .filter(|&v| !is_missing_f64(v, mv))
-                            .collect();
-                        if vals.is_empty() {
-                            if strategy == "constant" {
-                                return Ok(CatValue::from_f64(fill_num));
-                            }
-                            return Ok(CatValue::Missing);
+                try_map_range_maybe_par(cols, should_parallelize_cols(rows, cols), |j| {
+                    let mut vals: Vec<f64> = (0..rows)
+                        .map(|r| x.data[r * cols + j])
+                        .filter(|&v| !is_missing_f64(v, mv))
+                        .collect();
+                    if vals.is_empty() {
+                        if strategy == "constant" {
+                            return Ok(CatValue::from_f64(fill_num));
                         }
-                        match strategy {
-                            "mean" => {
-                                let m = vals.iter().sum::<f64>() / vals.len() as f64;
-                                Ok(CatValue::from_f64(m))
-                            }
-                            "median" => {
-                                vals.sort_by(|a, b| a.total_cmp(b));
-                                Ok(CatValue::from_f64(percentile_sorted(&vals, 50.0)))
-                            }
-                            "most_frequent" => {
-                                vals.sort_by(|a, b| a.total_cmp(b));
-                                let mut best_val = vals[0];
-                                let mut best_cnt = 1usize;
-                                let mut cur_val = vals[0];
-                                let mut cur_cnt = 1usize;
-                                for &v in vals.iter().skip(1) {
-                                    if v == cur_val {
-                                        cur_cnt += 1;
-                                    } else {
-                                        if cur_cnt > best_cnt {
-                                            best_cnt = cur_cnt;
-                                            best_val = cur_val;
-                                        }
-                                        cur_val = v;
-                                        cur_cnt = 1;
+                        return Ok(CatValue::Missing);
+                    }
+                    match strategy {
+                        "mean" => {
+                            let m = vals.iter().sum::<f64>() / vals.len() as f64;
+                            Ok(CatValue::from_f64(m))
+                        }
+                        "median" => {
+                            vals.sort_by(|a, b| a.total_cmp(b));
+                            Ok(CatValue::from_f64(percentile_sorted(&vals, 50.0)))
+                        }
+                        "most_frequent" => {
+                            vals.sort_by(|a, b| a.total_cmp(b));
+                            let mut best_val = vals[0];
+                            let mut best_cnt = 1usize;
+                            let mut cur_val = vals[0];
+                            let mut cur_cnt = 1usize;
+                            for &v in vals.iter().skip(1) {
+                                if v == cur_val {
+                                    cur_cnt += 1;
+                                } else {
+                                    if cur_cnt > best_cnt {
+                                        best_cnt = cur_cnt;
+                                        best_val = cur_val;
                                     }
+                                    cur_val = v;
+                                    cur_cnt = 1;
                                 }
-                                if cur_cnt > best_cnt {
-                                    best_val = cur_val;
-                                }
-                                Ok(CatValue::from_f64(best_val))
                             }
-                            _ => Ok(CatValue::from_f64(fill_num)),
+                            if cur_cnt > best_cnt {
+                                best_val = cur_val;
+                            }
+                            Ok(CatValue::from_f64(best_val))
                         }
-                    })
-                    .collect::<OchreResult<Vec<CatValue>>>()?
+                        _ => Ok(CatValue::from_f64(fill_num)),
+                    }
+                })?
             };
 
         let mut keep_cols = Vec::with_capacity(cols);
@@ -521,22 +525,36 @@ impl SimpleImputer {
     pub fn transform_numeric_inplace(&self, x: &mut Matrix) -> OchreResult<()> {
         let (mv, fill_vals) = self.numeric_fill_params(x.cols)?;
         let cols = x.cols;
+        if x.rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let use_par = should_parallelize_matrix(x.rows, cols);
         if mv.is_nan() {
-            x.data.par_chunks_mut(cols).for_each(|row| {
+            let fill_row = |row: &mut [f64]| {
                 for (v, &fill) in row.iter_mut().zip(fill_vals.iter()) {
                     if v.is_nan() {
                         *v = fill;
                     }
                 }
-            });
+            };
+            if use_par {
+                x.data.par_chunks_mut(cols).for_each(fill_row);
+            } else {
+                x.data.chunks_exact_mut(cols).for_each(fill_row);
+            }
         } else {
-            x.data.par_chunks_mut(cols).for_each(|row| {
+            let fill_row = |row: &mut [f64]| {
                 for (v, &fill) in row.iter_mut().zip(fill_vals.iter()) {
                     if *v == mv {
                         *v = fill;
                     }
                 }
-            });
+            };
+            if use_par {
+                x.data.par_chunks_mut(cols).for_each(fill_row);
+            } else {
+                x.data.chunks_exact_mut(cols).for_each(fill_row);
+            }
         }
         Ok(())
     }
@@ -906,9 +924,10 @@ impl KNNImputer {
             let use_cpu_fast = matches!(self.device, DeviceType::Cpu)
                 || receiver_rows.len() * donors.len() < 16_384;
             let imputed_vals: Vec<(usize, f64)> = if use_cpu_fast {
-                receiver_rows
-                    .par_iter()
-                    .map(|&ri| {
+                map_slice_maybe_par(
+                    &receiver_rows,
+                    should_parallelize_matrix(receiver_rows.len(), donors.len()),
+                    |&ri| {
                         let d_row = &dist_sq_mat.data[ri * nf..(ri + 1) * nf];
                         let mut best: Vec<(f64, usize)> = Vec::with_capacity(k_eff + 1);
                         for (loc_d, &di) in donors.iter().enumerate() {
@@ -964,8 +983,8 @@ impl KNNImputer {
                             v_sum / w_sum
                         };
                         (ri, val)
-                    })
-                    .collect()
+                    },
+                )
             } else {
                 // Build `(n_receivers x n_donors)` distance submatrix and call Backend::topk_argmin (N4)
                 let mut sub_d = Vec::with_capacity(receiver_rows.len() * donors.len());
