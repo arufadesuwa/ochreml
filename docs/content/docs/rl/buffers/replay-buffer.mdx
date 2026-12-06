@@ -1,0 +1,42 @@
+---
+title: ReplayBuffer
+description: Flat contiguous Rust ring buffer for uniform off-policy experience replay.
+---
+
+`ochreml.rl.ReplayBuffer` stores transitions `(obs, action, reward, next_obs, done)` in flat contiguous `f32` Rust arrays with $O(1)$ circular overwrite and fast uniform mini-batch sampling.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+buf = rl.ReplayBuffer(capacity=10_000, obs_dim=4, act_dim=1, is_discrete=True, seed=42)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::buffers::ReplayBuffer;
+
+pub fn new(capacity: usize, obs_dim: usize, act_dim: usize, is_discrete: bool, seed: u64) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Methods
+
+- `push(obs, action, reward, next_obs, done)` — append one transition (overwrites oldest when full).
+- `sample(batch_size) -> ReplayBatch` — returns `.obs`, `.actions`, `.rewards`, `.next_obs`, `.dones`, `.batch_size`.
+- `len(buf)`, `clear()`.
+
+## Usage Example
+
+```python
+from ochreml import rl
+
+rb = rl.ReplayBuffer(capacity=1_000, obs_dim=4, act_dim=1, is_discrete=True, seed=42)
+for i in range(64):
+    rb.push([0.1 * i] * 4, i % 2, 1.0, [0.1 * (i + 1)] * 4, i == 63)
+batch = rb.sample(32)
+assert batch.batch_size == 32
+```

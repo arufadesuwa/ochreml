@@ -1,0 +1,68 @@
+---
+title: DQN, DoubleDQN & DuelingDQN
+description: Off-policy value-based Deep RL agents for discrete actions with Huber/MSE loss, Polyak/hard target sync, PER, and ObsNormalizer (TAG 116–118).
+---
+
+`ochreml.rl` provides three discrete value-based Deep RL agents sharing a fast Rust core built on `ochreml.nn.Linear` and `Adam`:
+
+- **`DQN` (`TAG 116`)**: Standard Deep Q-Network with target network and experience replay.
+- **`DoubleDQN` (`TAG 117`)**: Decouples greedy action selection (online Q-net) from value evaluation (target Q-net) to reduce overestimation bias.
+- **`DuelingDQN` (`TAG 118`)**: Splits the network into a state-value stream $V(s)$ and advantage stream $A(s, a)$ with $Q(s, a) = V(s) + (A(s, a) - \text{mean}(A(s, \cdot)))$.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.DuelingDQN(
+    obs_dim=4,
+    act_dim=2,
+    hidden_sizes=[64, 64],
+    lr=1e-3,
+    gamma=0.99,
+    epsilon_start=1.0,
+    epsilon_end=0.05,
+    epsilon_decay=0.995,
+    buffer_size=10_000,
+    batch_size=32,
+    learning_starts=100,
+    target_update_freq=100,
+    tau=1.0,
+    use_huber=True,
+    prioritized=False,
+    normalize_obs=False,
+    seed=42,
+    device=None,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::value_based::{DQN, DoubleDQN, DuelingDQN};
+```
+</RustOnly>
+
+## Key Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `obs_dim`, `act_dim` | `int` | required | Observation dimensionality and number of discrete actions (`n_actions` alias supported). |
+| `hidden_sizes` | `list[int]` | `[64, 64]` | Hidden MLP layer widths. |
+| `tau` | `float` | `1.0` | `1.0` for periodic hard sync (`target_update_freq`); `< 1.0` (e.g. `0.005`) for Polyak soft updates. |
+| `use_huber` | `bool` | `True` | Smooth L1 (Huber) TD loss when `True`, MSE when `False`. |
+| `prioritized` | `bool` | `False` | Use `PrioritizedReplayBuffer` with SumTree + IS weights. |
+| `normalize_obs` | `bool` | `False` | Enable Welford `ObsNormalizer` (persisted inside `.dit`). |
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.CartPole(max_steps=500, seed=42)
+agent = rl.DuelingDQN(obs_dim=4, act_dim=2, prioritized=True, normalize_obs=True, seed=42)
+agent.learn(env, total_timesteps=3_000)
+ochreml.save(agent, "dueling_dqn.dit")
+```

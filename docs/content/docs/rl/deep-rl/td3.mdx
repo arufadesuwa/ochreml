@@ -1,0 +1,57 @@
+---
+title: TD3
+description: Twin Delayed Deep Deterministic Policy Gradient with target policy smoothing and delayed actor updates (TAG 123).
+---
+
+`ochreml.rl.TD3` implements Twin Delayed DDPG for continuous control: a deterministic `tanh`-squashed actor, clipped double-Q twin critics, target policy smoothing (`target_noise`, `noise_clip`), and delayed policy + target updates every `policy_delay` critic steps. Serializes to `.dit` with `TAG 123`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.TD3(
+    obs_dim=3,
+    act_dim=1,
+    action_low=[-2.0],
+    action_high=[2.0],
+    hidden_sizes=[64, 64],
+    lr=3e-4,
+    gamma=0.99,
+    tau=0.005,
+    policy_delay=2,
+    target_noise=0.2,
+    noise_clip=0.5,
+    exploration_noise=0.1,
+    buffer_size=10_000,
+    batch_size=32,
+    learning_starts=100,
+    max_grad_norm=None,
+    normalize_obs=False,
+    seed=42,
+    device=None,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::offpolicy_ac::TD3;
+```
+</RustOnly>
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.Pendulum(seed=42)
+agent = rl.TD3(
+    obs_dim=3, act_dim=1, action_low=[-2.0], action_high=[2.0],
+    policy_delay=2, target_noise=0.2, noise_clip=0.5, normalize_obs=True, seed=42,
+)
+agent.learn(env, total_timesteps=1_500)
+ochreml.save(agent, "td3_pendulum.dit")
+```

@@ -1,0 +1,45 @@
+---
+title: ThompsonSampling
+description: Bayesian posterior-sampling bandit supporting Bernoulli Beta (Marsaglia-Tsang Gamma) and Gaussian Normal-Inverse-Gamma modes (TAG 112).
+---
+
+`ochreml.rl.ThompsonSampling` maintains an exact conjugate posterior per arm in pure Rust — Beta(`alpha`, `beta`) via Marsaglia-Tsang Gamma sampling for `"bernoulli"` rewards, or Normal-Inverse-Gamma for `"gaussian"` rewards. Serializes to `.dit` with `TAG 112`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.ThompsonSampling(n_arms=4, mode="bernoulli", seed=42)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::bandits::ThompsonSampling;
+
+pub fn new(n_arms: usize, mode: &str, seed: u64) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `n_arms` | `int` | required | Number of discrete arms. |
+| `mode` | `str` | `"bernoulli"` | `"bernoulli"` (Beta posterior) or `"gaussian"` (Normal-Inverse-Gamma posterior). |
+| `seed` | `int` | `42` | PRNG seed. |
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+g_env = rl.BanditEnv(n_arms=3, reward_type="gaussian", means=[0.0, 3.0, -1.0], stds=[0.5, 0.5, 0.5], seed=9)
+agent = rl.ThompsonSampling(n_arms=3, mode="gaussian", seed=9)
+agent.learn(g_env, total_timesteps=500)
+assert agent.predict() == 1
+ochreml.save(agent, "thompson.dit")
+```

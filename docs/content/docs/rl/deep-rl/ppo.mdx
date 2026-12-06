@@ -1,0 +1,70 @@
+---
+title: PPO
+description: Proximal Policy Optimization with clipped surrogate objective, GAE, multi-epoch minibatches, and target KL early stopping (TAG 121).
+---
+
+`ochreml.rl.PPO` implements Proximal Policy Optimization for both **discrete** and **continuous** control, featuring `RolloutBuffer` + GAE, clipped surrogate loss, multi-epoch shuffled minibatch updates, optional `target_kl` early stopping, and `ObsNormalizer`. Serializes to `.dit` with `TAG 121`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.PPO(
+    obs_dim=4,
+    act_dim=2,
+    is_discrete=True,
+    hidden_sizes=[64, 64],
+    lr=3e-3,
+    gamma=0.99,
+    gae_lambda=0.95,
+    n_steps=128,
+    batch_size=32,
+    n_epochs=4,
+    clip_range=0.2,
+    vf_coef=0.5,
+    ent_coef=0.01,
+    target_kl=0.03,
+    max_grad_norm=0.5,
+    normalize_obs=False,
+    action_low=None,
+    action_high=None,
+    seed=42,
+    device=None,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::policy_gradient::PPO;
+```
+</RustOnly>
+
+## Key Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `is_discrete` | `bool` | `True` | `True` for Categorical discrete policy; `False` for Diagonal Gaussian continuous policy. |
+| `n_steps`, `batch_size`, `n_epochs` | `int` | `128, 32, 4` | Rollout horizon, minibatch size, and optimization epochs per rollout. |
+| `clip_range` | `float` | `0.2` | PPO probability ratio clipping threshold. |
+| `target_kl` | `float \| None` | `0.03` | Optional approximate KL early-stopping threshold. |
+| `action_low`, `action_high` | `list[float] \| None` | `None` | Continuous action bounds when `is_discrete=False`. |
+
+## Usage Example (Continuous `Pendulum`)
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.Pendulum(seed=42)
+agent = rl.PPO(
+    obs_dim=3, act_dim=1, is_discrete=False,
+    action_low=[-2.0], action_high=[2.0],
+    hidden_sizes=[64, 64], n_steps=128, batch_size=32, n_epochs=4,
+    normalize_obs=True, seed=42,
+)
+agent.learn(env, total_timesteps=2_000)
+ochreml.save(agent, "ppo_pendulum.dit")
+```

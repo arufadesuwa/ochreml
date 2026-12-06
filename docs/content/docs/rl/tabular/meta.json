@@ -1,0 +1,9 @@
+{
+  "title": "Tabular RL",
+  "defaultOpen": false,
+  "pages": [
+    "q-learning",
+    "sarsa",
+    "expected-sarsa"
+  ]
+}

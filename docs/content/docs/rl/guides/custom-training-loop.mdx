@@ -1,0 +1,53 @@
+---
+title: Custom Training Loops
+description: Run fine-grained step-by-step RL loops with select_action, store_transition, train_step, and update_rollout.
+---
+
+When you need custom reward shaping, evaluation callbacks, curriculum learning, or multi-env orchestration, drive any `ochreml.rl` agent directly via its low-level step methods.
+
+## Off-Policy Loop (`DQN`, `DoubleDQN`, `DuelingDQN`, `SAC`, `TD3`)
+
+```python
+from ochreml import rl
+
+env = rl.CartPole(max_steps=500, seed=42)
+agent = rl.DuelingDQN(
+    obs_dim=4,
+    act_dim=2,
+    hidden_sizes=[64, 64],
+    buffer_size=5_000,
+    batch_size=32,
+    learning_starts=100,
+    prioritized=True,
+    normalize_obs=True,
+    seed=42,
+)
+
+obs, _ = env.reset(seed=42)
+for step in range(2_000):
+    action = agent.select_action(obs, deterministic=False)
+    next_obs, reward, terminated, truncated, _ = env.step(action)
+    done = terminated or truncated
+    agent.store_transition(obs, action, reward, next_obs, terminated)
+    loss = agent.train_step()  # returns None until learning_starts is reached
+    obs = env.reset()[0] if done else next_obs
+```
+
+## On-Policy Rollout Loop (`A2C`, `PPO`)
+
+```python
+from ochreml import rl
+
+env = rl.CartPole(max_steps=500, seed=42)
+agent = rl.PPO(obs_dim=4, act_dim=2, is_discrete=True, n_steps=128, batch_size=32, n_epochs=4, seed=42)
+
+obs, _ = env.reset(seed=42)
+for update in range(10):
+    for _ in range(agent.n_steps):
+        action, log_prob, value = agent.select_action_and_value(obs, deterministic=False)
+        next_obs, reward, terminated, truncated, _ = env.step(action)
+        done = terminated or truncated
+        agent.store_rollout_step(obs, action, reward, done, value, log_prob)
+        obs = env.reset()[0] if done else next_obs
+    policy_loss, value_loss, entropy = agent.update_rollout(obs, done)
+```

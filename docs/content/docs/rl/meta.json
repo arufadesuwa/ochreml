@@ -6,10 +6,16 @@
   "pages": [
     "---Introduction---",
     "index",
-    "---Algorithms & Buffers---",
-    "bandits-tabular",
-    "buffers-deep-rl",
-    "---Production---",
-    "persistence-deployment"
+    "guides",
+    "---Environments---",
+    "environments",
+    "---Classic RL---",
+    "bandits",
+    "tabular",
+    "---Buffers & Deep RL---",
+    "buffers",
+    "deep-rl",
+    "---Explanation---",
+    "architecture-benchmarks"
   ]
 }

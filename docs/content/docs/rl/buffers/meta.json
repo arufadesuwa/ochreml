@@ -1,0 +1,10 @@
+{
+  "title": "Buffers & Normalizer",
+  "defaultOpen": false,
+  "pages": [
+    "replay-buffer",
+    "prioritized-replay",
+    "rollout-buffer-gae",
+    "obs-normalizer"
+  ]
+}

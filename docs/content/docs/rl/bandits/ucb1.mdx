@@ -1,0 +1,45 @@
+---
+title: UCB1
+description: Deterministic Upper Confidence Bound (UCB1) multi-armed bandit with .dit persistence (TAG 111).
+---
+
+`ochreml.rl.UCB1` balances exploration and exploitation deterministically by selecting `argmax_a (Q(a) + c * sqrt(ln(t) / N(a)))`, pulling every unvisited arm once before applying the confidence bonus. Serializes to `.dit` with `TAG 111`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.UCB1(n_arms=4, c=1.41421356237)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::bandits::UCB1;
+
+pub fn new(n_arms: usize, c: f64) -> OchreResult<Self>
+pub fn with_default_c(n_arms: usize) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `n_arms` | `int` | required | Number of discrete arms. |
+| `c` | `float` | `sqrt(2)` | Exploration confidence scaling factor (`>= 0`). |
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.BanditEnv(n_arms=4, reward_type="bernoulli", means=[0.1, 0.35, 0.85, 0.25], seed=42)
+agent = rl.UCB1(n_arms=4, c=1.4142)
+agent.learn(env, total_timesteps=2_000)
+assert agent.predict() == 2
+ochreml.save(agent, "ucb1.dit")
+```

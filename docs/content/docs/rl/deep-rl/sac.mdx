@@ -1,0 +1,56 @@
+---
+title: SAC
+description: Soft Actor-Critic for continuous control with squashed Gaussian actor, twin Q-critics, and automatic entropy temperature tuning (TAG 122).
+---
+
+`ochreml.rl.SAC` implements Soft Actor-Critic for continuous action spaces: a reparameterized `tanh`-squashed Gaussian actor (with exact Jacobian log-prob correction), twin Q-critics + Polyak target critics, and optional **automatic entropy temperature tuning** (`auto_entropy=True`, targeting `-act_dim`). Serializes to `.dit` with `TAG 122`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.SAC(
+    obs_dim=3,
+    act_dim=1,
+    action_low=[-2.0],
+    action_high=[2.0],
+    hidden_sizes=[64, 64],
+    lr=3e-4,
+    gamma=0.99,
+    tau=0.005,
+    alpha=0.2,
+    auto_entropy=True,
+    buffer_size=10_000,
+    batch_size=32,
+    learning_starts=100,
+    max_grad_norm=None,
+    normalize_obs=False,
+    seed=42,
+    device=None,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::offpolicy_ac::SAC;
+```
+</RustOnly>
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.Pendulum(seed=42)
+agent = rl.SAC(
+    obs_dim=3, act_dim=1, action_low=[-2.0], action_high=[2.0],
+    auto_entropy=True, normalize_obs=True, seed=42,
+)
+agent.learn(env, total_timesteps=1_500)
+print("Adapted alpha:", round(agent.alpha, 4))
+ochreml.save(agent, "sac_pendulum.dit")
+```

@@ -1,0 +1,54 @@
+---
+title: PrioritizedReplayBuffer
+description: Proportional prioritized experience replay backed by O(log N) Rust SumTree and MinTree with importance-sampling weights.
+---
+
+`ochreml.rl.PrioritizedReplayBuffer` samples transitions proportionally to `(|td_error| + eps)^alpha` using an array-backed Rust **SumTree + MinTree** and computes normalized importance-sampling weights `w_i = (N * P(i))^{-beta} / max_j w_j`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+per = rl.PrioritizedReplayBuffer(
+    capacity=10_000,
+    obs_dim=4,
+    act_dim=1,
+    is_discrete=True,
+    alpha=0.6,
+    beta=0.4,
+    beta_increment=1e-4,
+    seed=42,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::buffers::PrioritizedReplayBuffer;
+
+pub fn new(
+    capacity: usize,
+    obs_dim: usize,
+    act_dim: usize,
+    is_discrete: bool,
+    alpha: f64,
+    beta: f64,
+    beta_increment: f64,
+    seed: u64,
+) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Usage Example
+
+```python
+from ochreml import rl
+
+per = rl.PrioritizedReplayBuffer(capacity=128, obs_dim=4, act_dim=1, alpha=0.6, beta=0.4, beta_increment=1e-3, seed=42)
+for i in range(32):
+    per.push([float(i)] * 4, i % 2, 0.5, [float(i + 1)] * 4, False)
+batch = per.sample(8)
+per.update_priorities(batch.indices, [0.1, 2.0, 0.5, 1.5, 0.3, 0.9, 1.1, 0.2])
+```

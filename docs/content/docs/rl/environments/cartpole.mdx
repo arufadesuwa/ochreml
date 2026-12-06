@@ -1,0 +1,47 @@
+---
+title: CartPole
+description: Pure-Rust CartPole-v1 physics environment (4D continuous obs, 2 discrete actions) with vectorized VecEnv support.
+---
+
+`ochreml.rl.CartPole` implements classic CartPole-v1 rigid-body dynamics in Rust: 4D observation `[x, x_dot, theta, theta_dot]`, 2 discrete actions (`0=Left`, `1=Right`), `+1.0` reward per step, and termination when `|x| > 2.4` or `|theta| > 12 deg`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+env = rl.CartPole(max_steps=500, num_envs=1, seed=42)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::envs::CartPole;
+
+pub fn new(max_steps: usize, num_envs: usize, seed: u64) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters & Spaces
+
+| Property | Value |
+| :--- | :--- |
+| `observation_space` | `BoxSpace(low=[-4.8, -inf, -0.418, -inf], high=[4.8, inf, 0.418, inf], shape=(4,))` |
+| `action_space` | `DiscreteSpace(n=2)` |
+| `max_steps` | `500` (truncation limit) |
+| `num_envs` | `1` (or `> 1` for `reset_batch()` / `step_batch()`) |
+
+## Usage Example
+
+```python
+from ochreml import rl
+
+env = rl.CartPole(max_steps=500, num_envs=8, seed=42)
+obs, _ = env.reset(seed=42)
+next_obs, reward, terminated, truncated, _ = env.step(1)
+
+# Vectorized batch stepping (~1.2M+ env-steps/sec on CPU)
+batch_obs = env.reset_batch(seed=42)
+next_b, rew_b, term_b, trunc_b = env.step_batch([0, 1, 0, 1, 0, 1, 0, 1])
+```

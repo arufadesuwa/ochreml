@@ -1,0 +1,35 @@
+---
+title: ObsNormalizer
+description: Welford online observation normalizer (running mean/variance + clipping) bundled automatically inside .dit policies.
+---
+
+`ochreml.rl.ObsNormalizer` tracks online per-dimension mean and variance using **Welford's numerically stable algorithm** and clips normalized observations to `[-clip_obs, clip_obs]`. Every Deep RL agent can enable it via `normalize_obs=True`, and its statistics are serialized directly inside `.dit` files so inference matches training identically.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+norm = rl.ObsNormalizer(obs_dim=4, clip_obs=10.0, eps=1e-8)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::networks::ObsNormalizer;
+
+pub fn new(obs_dim: usize, clip_obs: f32, eps: f32) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Usage Example
+
+```python
+from ochreml import rl
+
+norm = rl.ObsNormalizer(obs_dim=3, clip_obs=5.0, eps=1e-8)
+norm.update_batch([[1.0, 2.0, 3.0], [3.0, 4.0, 5.0], [5.0, 6.0, 7.0]])
+print("Mean:", norm.mean)
+print("Normalized:", norm.normalize([3.0, 4.0, 5.0]))  # ~[0.0, 0.0, 0.0]
+```

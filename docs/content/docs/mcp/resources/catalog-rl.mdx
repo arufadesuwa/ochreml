@@ -1,0 +1,60 @@
+---
+title: ochreml://catalog/rl
+description: Read-only MCP resource exposing ochreml.rl environments, bandits, tabular agents, buffers, and Deep RL algorithms.
+---
+
+`ochreml://catalog/rl` is a read-only MCP resource (`mimeType: "application/json"`) exposing the full Reinforcement Learning API surface of `ochreml.rl` so AI agents can inspect exact class names, constructor arguments, and methods without guessing.
+
+It is backed by `ochreml._ops.op_catalog()`.
+
+## Resource Metadata
+
+| Field | Value |
+| :--- | :--- |
+| `uri` | `ochreml://catalog/rl` |
+| `name` | `OchreML Reinforcement Learning (ochreml.rl) Catalog` |
+| `mimeType` | `application/json` |
+
+## Example JSON-RPC Read Request
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 13,
+  "method": "resources/read",
+  "params": {
+    "uri": "ochreml://catalog/rl"
+  }
+}
+```
+
+## Response Structure
+
+The JSON text inside `result.contents[0].text` contains:
+
+```json
+{
+  "version": "0.3.8b1",
+  "persistence": {
+    "extension": ".dit",
+    "magic": "DIT\x01"
+  },
+  "rl": {
+    "envs": [...],
+    "bandits": [...],
+    "tabular": [...],
+    "buffers": [...],
+    "deep_rl": [...]
+  }
+}
+```
+
+## Module Categories (5)
+
+| Category Key | Included Classes |
+| :--- | :--- |
+| `envs` | `BanditEnv`, `GridWorld`, `CartPole`, `Pendulum` |
+| `bandits` | `EpsilonGreedy`, `UCB1`, `ThompsonSampling` |
+| `tabular` | `QLearning`, `SARSA`, `ExpectedSARSA` |
+| `buffers` | `ReplayBuffer`, `PrioritizedReplayBuffer`, `RolloutBuffer`, `ObsNormalizer` |
+| `deep_rl` | `DQN`, `DoubleDQN`, `DuelingDQN`, `REINFORCE`, `A2C`, `PPO`, `SAC`, `TD3` |

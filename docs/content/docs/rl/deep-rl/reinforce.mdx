@@ -1,0 +1,49 @@
+---
+title: REINFORCE
+description: Monte-Carlo policy gradient agent supporting discrete and continuous action spaces with baseline subtraction and entropy bonus (TAG 119).
+---
+
+`ochreml.rl.REINFORCE` implements episodic Monte-Carlo policy gradient with discounted reward-to-go, optional running baseline subtraction, advantage normalization, and entropy regularization for both **discrete** (Categorical) and **continuous** (Diagonal Gaussian) action spaces. Serializes to `.dit` with `TAG 119`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.REINFORCE(
+    obs_dim=4,
+    act_dim=2,
+    is_discrete=True,
+    hidden_sizes=[64, 64],
+    lr=3e-3,
+    gamma=0.99,
+    ent_coef=0.01,
+    use_baseline=True,
+    max_grad_norm=0.5,
+    normalize_obs=False,
+    action_low=None,
+    action_high=None,
+    seed=42,
+    device=None,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::policy_gradient::REINFORCE;
+```
+</RustOnly>
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.CartPole(seed=42)
+agent = rl.REINFORCE(4, 2, is_discrete=True, lr=3e-3, normalize_obs=True, seed=42)
+agent.learn(env, total_timesteps=4_000)
+ochreml.save(agent, "reinforce.dit")
+```

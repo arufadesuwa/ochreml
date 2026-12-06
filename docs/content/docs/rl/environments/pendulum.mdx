@@ -1,0 +1,46 @@
+---
+title: Pendulum
+description: Pure-Rust Pendulum-v1 continuous control environment (3D obs, 1D torque action in [-2, 2]) with vectorized VecEnv support.
+---
+
+`ochreml.rl.Pendulum` implements classic Pendulum-v1 continuous torque control in Rust: 3D observation `[cos(theta), sin(theta), theta_dot]`, 1D continuous torque action clipped to `[-2.0, 2.0]`, quadratic angle/velocity/torque cost, and 200-step truncation.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+env = rl.Pendulum(max_steps=200, num_envs=1, seed=42)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::envs::Pendulum;
+
+pub fn new(max_steps: usize, num_envs: usize, seed: u64) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters & Spaces
+
+| Property | Value |
+| :--- | :--- |
+| `observation_space` | `BoxSpace(low=[-1.0, -1.0, -8.0], high=[1.0, 1.0, 8.0], shape=(3,))` |
+| `action_space` | `BoxSpace(low=[-2.0], high=[2.0], shape=(1,))` |
+| `max_steps` | `200` (truncation limit) |
+| `num_envs` | `1` (or `> 1` for `reset_batch()` / `step_batch()`) |
+
+## Usage Example
+
+```python
+from ochreml import rl
+
+env = rl.Pendulum(max_steps=200, num_envs=4, seed=42)
+obs, _ = env.reset(seed=42)
+next_obs, reward, terminated, truncated, _ = env.step([0.5])
+
+batch_obs = env.reset_batch(seed=42)
+next_b, rew_b, term_b, trunc_b = env.step_batch([[0.2], [-0.5], [1.0], [-1.5]])
+```

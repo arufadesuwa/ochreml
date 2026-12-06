@@ -1,0 +1,9 @@
+{
+  "title": "Multi-Armed Bandits",
+  "defaultOpen": false,
+  "pages": [
+    "epsilon-greedy",
+    "ucb1",
+    "thompson-sampling"
+  ]
+}

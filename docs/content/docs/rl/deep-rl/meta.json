@@ -1,0 +1,12 @@
+{
+  "title": "Deep RL Agents",
+  "defaultOpen": false,
+  "pages": [
+    "dqn-family",
+    "reinforce",
+    "a2c",
+    "ppo",
+    "sac",
+    "td3"
+  ]
+}

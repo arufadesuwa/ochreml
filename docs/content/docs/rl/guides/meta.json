@@ -1,0 +1,9 @@
+{
+  "title": "Guides",
+  "defaultOpen": false,
+  "pages": [
+    "gymnasium-interop",
+    "custom-training-loop",
+    "deployment-and-serving"
+  ]
+}

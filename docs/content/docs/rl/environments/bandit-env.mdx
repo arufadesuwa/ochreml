@@ -1,0 +1,60 @@
+---
+title: BanditEnv
+description: Pure-Rust K-armed Bernoulli or Gaussian multi-armed bandit environment with vectorized batch stepping.
+---
+
+`ochreml.rl.BanditEnv` simulates a $K$-armed bandit with either Bernoulli (`reward in {0, 1}`) or Gaussian (`N(mean, std^2)`) reward distributions, supporting both single Gymnasium-style `step(arm)` and vectorized `step_batch(arms)`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+env = rl.BanditEnv(
+    n_arms=4,
+    reward_type="bernoulli",
+    means=None,
+    stds=None,
+    num_envs=1,
+    seed=42,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::envs::BanditEnv;
+
+pub fn new(
+    n_arms: usize,
+    reward_type: &str,
+    means: Vec<f64>,
+    stds: Option<Vec<f64>>,
+    num_envs: usize,
+    seed: u64,
+) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `n_arms` | `int` | `4` | Number of discrete arms. |
+| `reward_type` | `str` | `"bernoulli"` | `"bernoulli"` or `"gaussian"`. |
+| `means` | `list[float] \| None` | `None` | True expected reward per arm (defaults to evenly spaced values). |
+| `stds` | `list[float] \| None` | `None` | Standard deviations for `"gaussian"` mode (default `1.0`). |
+| `num_envs` | `int` | `1` | Number of parallel vectorized environments. |
+| `seed` | `int` | `42` | Deterministic PRNG seed. |
+
+## Usage Example
+
+```python
+from ochreml import rl
+
+env = rl.BanditEnv(n_arms=4, reward_type="bernoulli", means=[0.1, 0.25, 0.85, 0.4], num_envs=8, seed=42)
+obs, info = env.reset(seed=7)
+_, reward, terminated, truncated, _ = env.step(2)
+batch_rewards = env.step_batch([0, 1, 2, 3, 2, 2, 1, 0])
+```

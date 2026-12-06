@@ -1,0 +1,70 @@
+---
+title: QLearning
+description: Off-policy tabular TD(0) control learning optimal action values Q(s, a) with .dit persistence (TAG 113).
+---
+
+`ochreml.rl.QLearning` implements tabular TD control in pure Rust with update rule `Q(s, a) <- Q(s, a) + lr * (r + gamma * max_{a'} Q(s', a') - Q(s, a))`. When trained on `GridWorld`, `learn()` uses a zero-GIL Rust fast-path. Serializes its Q-table and hyperparameters to `.dit` with `TAG 113`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.QLearning(
+    n_states,
+    n_actions,
+    lr=0.1,
+    gamma=0.99,
+    epsilon=1.0,
+    epsilon_decay=0.995,
+    min_epsilon=0.05,
+    seed=42,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::tabular::QLearning;
+
+pub fn new(
+    n_states: usize,
+    n_actions: usize,
+    lr: f64,
+    gamma: f64,
+    epsilon: f64,
+    epsilon_decay: f64,
+    min_epsilon: f64,
+    seed: u64,
+) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `n_states` | `int` | required | Number of discrete states (`0..n_states`). |
+| `n_actions` | `int` | required | Number of discrete actions (`0..n_actions`). |
+| `lr` | `float` | `0.1` | TD learning rate in `(0, 1]`. |
+| `gamma` | `float` | `0.99` | Discount factor in `[0, 1]`. |
+| `epsilon` | `float` | `1.0` | Initial exploration rate. |
+| `epsilon_decay` | `float` | `0.995` | Per-episode multiplicative epsilon decay. |
+| `min_epsilon` | `float` | `0.05` | Minimum exploration rate. |
+| `seed` | `int` | `42` | Deterministic PRNG seed. |
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+gw = rl.GridWorld(rows=4, cols=4, start=0, goal=15, obstacles=[5, 6], seed=42)
+agent = rl.QLearning(16, 4, lr=0.15, gamma=0.99, epsilon=1.0, epsilon_decay=0.99, min_epsilon=0.05, seed=42)
+returns = agent.learn(gw, total_timesteps=12_000)
+
+action = agent.predict(0, deterministic=True)
+q_row = agent.q_values(0)
+ochreml.save(agent, "q-learning.dit")
+```

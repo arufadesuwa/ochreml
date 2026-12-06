@@ -1,0 +1,10 @@
+{
+  "title": "Environments",
+  "defaultOpen": false,
+  "pages": [
+    "bandit-env",
+    "gridworld",
+    "cartpole",
+    "pendulum"
+  ]
+}

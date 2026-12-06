@@ -1,0 +1,51 @@
+---
+title: A2C
+description: Synchronous Advantage Actor-Critic with RolloutBuffer + GAE for discrete and continuous action spaces (TAG 120).
+---
+
+`ochreml.rl.A2C` pairs separate Actor and Critic MLPs with a Rust `RolloutBuffer` and **GAE** (`gamma`, `gae_lambda`), supporting both discrete and continuous bounded action spaces. Serializes to `.dit` with `TAG 120`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.A2C(
+    obs_dim=4,
+    act_dim=2,
+    is_discrete=True,
+    hidden_sizes=[64, 64],
+    lr=3e-3,
+    gamma=0.99,
+    gae_lambda=0.95,
+    n_steps=64,
+    vf_coef=0.5,
+    ent_coef=0.01,
+    max_grad_norm=0.5,
+    normalize_obs=False,
+    action_low=None,
+    action_high=None,
+    seed=42,
+    device=None,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::policy_gradient::A2C;
+```
+</RustOnly>
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.CartPole(seed=42)
+agent = rl.A2C(4, 2, is_discrete=True, n_steps=64, normalize_obs=True, seed=42)
+agent.learn(env, total_timesteps=4_000)
+ochreml.save(agent, "a2c.dit")
+```

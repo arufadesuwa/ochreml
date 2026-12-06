@@ -1,0 +1,69 @@
+---
+title: GridWorld
+description: Pure-Rust 2D grid navigation environment with obstacles, step penalties, discrete states, and one-hot observations.
+---
+
+`ochreml.rl.GridWorld` provides a configurable `rows x cols` gridworld with 4 discrete actions (`0=Up`, `1=Down`, `2=Left`, `3=Right`), optional obstacle cells, auto-resetting vectorized `step_batch`, and one-hot encoding via `state_to_one_hot(state)`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+env = rl.GridWorld(
+    rows=4,
+    cols=4,
+    start=0,
+    goal=None,
+    obstacles=None,
+    step_penalty=-0.04,
+    goal_reward=1.0,
+    max_steps=100,
+    num_envs=1,
+    seed=42,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::envs::GridWorld;
+
+pub fn new(
+    rows: usize,
+    cols: usize,
+    start: usize,
+    goal: usize,
+    obstacles: Vec<usize>,
+    step_penalty: f64,
+    goal_reward: f64,
+    max_steps: usize,
+    num_envs: usize,
+    seed: u64,
+) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `rows`, `cols` | `int` | `4, 4` | Grid dimensions (`n_states = rows * cols`). |
+| `start`, `goal` | `int` | `0, rows*cols-1` | Start and terminal goal cell indices. |
+| `obstacles` | `list[int] \| None` | `None` | Blocked cell indices (bumping into an obstacle keeps the agent in place). |
+| `step_penalty` | `float` | `-0.04` | Reward per non-terminal step. |
+| `goal_reward` | `float` | `1.0` | Reward granted upon reaching `goal`. |
+| `max_steps` | `int` | `100` | Episode truncation horizon. |
+| `num_envs` | `int` | `1` | Parallel vectorized instances. |
+
+## Usage Example
+
+```python
+from ochreml import rl
+
+gw = rl.GridWorld(rows=4, cols=4, start=0, goal=15, obstacles=[5, 6], num_envs=4, seed=42)
+state, info = gw.reset(seed=1)
+next_state, reward, terminated, truncated, _ = gw.step(3)  # Right
+states, rewards, terms, truncs = gw.step_batch([1, 3, 1, 3])
+```

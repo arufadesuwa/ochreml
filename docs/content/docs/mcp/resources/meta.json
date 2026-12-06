@@ -4,6 +4,7 @@
   "pages": [
     "catalog-estimators",
     "catalog-nn",
+    "catalog-rl",
     "jsonrpc-protocol"
   ]
 }

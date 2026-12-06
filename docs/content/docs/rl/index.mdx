@@ -1,209 +1,88 @@
 ---
-title: Reinforcement Learning
-description: Train bandits, tabular RL, DQN, PPO, SAC, and TD3 agents 100% in Rust with Gymnasium compatibility and .dit binary persistence.
+title: ochreml.rl Overview
+description: Pure-Rust Reinforcement Learning — built-in vectorized environments, bandits, tabular TD control, zero-copy buffers with GAE, and Deep RL agents with .dit persistence.
 ---
 
-`ochreml.rl` is OchreML's self-contained Reinforcement Learning package backed 100% by Rust environments, zero-copy experience buffers, and `ochreml.nn` neural networks — with zero PyTorch, Stable-Baselines3, or Gymnasium runtime dependencies `(＾▽＾)`.
+`ochreml.rl` brings fast, self-contained **Reinforcement Learning** to OchreML with **zero external runtime dependencies** `(＾▽＾)`.
+It is lazily imported via **PEP 562** (`import ochreml` never loads `ochreml.rl` until accessed), runs training loops natively in Rust without Python GIL overhead for built-in environments, and is duck-typed compatible with **Gymnasium** and legacy **Gym** environments.
 
-`ochreml.rl` is **lazy-imported via PEP 562** (`import ochreml; ochreml.rl` or `from ochreml import rl`), so importing `ochreml` for classical ML or CLI workflows adds zero startup overhead.
-
----
-
-## Quickstart: Train, Predict, and Persist in 15 Lines
-
-Every agent in `ochreml.rl` shares a consistent ergonomic API (`learn`, `predict`, `save`) and runs on a **zero-GIL Rust fast-path** when paired with built-in Rust environments (`BanditEnv`, `GridWorld`, `CartPole`, `Pendulum`).
+## Quickstart
 
 <PythonOnly>
 ```python
 import ochreml
 from ochreml import rl
 
-# 1. Create a built-in Rust environment (Gymnasium-compatible)
-env = rl.CartPole(seed=42)
-
-# 2. Initialize a PPO agent (supports both discrete and continuous spaces)
+env = rl.CartPole(max_steps=500, seed=42)
 agent = rl.PPO(
     obs_dim=4,
     act_dim=2,
     is_discrete=True,
     hidden_sizes=[64, 64],
-    lr=3e-4,
-    gamma=0.99,
-    gae_lambda=0.95,
-    clip_range=0.2,
+    lr=3e-3,
+    n_steps=128,
+    batch_size=32,
+    n_epochs=4,
     normalize_obs=True,
     seed=42,
+    device="cpu",
 )
+returns = agent.learn(env, total_timesteps=4_000)
+action = agent.predict([0.01, -0.05, 0.02, 0.10], deterministic=True)
 
-# 3. Train on the zero-GIL Rust fast-path
-history = agent.learn(env, total_timesteps=20_000)
-
-# 4. Deterministic rollout inference (applies bundled ObsNormalizer automatically)
-obs, info = env.reset(seed=7)
-action = agent.predict(obs, deterministic=True)
-next_obs, reward, terminated, truncated, info = env.step(action)
-
-# 5. Cross-device single-file binary persistence (.dit TAG 121)
-agent.save("policy.dit")
-# Equivalent top-level helper:
-ochreml.save(agent, "policy.dit")
-
-# Reload on CPU anywhere (weights + ObsNormalizer stats bundled together)
-reloaded = ochreml.load("policy.dit", device="cpu")
-action = reloaded.predict(obs, deterministic=True)
+# Persist policy + ObsNormalizer in a single .dit file (TAG 121)
+ochreml.save(agent, "ppo_cartpole.dit")
+reloaded = ochreml.load("ppo_cartpole.dit", device="cpu")
 ```
 </PythonOnly>
 
 <RustOnly>
 ```rust
-use _ochreml::rl::envs::{CartPole, RustEnv};
+use _ochreml::device::DeviceType;
+use _ochreml::rl::envs::CartPole;
+use _ochreml::rl::policy_gradient::PPO;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut env = CartPole::new(500, 1, 42)?;
-    let obs = env.reset(Some(7));
-    let (next_obs, reward, terminated, truncated) = env.step_discrete(1)?;
-    println!(
-        "obs_dim={} reward={} terminated={} truncated={}",
-        obs.len(),
-        reward,
-        terminated,
-        truncated
-    );
-    let _ = next_obs;
+    let mut agent = PPO::new(
+        4, 2, true, vec![64, 64], 3e-3, 0.99, 0.95, 128, 32, 4,
+        0.2, 0.5, 0.01, Some(0.03), Some(0.5), true, None, None, 42, DeviceType::Cpu,
+    )?;
+    let returns = agent.learn_rust_env(&mut env, 4_000)?;
+    let bytes = agent.to_bytes();
+    let _reloaded = PPO::from_bytes(&bytes, DeviceType::Cpu)?;
+    println!("Episodes completed: {}", returns.len());
     Ok(())
 }
 ```
 </RustOnly>
 
----
+## Algorithm Matrix (`TAG 110–123`)
 
-## Uniform Agent API
+| Family | Classes | Action Space | `.dit` Tag | Reference |
+| :--- | :--- | :--- | :---: | :--- |
+| **Multi-Armed Bandits** | `EpsilonGreedy`, `UCB1`, `ThompsonSampling` | Discrete arms | `110–112` | [Bandits](/docs/rl/bandits/epsilon-greedy) |
+| **Tabular TD Control** | `QLearning`, `SARSA`, `ExpectedSARSA` | Discrete states & actions | `113–115` | [Tabular RL](/docs/rl/tabular/q-learning) |
+| **Value-Based Deep RL** | `DQN`, `DoubleDQN`, `DuelingDQN` | Discrete | `116–118` | [DQN Family](/docs/rl/deep-rl/dqn-family) |
+| **On-Policy Actor-Critic** | `REINFORCE`, `A2C`, `PPO` | Discrete & Continuous | `119–121` | [PPO](/docs/rl/deep-rl/ppo) |
+| **Off-Policy Continuous AC** | `SAC`, `TD3` | Continuous (bounded) | `122–123` | [SAC](/docs/rl/deep-rl/sac) / [TD3](/docs/rl/deep-rl/td3) |
 
-Across multi-armed bandits, tabular TD methods, value-based deep RL, and policy gradient / actor-critic agents, `ochreml.rl` exposes the same core lifecycle:
+## Built-in Rust Environments & Buffers
 
-| Method / Function | Signature | Behavior |
-| :--- | :--- | :--- |
-| `agent.learn` | `learn(env, total_timesteps=...)` | Executes the training loop. Uses a **zero-GIL Rust fast-path** for built-in Rust environments (`BanditEnv`, `GridWorld`, `CartPole`, `Pendulum`) and seamlessly accepts any duck-typed **Gymnasium / Gym** Python environment. |
-| `agent.predict` | `predict(obs, deterministic=True)` | Returns the greedy/mean action when `deterministic=True` or samples from the policy when `deterministic=False`. Automatically applies the agent's bundled `ObsNormalizer` when enabled. |
-| `agent.save` | `save("policy.dit")` | Serializes the agent (weights, hyperparameters, and `ObsNormalizer` state) to OchreML's `DIT\x01` binary format (`TAG 110–123`). |
-| `ochreml.save` | `ochreml.save(agent, "policy.dit")` | Top-level persistence helper supporting all classical ML, `ochreml.nn`, and `ochreml.rl` artifacts. |
-| `ochreml.load` | `ochreml.load("policy.dit", device="cpu")` | Deserializes any `.dit` artifact directly onto the requested device (`"cpu"`, `"auto"`, `"cuda:0"`, `"wgpu"`, `"tpu"`). |
-
-<Callout type="info">
-You do **not** need `gymnasium` installed to use `ochreml.rl`. If you do have `gymnasium` (or any custom Python class implementing `reset()` and `step(action)`), pass it directly into `agent.learn(env, total_timesteps=...)` — both 5-tuple Gymnasium (`obs, reward, terminated, truncated, info`) and 4-tuple legacy Gym (`obs, reward, done, info`) step returns are supported.
-</Callout>
-
----
-
-## Built-in Rust Environments
-
-All four built-in environments implement the Gymnasium-compatible single-environment interface (`reset() -> (obs, info)` and `step(action) -> (obs, reward, terminated, truncated, info)`) **plus** a native Rust vectorized batch API (`num_envs`, `reset_batch()`, `step_batch(actions)`).
-
-| Environment | Observation Space | Action Space | Horizon / Termination | Primary Use |
-| :--- | :--- | :--- | :--- | :--- |
-| `BanditEnv` | Stateless (1-step bandit pull) | `n_arms` discrete arms | Immediate reward (`"bernoulli"` or `"gaussian"` with configurable `means` and `stds`) | Multi-armed bandit exploration (`EpsilonGreedy`, `UCB1`, `ThompsonSampling`) |
-| `GridWorld` | Discrete state `0..rows*cols` | 4 discrete actions (`0=Up`, `1=Down`, `2=Left`, `3=Right`) | Configurable `rows`, `cols`, `start`, `goal`, `obstacles`, `step_penalty`, `goal_reward`, `max_steps` | Tabular TD control (`QLearning`, `SARSA`, `ExpectedSARSA`) and discrete deep RL |
-| `CartPole` | 4D continuous `[x, x_dot, theta, theta_dot]` | 2 discrete actions (`0=Left`, `1=Right`) | Classic CartPole-v1 physics; terminates when `abs(x) > 2.4` or `abs(theta) > 12 deg`, truncates at `500` steps | Value-based Deep RL (`DQN`, `DoubleDQN`, `DuelingDQN`) and discrete `REINFORCE`, `A2C`, `PPO` |
-| `Pendulum` | 3D continuous `[cos(theta), sin(theta), theta_dot]` | 1D continuous torque in `[-2.0, 2.0]` | Classic Pendulum-v1 physics; truncates at `200` steps | Continuous control (`PPO`, `SAC`, `TD3`, continuous `A2C`/`REINFORCE`) |
-
-### Single-Environment and Vectorized Batch Execution
-
-<PythonOnly>
-```python
-import numpy as np
-from ochreml import rl
-
-# Single-environment Gymnasium-compatible loop
-env = rl.Pendulum(seed=42)
-obs, info = env.reset(seed=42)
-for _ in range(5):
-    action = np.array([0.5], dtype=np.float32)
-    obs, reward, terminated, truncated, info = env.step(action)
-    if terminated or truncated:
-        obs, info = env.reset()
-
-# Native Rust vectorized environments (num_envs > 1)
-vec_env = rl.CartPole(num_envs=8, seed=42)
-obs_batch = vec_env.reset_batch()  # shape: (8, 4)
-actions = np.ones(8, dtype=np.int64)
-next_obs, rewards, terminateds, truncateds = vec_env.step_batch(actions)
-
-# Custom duck-typed Gymnasium / Python environment interop
-class LineWalkEnv:
-    def __init__(self) -> None:
-        self.pos = 0.0
-        self.steps = 0
-
-    def reset(self, seed=None):
-        self.pos = 0.0
-        self.steps = 0
-        return np.array([self.pos], dtype=np.float32), {}
-
-    def step(self, action):
-        self.steps += 1
-        self.pos += 0.25 if int(action) == 1 else -0.25
-        terminated = abs(self.pos) >= 1.0
-        truncated = self.steps >= 50
-        reward = 1.0 if self.pos >= 1.0 else -0.01
-        return np.array([self.pos], dtype=np.float32), reward, terminated, truncated, {}
-
-custom_agent = rl.DQN(obs_dim=1, act_dim=2, hidden_sizes=[32, 32], seed=42)
-custom_agent.learn(LineWalkEnv(), total_timesteps=2_000)
-```
-</PythonOnly>
-
-<RustOnly>
-```rust
-use _ochreml::rl::envs::{BanditEnv, CartPole, GridWorld, Pendulum, RustEnv};
-
-// Core Rust trait implemented by all built-in environments:
-pub trait RustEnv {
-    fn obs_dim(&self) -> usize;
-    fn act_dim(&self) -> usize;
-    fn is_discrete(&self) -> bool;
-    fn action_bounds(&self) -> Option<(Vec<f32>, Vec<f32>)>;
-    fn reset(&mut self, seed: Option<u64>) -> Vec<f32>;
-    fn step_discrete(&mut self, action: usize) -> OchreResult<(Vec<f32>, f64, bool, bool)>;
-    fn step_continuous(&mut self, action: &[f32]) -> OchreResult<(Vec<f32>, f64, bool, bool)>;
-}
-
-// Vectorized batch methods on BanditEnv, GridWorld, CartPole, Pendulum:
-// reset_batch(&mut self) -> Vec<Vec<f32>> (or state batch)
-// step_batch(&mut self, actions: &[...]) -> OchreResult<...>
-```
-</RustOnly>
-
----
-
-## Complete Algorithm & Component Matrix
-
-| Family | Classes | Action Space | Policy Type | `.dit` Tag |
-| :--- | :--- | :--- | :--- | :--- |
-| **Multi-Armed Bandits** | `EpsilonGreedy`, `UCB1`, `ThompsonSampling` | Discrete arms | Stateless exploration | `110–112` |
-| **Tabular RL** | `QLearning`, `SARSA`, `ExpectedSARSA` | Discrete states & actions | Off-policy / On-policy TD(0) | `113–115` |
-| **Buffers & Normalization** | `ReplayBuffer`, `PrioritizedReplayBuffer`, `RolloutBuffer`, `ObsNormalizer` | Discrete & Continuous | Zero-copy Rust storage + Welford stats | Bundled in agent `.dit` |
-| **Value-Based Deep RL** | `DQN`, `DoubleDQN`, `DuelingDQN` | Discrete | Off-policy Q-network + replay | `116–118` |
-| **Policy Gradient & Actor-Critic** | `REINFORCE`, `A2C`, `PPO` | Discrete & Continuous | On-policy gradient / GAE / clipped surrogate | `119–121` |
-| **Continuous Off-Policy Actor-Critic** | `SAC`, `TD3` | Continuous | Off-policy twin critics (auto entropy / delayed actor) | `122–123` |
-
----
-
-## Next Steps
+- **Environments**: [`BanditEnv`](/docs/rl/environments/bandit-env), [`GridWorld`](/docs/rl/environments/gridworld), [`CartPole`](/docs/rl/environments/cartpole), [`Pendulum`](/docs/rl/environments/pendulum) — all support single Gymnasium-style `reset()`/`step()` and vectorized `num_envs` via `reset_batch()`/`step_batch()`.
+- **Buffers & Normalization**: [`ReplayBuffer`](/docs/rl/buffers/replay-buffer), [`PrioritizedReplayBuffer`](/docs/rl/buffers/prioritized-replay), [`RolloutBuffer`](/docs/rl/buffers/rollout-buffer-gae) (GAE), and [`ObsNormalizer`](/docs/rl/buffers/obs-normalizer) (Welford running mean/variance).
 
 <Cards>
-  <Card
-    title="Bandits & Tabular RL"
-    description="Explore EpsilonGreedy, UCB1, ThompsonSampling, QLearning, SARSA, and ExpectedSARSA with TAG 110-115 persistence."
-    href="/docs/rl/bandits-tabular"
-  />
-  <Card
-    title="Buffers & Deep RL"
-    description="Use ReplayBuffer, PrioritizedReplayBuffer, RolloutBuffer, ObsNormalizer, DQN family, REINFORCE, A2C, PPO, SAC, and TD3."
-    href="/docs/rl/buffers-deep-rl"
-  />
-  <Card
-    title="Persistence & Deployment"
-    description="Inspect, verify, and serve .dit policies (TAG 110-123) over HTTP and query the RL catalog via ochreml mcp."
-    href="/docs/rl/persistence-deployment"
-  />
+  <Card title="Gymnasium Interop Guide" href="/docs/rl/guides/gymnasium-interop">
+    Use any external Gymnasium (5-tuple) or Gym (4-tuple) environment seamlessly.
+  </Card>
+  <Card title="Custom Training Loops" href="/docs/rl/guides/custom-training-loop">
+    Drive step-by-step rollouts, replay buffers, and custom logging manually.
+  </Card>
+  <Card title="Deployment & Serving" href="/docs/rl/guides/deployment-and-serving">
+    Inspect, verify, and serve RL .dit policies via ochreml CLI and MCP.
+  </Card>
+  <Card title="Architecture & Benchmarks" href="/docs/rl/architecture-benchmarks">
+    Zero-GIL Rust training, VecEnv throughput, and DITx01 binary layout.
+  </Card>
 </Cards>

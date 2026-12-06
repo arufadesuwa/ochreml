@@ -1,0 +1,56 @@
+---
+title: Gymnasium & Gym Interoperability
+description: Train ochreml.rl agents on any duck-typed Gymnasium (5-tuple) or legacy Gym (4-tuple) environment without extra dependencies.
+---
+
+Every `ochreml.rl` agent supports **two execution paths** automatically inside `agent.learn(env, total_timesteps=...)`:
+
+1. **Zero-GIL Rust Fast-Path**: When `env` is a built-in Rust environment (`BanditEnv`, `GridWorld`, `CartPole`, `Pendulum`), the entire interaction + gradient update loop executes natively in Rust with the Python GIL released.
+2. **Duck-Typed Python Fallback**: When `env` is any external Python object implementing `reset()` and `step(action)`, `ochreml.rl` handles both **Gymnasium 5-tuple** `(obs, reward, terminated, truncated, info)` and **legacy Gym 4-tuple** `(obs, reward, done, info)` automatically.
+
+## Using Real `gymnasium` Environments
+
+```python
+import gymnasium as gym
+from ochreml import rl
+
+env = gym.make("CartPole-v1")
+agent = rl.PPO(
+    obs_dim=4,
+    act_dim=2,
+    is_discrete=True,
+    hidden_sizes=[64, 64],
+    n_steps=128,
+    batch_size=32,
+    n_epochs=4,
+    normalize_obs=True,
+    seed=42,
+)
+returns = agent.learn(env, total_timesteps=10_000)
+env.close()
+```
+
+## Custom Duck-Typed Environments (Zero Dependencies)
+
+You do not need `gymnasium` installed to build custom environments:
+
+```python
+from ochreml import rl
+
+class CustomCorridorEnv:
+    def reset(self, seed=None):
+        self.pos, self.steps = 0.0, 0
+        return [self.pos, 0.0], {}
+
+    def step(self, action):
+        self.steps += 1
+        self.pos += 0.25 if int(action) == 1 else -0.25
+        terminated = abs(self.pos) >= 1.0
+        truncated = self.steps >= 25
+        reward = 1.0 if self.pos >= 1.0 else (-0.5 if self.pos <= -1.0 else -0.01)
+        return [self.pos, self.steps / 25.0], reward, terminated, truncated, {}
+
+env = CustomCorridorEnv()
+agent = rl.DQN(obs_dim=2, act_dim=2, hidden_sizes=[32, 32], buffer_size=500, batch_size=32, learning_starts=32)
+agent.learn(env, total_timesteps=500)
+```

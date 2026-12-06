@@ -1,0 +1,57 @@
+---
+title: EpsilonGreedy
+description: Decaying epsilon-greedy multi-armed bandit with incremental sample-average updates and .dit persistence (TAG 110).
+---
+
+`ochreml.rl.EpsilonGreedy` explores uniformly at random with probability `epsilon` (which decays multiplicatively by `epsilon_decay` down to `min_epsilon`) and exploits the highest-value arm otherwise. Serializes to `.dit` with `TAG 110`.
+
+## Import & Signature
+
+<PythonOnly>
+```python
+from ochreml import rl
+
+agent = rl.EpsilonGreedy(
+    n_arms=4,
+    epsilon=0.2,
+    epsilon_decay=0.995,
+    min_epsilon=0.01,
+    seed=42,
+)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::rl::bandits::EpsilonGreedy;
+
+pub fn new(n_arms: usize, epsilon: f64, epsilon_decay: f64, min_epsilon: f64, seed: u64) -> OchreResult<Self>
+```
+</RustOnly>
+
+## Parameters & Key Methods
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `n_arms` | `int` | required | Number of discrete arms. |
+| `epsilon` | `float` | `0.2` | Initial exploration rate in `[0, 1]`. |
+| `epsilon_decay` | `float` | `0.995` | Multiplicative decay applied per update. |
+| `min_epsilon` | `float` | `0.01` | Lower bound on `epsilon`. |
+| `seed` | `int` | `42` | PRNG seed. |
+
+- `learn(env, total_timesteps=1000) -> float` (returns mean reward)
+- `select_action() -> int`, `predict(obs=None, deterministic=True) -> int`, `update(arm, reward)`
+- `q_values() -> list[float]`, `counts() -> list[int]`, `save(path)`
+
+## Usage Example
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.BanditEnv(n_arms=4, reward_type="bernoulli", means=[0.1, 0.35, 0.85, 0.25], seed=42)
+agent = rl.EpsilonGreedy(n_arms=4, epsilon=0.3, epsilon_decay=0.995, min_epsilon=0.01, seed=42)
+mean_reward = agent.learn(env, total_timesteps=2_000)
+print("Best arm:", agent.predict(), "Mean reward:", round(mean_reward, 3))
+ochreml.save(agent, "epsilon_greedy.dit")
+```

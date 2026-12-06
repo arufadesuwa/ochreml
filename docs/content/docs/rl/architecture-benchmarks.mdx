@@ -1,0 +1,37 @@
+---
+title: Architecture, .dit Format & Benchmarks
+description: Zero-GIL Rust execution model, VecEnv throughput, and DITx01 binary tag layout (TAG 110–123).
+---
+
+`ochreml.rl` is built directly on `ochreml.nn` raw linear kernels (`Linear::forward_raw` / `backward_raw`, `Adam::step_slices`, `clip_grad_norm_`) and `dit_io` binary serialization — keeping wheel size tiny with zero PyTorch, TensorFlow, or Gymnasium runtime dependencies.
+
+## Zero-GIL Training Architecture
+
+- **Built-in Environments**: `learn()` dispatches via PyO3 `py.detach(...)` into Rust `learn_rust_env`, running environment physics, replay/rollout buffering, GAE, forward/backward passes, and Adam updates without touching the Python GIL.
+- **External Python Environments**: Falls back cleanly to a duck-typed Python loop supporting both Gymnasium 5-tuple and legacy Gym 4-tuple step signatures while keeping all neural-network math and buffers inside Rust.
+
+## CPU Throughput Snapshot (`v0.3.8b1`)
+
+| Workload | Configuration | Throughput / Runtime |
+| :--- | :--- | :---: |
+| `BanditEnv` | `VecEnv x8` (`step_batch`) | **~3.18M env-steps/s** |
+| `GridWorld` | `VecEnv x8` (`step_batch`) | **~1.49M env-steps/s** |
+| `CartPole` | `VecEnv x8` (`step_batch`) | **~1.25M env-steps/s** |
+| `Pendulum` | `VecEnv x8` (`step_batch`) | **~785k env-steps/s** |
+| `QLearning` / `SARSA` | `GridWorld`, 15,000 steps | **~0.53 ms** (6-step optimal path) |
+| `REINFORCE` / `A2C` / `PPO` | `CartPole`, 4,000 steps (`[64, 64]`) | **0.04s – 0.10s** |
+| `DQN` / `DoubleDQN` / `DuelingDQN` | `CartPole`, 2,500 steps (`[64, 64]`) | **0.19s – 0.27s** |
+
+## `.dit` Binary Registry (`TAG 110–123`)
+
+Every RL `.dit` file starts with the 4-byte magic `DIT\x01` followed by a 1-byte model tag:
+
+| Tag | Class | Typical Size | Bundled State |
+| :---: | :--- | :---: | :--- |
+| `110` | `EpsilonGreedy` | ~133 B | Arm means, pull counts, epsilon schedule |
+| `111` | `UCB1` | ~109 B | Arm means, pull counts, exploration constant `c` |
+| `112` | `ThompsonSampling` | ~286 B | Beta or Normal-Inverse-Gamma posterior parameters |
+| `113–115` | `QLearning`, `SARSA`, `ExpectedSARSA` | ~597 B | Full `f64` Q-table + hyperparameters |
+| `116–118` | `DQN`, `DoubleDQN`, `DuelingDQN` | ~37 KB | Online & target Q-networks + `ObsNormalizer` |
+| `119–121` | `REINFORCE`, `A2C`, `PPO` | ~37 KB | Policy (+ critic) networks, `log_std`, bounds + `ObsNormalizer` |
+| `122–123` | `SAC`, `TD3` | ~92–110 KB | Actor, twin Q-critics, targets, alpha/bounds + `ObsNormalizer` |

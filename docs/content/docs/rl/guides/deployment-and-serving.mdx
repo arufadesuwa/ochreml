@@ -1,0 +1,52 @@
+---
+title: Persistence, CLI & HTTP Serving
+description: Save RL policies + ObsNormalizer into a single .dit file (TAG 110–123), inspect/verify with ochreml CLI, serve over HTTP, and expose via MCP.
+---
+
+Every `ochreml.rl` agent serializes into OchreML's native `DIT\x01` binary format (`TAG 110–123`), bundling policy/Q-network weights, hyperparameters, action bounds, and the Welford **`ObsNormalizer`** state into a single compact file.
+
+## Saving & Loading `.dit` Policies
+
+```python
+import ochreml
+from ochreml import rl
+
+env = rl.Pendulum(seed=42)
+agent = rl.SAC(
+    obs_dim=3, act_dim=1, action_low=[-2.0], action_high=[2.0],
+    normalize_obs=True, seed=42, device="cpu",
+)
+agent.learn(env, total_timesteps=1_000)
+
+# Both agent.save(...) and ochreml.save(agent, ...) write DIT\x01
+ochreml.save(agent, "sac_pendulum.dit")
+
+# Reload on any device with identical ObsNormalizer state
+policy = ochreml.load("sac_pendulum.dit", device="cpu")
+action = policy.predict([0.85, 0.52, -0.30], deterministic=True)
+```
+
+## CLI Inspection, Verification & HTTP Serving
+
+```bash
+# Read DIT\x01 binary header, tag (110-123), category ("rl"), and metadata
+ochreml inspect sac_pendulum.dit --json
+
+# Verify file integrity and deserialization
+ochreml verify sac_pendulum.dit
+
+# Serve deterministic policy predictions over lightweight stdlib HTTP
+ochreml serve sac_pendulum.dit --host 127.0.0.1 --port 8080
+```
+
+Send observation batches to `POST /predict`:
+
+```bash
+curl -X POST http://127.0.0.1:8080/predict \
+  -H "Content-Type: application/json" \
+  -d '{"inputs": [[0.85, 0.52, -0.30], [1.0, 0.0, 0.0]]}'
+```
+
+## MCP Server Integration
+
+`ochreml mcp` exposes `ochreml.rl` metadata through `ochreml://catalog` and `ochreml://catalog/rl`, and validates RL `.dit` models with `ochreml_inspect_dit` and `ochreml_verify_dit`. See [ochreml://catalog/rl](/docs/mcp/resources/catalog-rl) for the exact JSON schema.
