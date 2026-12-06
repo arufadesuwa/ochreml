@@ -7,7 +7,7 @@ description: Off-policy value-based Deep RL agents for discrete actions with Hub
 
 - **`DQN` (`TAG 116`)**: Standard Deep Q-Network with target network and experience replay.
 - **`DoubleDQN` (`TAG 117`)**: Decouples greedy action selection (online Q-net) from value evaluation (target Q-net) to reduce overestimation bias.
-- **`DuelingDQN` (`TAG 118`)**: Splits the network into a state-value stream $V(s)$ and advantage stream $A(s, a)$ with $Q(s, a) = V(s) + (A(s, a) - \text{mean}(A(s, \cdot)))$.
+- **`DuelingDQN` (`TAG 118`)**: Splits the network into a state-value stream `V(s)` and advantage stream `A(s, a)` with `Q(s, a) = V(s) + (A(s, a) - mean(A(s, .)))`.
 
 ## Import & Signature
 
