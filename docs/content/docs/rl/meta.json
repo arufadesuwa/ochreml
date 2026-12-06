@@ -1,0 +1,15 @@
+{
+  "root": true,
+  "title": "ochreml.rl",
+  "description": "Reinforcement Learning in Rust",
+  "icon": "Gamepad2",
+  "pages": [
+    "---Introduction---",
+    "index",
+    "---Algorithms & Buffers---",
+    "bandits-tabular",
+    "buffers-deep-rl",
+    "---Production---",
+    "persistence-deployment"
+  ]
+}

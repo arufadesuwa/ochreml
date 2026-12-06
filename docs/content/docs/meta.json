@@ -3,6 +3,7 @@
   "pages": [
     "core",
     "nn",
+    "rl",
     "cli",
     "mcp"
   ]
