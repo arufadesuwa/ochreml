@@ -33,7 +33,8 @@ use _ochreml::nn::transformer::{TransformerEncoder, TransformerDecoder, Transfor
 
 // TransformerEncoder constructor signature:
 // TransformerEncoder::new(num_layers: usize, d_model: usize, num_heads: usize, d_ff: usize, eps: f32, pre_norm: bool, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
-```</RustOnly>
+```
+</RustOnly>
 
 ## Forward Signatures
 
@@ -71,4 +72,5 @@ use _ochreml::nn::tensor::Tensor;
 // Instantiate `TransformerEncoder` in Rust and run forward/training passes on `Tensor`.
 let x = Tensor::zeros(vec![4, 16]);
 println!("Input tensor shape: {:?}", x.shape());
-```</RustOnly>
+```
+</RustOnly>

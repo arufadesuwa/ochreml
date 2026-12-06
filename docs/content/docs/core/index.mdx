@@ -57,7 +57,8 @@ ochreml = "0.3.7"
 # CPU-only minimal build (zero GPU/TPU runtime loaders)
 [dependencies]
 ochreml = { version = "0.3.7", default-features = false }
-```</RustOnly>
+```
+</RustOnly>
 
 Default Cargo features (`cuda-dynamic`, `wgpu-backend`, `tpu-pjrt`) compile on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU libraries are loaded dynamically at runtime.
 
@@ -89,7 +90,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Resolved device: {:?}", device);
     Ok(())
 }
-```</RustOnly>
+```
+</RustOnly>
 
 ### 2. Fit, Predict, and Score
 
@@ -135,7 +137,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Predictions: {:?}", preds);
     Ok(())
 }
-```</RustOnly>
+```
+</RustOnly>
 
 ### 3. Build a Pipeline and Save to `.dit`
 
@@ -178,7 +181,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::any::type_name::<dit_io::ByteReader>();
     Ok(())
 }
-```</RustOnly>
+```
+</RustOnly>
 
 ## Next Steps
 

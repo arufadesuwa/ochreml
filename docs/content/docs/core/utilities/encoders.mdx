@@ -47,7 +47,8 @@ use _ochreml::preprocessing::encoders::{OneHotEncoder, OrdinalEncoder, TargetEnc
 
 // OneHotEncoder constructor signature:
 // OneHotEncoder::new(handle_unknown: String, drop_mode: Option<String>, min_frequency: Option<f64>, max_categories: Option<usize>, device: Option<String>) -> OchreResult<Self>
-```</RustOnly>
+```
+</RustOnly>
 
 ### Parameters
 
@@ -232,7 +233,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Matrix ready: {}x{}", x.rows, x.cols);
     Ok(())
 }
-```</RustOnly>
+```
+</RustOnly>
 
 - **Parameters:** `classes: Sequence[Any] | None = None`, `sparse_output: bool = False`, `device: str | None = None`
 - **Methods:** `fit(y)`, `transform(y)`, `fit_transform(y)`, `inverse_transform(yt)` (returns `list[tuple]`)
