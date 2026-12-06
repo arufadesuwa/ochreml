@@ -32,13 +32,29 @@ RadiusNeighborsRegressor(
 
 <RustOnly>
 ```rust
-use ochreml::neighbors::RadiusNeighborsRegressor;
+use _ochreml::neighbors::RadiusNeighborsRegressor;
 
-// RadiusNeighborsRegressor constructor signature:
-// RadiusNeighborsRegressor::pub fn new(radius: f64, weights: String, metric: String, p: f64, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `RadiusNeighborsRegressor`:
+pub fn new(
+    radius: f64,
+    weights: String,
+    metric: String,
+    p: f64,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn fit_multi(&mut self, x: &Matrix, y: &Matrix) -> OchreResult<()>
+pub fn radius_neighbors(&self, x: Option<&Matrix>, radius: Option<f64>, sort_results: bool) -> OchreResult<(Vec<usize>, Vec<usize>, Vec<f64>)>
+pub fn predict_mat(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score_multi(&self, x: &Matrix, y: &Matrix) -> OchreResult<f64>
+pub fn to_bytes(&self) -> Vec<u8>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/neighbors/)
+**Key Rust Struct Fields:** `radius: f64`, `weights: String`, `metric: String`, `p: f64`, `device_: Option<String>`, `is_multi_output_: bool`, `n_features_in_: Option<usize>`, `n_samples_fit_: Option<usize>`
 </RustOnly>
 
 ## Parameters
@@ -91,15 +107,26 @@ print("Predictions (last is NaN):", reg.predict(X_test))
 
 <RustOnly>
 ```rust
-use ochreml::neighbors::RadiusNeighborsRegressor;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::neighbors::RadiusNeighborsRegressor;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `RadiusNeighborsRegressor` via `RadiusNeighborsRegressor::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = RadiusNeighborsRegressor::new(
+        1.0,
+        "uniform".to_string(),
+        "euclidean".to_string(),
+        0.5,
+        Some("auto".to_string()),
+    )?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    println!("RadiusNeighborsRegressor fitted on {}x{} matrix", x.rows, x.cols);
     Ok(())
 }
 ```

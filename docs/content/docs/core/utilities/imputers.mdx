@@ -38,14 +38,11 @@ imp = SimpleImputer(
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::impute::{SimpleImputer, MissingIndicator, KNNImputer};
+use _ochreml::preprocessing::impute::{SimpleImputer, MissingIndicator, KNNImputer};
 
 // SimpleImputer constructor signature:
-// SimpleImputer::pub fn new(missing_values: CatValue, strategy: String, fill_value: Option<CatValue>, add_indicator: bool, keep_empty_features: bool, device: Option<String>,) -> OchreResult<Self>
-```
-
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/impute/)
-</RustOnly>
+// SimpleImputer::new(missing_values: CatValue, strategy: String, fill_value: Option<CatValue>, add_indicator: bool, keep_empty_features: bool, device: Option<String>) -> OchreResult<Self>
+```</RustOnly>
 
 ### Parameters
 
@@ -186,9 +183,9 @@ it_imp = IterativeImputer(
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::impute::SimpleImputer;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::preprocessing::impute::SimpleImputer;
+use _ochreml::device::parse_device;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _device = parse_device("auto")?;
@@ -197,8 +194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Matrix ready: {}x{}", x.rows, x.cols);
     Ok(())
 }
-```
-</RustOnly>
+```</RustOnly>
 
 ### Parameters
 

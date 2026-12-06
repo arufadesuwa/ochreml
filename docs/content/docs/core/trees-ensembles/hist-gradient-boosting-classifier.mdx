@@ -34,13 +34,33 @@ HistGradientBoostingClassifier(
 
 <RustOnly>
 ```rust
-use ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
+use _ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
 
-// HistGradientBoostingClassifier constructor signature:
-// HistGradientBoostingClassifier::pub fn new(learning_rate: Option<f64>, max_iter: Option<usize>, max_leaf_nodes: Option<usize>, max_depth: Option<usize>, min_samples_leaf: Option<usize>, l2_regularization: Option<f64>, max_bins: Option<usize>, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `HistGradientBoostingClassifier`:
+pub fn new(
+    learning_rate: Option<f64>,
+    max_iter: Option<usize>,
+    max_leaf_nodes: Option<usize>,
+    max_depth: Option<usize>,
+    min_samples_leaf: Option<usize>,
+    l2_regularization: Option<f64>,
+    max_bins: Option<usize>,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn predict_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn decision_function(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/hist_gradient_boosting/)
+**Key Rust Struct Fields:** `learning_rate: f64`, `max_iter: usize`, `max_leaf_nodes: Option<usize>`, `max_depth: Option<usize>`, `min_samples_leaf: usize`, `l2_regularization: f64`, `max_bins: usize`, `random_state: Option<u64>`, `device: DeviceType`, `device_: Option<String>` *(+5 more)*
 </RustOnly>
 
 ## Parameters
@@ -112,15 +132,31 @@ print("Probabilities (first 3):\n", clf.predict_proba(X[:3]))
 
 <RustOnly>
 ```rust
-use ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `HistGradientBoostingClassifier` via `HistGradientBoostingClassifier::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = HistGradientBoostingClassifier::new(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y, None)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

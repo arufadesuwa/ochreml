@@ -40,13 +40,21 @@ clf = RidgeClassifier(
 
 <RustOnly>
 ```rust
-use ochreml::ridge::RidgeClassifier;
+use _ochreml::ridge::RidgeClassifier;
 
-// RidgeClassifier constructor signature:
-// RidgeClassifier::pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
+// Constructor on `RidgeClassifier`:
+pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn decision_function(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn score(&self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<f64>
+pub fn fit_weighted(&mut self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn decision_function_multi(&self, x: &Matrix) -> OchreResult<Matrix>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/ridge/)
+**Key Rust Struct Fields:** `alpha: f64`, `fit_intercept: bool`, `device: DeviceType`, `device_: Option<String>`, `classes_: Vec<f64>`, `coef_: Option<Vec<f64>>`, `intercept_: Option<f64>`, `coef_multi_: Option<Matrix>`, `intercept_multi_: Option<Vec<f64>>`, `is_multiclass_: bool` *(+1 more)*
 </RustOnly>
 
 ## Parameters
@@ -108,15 +116,21 @@ assert np.array_equal(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use ochreml::ridge::RidgeClassifier;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::ridge::RidgeClassifier;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `RidgeClassifier` via `RidgeClassifier::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = RidgeClassifier::new(1.0, true, Some("auto".to_string()))?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

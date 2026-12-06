@@ -47,16 +47,23 @@ quick_pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::scalers::StandardScaler;
-use ochreml::logistic_regression::LogisticRegression;
-use ochreml::preprocessing::encoders::OneHotEncoder;
-use ochreml::ridge::Ridge;
+use _ochreml::preprocessing::scalers::StandardScaler;
 
-// StandardScaler constructor signature:
-// StandardScaler::pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
+// Constructor on `StandardScaler`:
+pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn partial_fit(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn transform(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn inverse_transform(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn transform_inplace(&self, x: &mut Matrix) -> OchreResult<()>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/scalers/)
+**Key Rust Struct Fields:** `with_mean: bool`, `with_std: bool`, `device: DeviceType`, `device_: Option<String>`, `mean_: Option<Vec<f64>>`, `var_: Option<Vec<f64>>`, `scale_: Option<Vec<f64>>`, `n_features_in_: Option<usize>`, `n_samples_seen_: usize`, `col_weights_: Vec<f64>`
 </RustOnly>
 
 - **Methods:** `fit(X, y=None, **fit_params)`, `fit_transform(X, y=None, **fit_params)`, `fit_predict(X, y=None, **fit_params)`, `transform(X)`, `predict(X, **predict_params)`, `predict_proba(X, **predict_params)`, `decision_function(X)`, `score(X, y=None, sample_weight=None)`, `get_params(deep=True)`, `set_params(**params)`, `save(path)`, `load(path, device=None)`
@@ -273,15 +280,20 @@ stack = StackingClassifier(
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::scalers::StandardScaler;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::preprocessing::scalers::StandardScaler;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Call `StandardScaler::new(...)`, then `.fit_transform(&x)`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = StandardScaler::new(false, false, Some("auto".to_string()))?;
+    model.fit(&x, None)?;
+    let transformed = model.transform(&x)?;
+    println!("Transformed shape: {}x{}", transformed.rows, transformed.cols);
     Ok(())
 }
 ```

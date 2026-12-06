@@ -54,15 +54,23 @@ ochreml.save(cnn, "mini_cnn.dit")
 
 <RustOnly>
 ```rust
-use ochreml::nn::sequential::Sequential;
-use ochreml::nn::cnn::{Conv2d, BatchNorm2d};
-use ochreml::nn::layers::ReLU;
+use _ochreml::nn::sequential::Sequential;
 
-// Sequential constructor signature:
-// Sequential::pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
+// Constructor on `Sequential`:
+pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
+
+// Key methods:
+pub fn fit(&mut self, x: &[f32], n_samples: usize, in_dim: usize, y_class: Option<&[usize]>, y_reg: Option<&[f32]>, out_dim: usize, epochs: usize, batch_size: usize, lr: f32, optimizer: OptimKind, loss: LossKind, weight_decay: f32, grad_clip: Option<f32>, shuffle: bool, seed: u64) -> OchreResult<Vec<f32>>
+pub fn predict(&self, x: &[f32], n_samples: usize, in_dim: usize, batch_size: usize) -> OchreResult<(Vec<f32>, usize)>
+pub fn forward(&mut self, x: &Tensor) -> OchreResult<Tensor>
+pub fn parameters(&self) -> Vec<&Tensor>
+pub fn eval(&mut self)
+pub fn train(&mut self)
+pub fn from_specs(specs: &[LayerSpec], dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
+pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/sequential/)
+**Key Rust Struct Fields:** `layers: Vec<SequentialLayer>`, `device: DeviceType`, `dtype: DType`, `training: bool`
 </RustOnly>
 
 ---
@@ -138,13 +146,18 @@ class DepthwiseSeparableBlock(nn.Module):
 
 <RustOnly>
 ```rust
-use ochreml::nn::sequential::Sequential;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::sequential::Sequential;
+use _ochreml::device::DeviceType;
+use _ochreml::nn::dtype::DType;
+use _ochreml::nn::tensor::Tensor;
 
-// Instantiate `Sequential` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut layer = Sequential::new(vec![], DType::Float32, DeviceType::Cpu);
+    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
+    let out = layer.forward(&x)?;
+    println!("Forward output shape: {:?}", out.shape());
+    Ok(())
+}
 ```
 </RustOnly>
 

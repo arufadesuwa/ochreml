@@ -33,13 +33,27 @@ OPTICS(
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::OPTICS;
+use _ochreml::cluster_advanced::OPTICS;
 
-// OPTICS constructor signature:
-// OPTICS::pub fn new(min_samples: usize, max_eps: f64, metric: String, xi: f64, min_cluster_size: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `OPTICS`:
+pub fn new(
+    min_samples: usize,
+    max_eps: f64,
+    metric: String,
+    xi: f64,
+    min_cluster_size: Option<usize>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix) -> OchreResult<()>
+pub fn fit_predict(&mut self, x: &Matrix) -> OchreResult<Vec<i64>>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+**Key Rust Struct Fields:** `min_samples: usize`, `max_eps: f64`, `metric: String`, `xi: f64`, `min_cluster_size: Option<usize>`, `labels_: Option<Vec<i64>>`, `reachability_: Option<Vec<f64>>`, `core_distances_: Option<Vec<f64>>`, `ordering_: Option<Vec<usize>>`, `n_features_in_: Option<usize>` *(+1 more)*
 </RustOnly>
 
 ## Parameters
@@ -98,15 +112,27 @@ print("Reachability (first 5):", optics.reachability_[:5])
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::OPTICS;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::cluster_advanced::OPTICS;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `OPTICS` via `OPTICS::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = OPTICS::new(
+        2,
+        1e-4,
+        "euclidean".to_string(),
+        1.0,
+        None,
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x)?;
+    let labels = model.fit_predict(&x, None)?;
+    println!("Labels: {:?}", labels);
     Ok(())
 }
 ```

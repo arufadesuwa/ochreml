@@ -63,11 +63,20 @@ Measured in isolated subprocesses on both `cpu_4c` (Python 3.13.18) and `cuda_2g
 
 <RustOnly>
 ```rust
-use ochreml::ridge::Ridge;
+use _ochreml::ridge::Ridge;
 
-// Ridge constructor signature:
-// Ridge::pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
+// Constructor on `Ridge`:
+pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn fit_weighted_1d(&mut self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn fit_multi(&mut self, x: &Matrix, y: &Matrix, sample_weight: Option<&[f64]>, is_2d_input: bool) -> OchreResult<()>
+pub fn predict_multi(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score_multi(&self, x: &Matrix, y: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<f64>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/ridge/)
+**Key Rust Struct Fields:** `alpha: f64`, `fit_intercept: bool`, `device: DeviceType`, `device_: Option<String>`, `coef_: Option<Vec<f64>>`, `intercept_: Option<f64>`, `coef_multi_: Option<Matrix>`, `intercept_multi_: Option<Vec<f64>>`, `is_multi_target_: bool`, `n_targets_: usize` *(+1 more)*
 </RustOnly>

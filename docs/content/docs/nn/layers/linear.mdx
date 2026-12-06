@@ -24,14 +24,28 @@ layer = nn.Linear(
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::Linear;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::layers::Linear;
 
-// Linear constructor signature:
-// Linear::pub fn new(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+// Constructor on `Linear`:
+pub fn new(
+    in_features: usize,
+    out_features: usize,
+    use_bias: bool,
+    dtype: DType,
+    device: DeviceType,
+    seed: u64,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn forward(&self, x: &Tensor) -> OchreResult<Tensor>
+pub fn new_kaiming(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
+pub fn new_xavier(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
+pub fn from_weights(weight: Tensor, bias: Option<Tensor>) -> OchreResult<Self>
+pub fn forward_raw(&self, x: &[f32], batch: usize, out: &mut [f32]) -> OchreResult<()>
+pub fn backward_raw(&self, x: &[f32], dy: &[f32], batch: usize, dx: Option<&mut [f32]>, dw: &mut [f32], db: Option<&mut [f32]>) -> OchreResult<()>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/layers/)
+**Key Rust Struct Fields:** `weight: Tensor`, `bias: Option<Tensor>`, `in_features: usize`, `out_features: usize`, `dtype: DType`, `device: DeviceType`
 </RustOnly>
 
 ## Parameters
@@ -64,12 +78,17 @@ logits = fc(x)  # shape: (8, 10)
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::Linear;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::layers::Linear;
+use _ochreml::device::DeviceType;
+use _ochreml::nn::dtype::DType;
+use _ochreml::nn::tensor::Tensor;
 
-// Instantiate `Linear` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let layer = Linear::new(4, 2, true, DType::Float32, DeviceType::Cpu, 42)?;
+    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
+    let out = layer.forward(&x)?;
+    println!("Forward output shape: {:?}", out.shape());
+    Ok(())
+}
 ```
 </RustOnly>

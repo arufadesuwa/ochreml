@@ -29,14 +29,20 @@ conv = nn.Conv2d(
 
 <RustOnly>
 ```rust
-use ochreml::nn::cnn::Conv2d;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::cnn::Conv2d;
 
-// Conv2d constructor signature:
-// Conv2d::pub fn new(in_channels: usize, out_channels: usize, kernel_size: (usize, usize)
+// Public type: `Conv2d`
+
+// Key methods:
+pub fn forward(&self, x: &Tensor) -> OchreResult<Tensor>
+pub fn parameters(&self) -> Vec<&Tensor>
+pub fn output_shape(&self, in_h: usize, in_w: usize) -> OchreResult<(usize, usize)>
+pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
+pub fn forward_raw(&self, x: &[f32], batch: usize, in_h: usize, in_w: usize, out: &mut [f32]) -> OchreResult<()>
+pub fn backward_raw(&self, x: &[f32], dy: &[f32], batch: usize, in_h: usize, in_w: usize, dx: Option<&mut [f32]>, dw: &mut [f32], db: Option<&mut [f32]>) -> OchreResult<()>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/cnn/)
+**Key Rust Struct Fields:** `weight: Tensor`, `bias: Option<Tensor>`, `in_channels: usize`, `out_channels: usize`, `kernel_size: (usize`, `stride: (usize`, `padding: (usize`, `dilation: (usize`, `groups: usize`, `dtype: DType` *(+1 more)*
 </RustOnly>
 
 ## Parameters
@@ -69,12 +75,11 @@ out = conv(x)  # shape: (4, 16, 32, 32)
 
 <RustOnly>
 ```rust
-use ochreml::nn::cnn::Conv2d;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::cnn::Conv2d;
 
-// Instantiate `Conv2d` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("Using Conv2d from _ochreml::nn::cnn::Conv2d");
+    Ok(())
+}
 ```
 </RustOnly>

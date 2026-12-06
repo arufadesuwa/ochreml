@@ -51,13 +51,36 @@ reg = SGDRegressor(
 
 <RustOnly>
 ```rust
-use ochreml::sgd::SGDRegressor;
+use _ochreml::sgd::SGDRegressor;
 
-// SGDRegressor constructor signature:
-// SGDRegressor::pub fn new(loss: String, penalty: String, alpha: f64, l1_ratio: f64, fit_intercept: bool, max_iter: usize, tol: Option<f64>, shuffle: bool, learning_rate: String, eta0: f64, power_t: f64, epsilon: f64, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `SGDRegressor`:
+pub fn new(
+    loss: String,
+    penalty: String,
+    alpha: f64,
+    l1_ratio: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: Option<f64>,
+    shuffle: bool,
+    learning_rate: String,
+    eta0: f64,
+    power_t: f64,
+    epsilon: f64,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn fit_weighted(&mut self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn set_device(&mut self, device: Option<&str>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/sgd/)
+**Key Rust Struct Fields:** `loss: String`, `penalty: String`, `alpha: f64`, `l1_ratio: f64`, `fit_intercept: bool`, `max_iter: usize`, `tol: Option<f64>`, `shuffle: bool`, `learning_rate: String`, `eta0: f64` *(+10 more)*
 </RustOnly>
 
 ## Parameters
@@ -135,15 +158,34 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use ochreml::sgd::SGDRegressor;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::sgd::SGDRegressor;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `SGDRegressor` via `SGDRegressor::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let model = SGDRegressor::new(
+        "squared_error".to_string(),
+        "auto".to_string(),
+        1.0,
+        0.5,
+        true,
+        100,
+        None,
+        true,
+        "auto".to_string(),
+        1.0,
+        1.0,
+        1e-4,
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

@@ -29,13 +29,24 @@ DecisionTreeRegressor(
 
 <RustOnly>
 ```rust
-use ochreml::decision_tree::DecisionTreeRegressor;
+use _ochreml::decision_tree::DecisionTreeRegressor;
 
-// DecisionTreeRegressor constructor signature:
-// DecisionTreeRegressor::pub fn new(criterion: Option<String>, max_depth: Option<usize>, min_samples_split: Option<usize>, min_samples_leaf: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `DecisionTreeRegressor`:
+pub fn new(
+    criterion: Option<String>,
+    max_depth: Option<usize>,
+    min_samples_split: Option<usize>,
+    min_samples_leaf: Option<usize>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/decision_tree/)
+**Key Rust Struct Fields:** `criterion: String`, `max_depth: Option<usize>`, `min_samples_split: usize`, `min_samples_leaf: usize`, `device: DeviceType`, `device_: Option<String>`, `root: Option<TreeNode>`, `n_features_in_: Option<usize>`
 </RustOnly>
 
 ## Parameters
@@ -88,15 +99,21 @@ print("R^2 score:", r2)
 
 <RustOnly>
 ```rust
-use ochreml::decision_tree::DecisionTreeRegressor;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::decision_tree::DecisionTreeRegressor;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `DecisionTreeRegressor` via `DecisionTreeRegressor::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = DecisionTreeRegressor::new(None, None, None, None, Some("auto".to_string()))?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

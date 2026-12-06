@@ -54,13 +54,22 @@ clf = LinearSVC(
 
 <RustOnly>
 ```rust
-use ochreml::linear_svm::LinearSVC;
+use _ochreml::linear_svm::LinearSVC;
 
-// LinearSVC constructor signature:
-// LinearSVC::pub fn new(c: f64, loss: String, penalty: String, dual: bool, tol: f64, fit_intercept: bool, intercept_scaling: f64, class_weight_mode: Option<String>, class_weight_map: Option<Vec<(f64, f64)
+// Public type: `LinearSVC`
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn decision_function(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn fit_weighted(&mut self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/linear_svm/)
+**Key Rust Struct Fields:** `c: f64`, `loss: String`, `penalty: String`, `dual: bool`, `tol: f64`, `fit_intercept: bool`, `intercept_scaling: f64`, `class_weight_mode: Option<String>`, `class_weight_map: Option<Vec<(f64`, `max_iter: usize` *(+8 more)*
 </RustOnly>
 
 ## Parameters
@@ -137,14 +146,16 @@ assert np.array_equal(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use ochreml::linear_svm::LinearSVC;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::linear_svm::LinearSVC;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `LinearSVC` via `LinearSVC::new(...)` and pass `&Matrix`
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
     println!("Matrix ready: {}x{}", x.rows, x.cols);
     Ok(())
 }

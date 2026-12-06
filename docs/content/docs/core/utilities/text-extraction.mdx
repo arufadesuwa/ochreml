@@ -45,14 +45,11 @@ records = dv.inverse_transform(X)
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::text_fe::{DictVectorizer, FeatureHasher, CountVectorizer, TfidfTransformer};
+use _ochreml::preprocessing::text_fe::{DictVectorizer, FeatureHasher, CountVectorizer, TfidfTransformer};
 
 // DictVectorizer constructor signature:
-// DictVectorizer::pub fn new(separator: String, sort: bool, device: Option<String>) -> OchreResult<Self>
-```
-
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/text_fe/)
-</RustOnly>
+// DictVectorizer::new(separator: String, sort: bool, device: Option<String>) -> OchreResult<Self>
+```</RustOnly>
 
 ### Parameters & Attributes
 
@@ -247,9 +244,9 @@ X_hashed = hv.transform(["streaming text document"])
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::text_fe::DictVectorizer;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::preprocessing::text_fe::DictVectorizer;
+use _ochreml::device::parse_device;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _device = parse_device("auto")?;
@@ -258,8 +255,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Matrix ready: {}x{}", x.rows, x.cols);
     Ok(())
 }
-```
-</RustOnly>
+```</RustOnly>
 
 - **Methods:** `fit(X=None, y=None)`, `partial_fit(X=None, y=None)`, `transform(X)`, `fit_transform(X, y=None)`, `build_preprocessor()`, `build_tokenizer()`, `build_analyzer()`, `save(path)`, `load(path, device=None)`, `to(device)`
 - **Attributes:** `device_`

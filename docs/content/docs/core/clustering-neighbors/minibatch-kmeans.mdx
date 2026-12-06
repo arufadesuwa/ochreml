@@ -36,13 +36,34 @@ MiniBatchKMeans(
 
 <RustOnly>
 ```rust
-use ochreml::cluster::MiniBatchKMeans;
+use _ochreml::cluster::MiniBatchKMeans;
 
-// MiniBatchKMeans constructor signature:
-// MiniBatchKMeans::pub fn new(n_clusters: usize, init: String, max_iter: usize, batch_size: usize, tol: f64, max_no_improvement: usize, n_init: usize, reassignment_ratio: f64, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `MiniBatchKMeans`:
+pub fn new(
+    n_clusters: usize,
+    init: String,
+    max_iter: usize,
+    batch_size: usize,
+    tol: f64,
+    max_no_improvement: usize,
+    n_init: usize,
+    reassignment_ratio: f64,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn partial_fit(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<usize>>
+pub fn transform(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn fit_transform(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<Matrix>
+pub fn fit_predict(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<Vec<usize>>
+pub fn score(&self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster/)
+**Key Rust Struct Fields:** `n_clusters: usize`, `init: String`, `max_iter: usize`, `batch_size: usize`, `tol: f64`, `max_no_improvement: usize`, `n_init: usize`, `reassignment_ratio: f64`, `random_state: Option<u64>`, `cluster_centers_: Option<Matrix>` *(+7 more)*
 </RustOnly>
 
 ## Parameters
@@ -110,15 +131,31 @@ print("Predictions:", mbk.predict(np.array([[0.1, -0.1], [5.1, 4.9]])))
 
 <RustOnly>
 ```rust
-use ochreml::cluster::MiniBatchKMeans;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::cluster::MiniBatchKMeans;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `MiniBatchKMeans` via `MiniBatchKMeans::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = MiniBatchKMeans::new(
+        2,
+        "k-means++".to_string(),
+        100,
+        2,
+        1e-4,
+        2,
+        5,
+        1.0,
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x, None)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

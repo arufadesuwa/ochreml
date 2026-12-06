@@ -30,13 +30,23 @@ lm = nn.CausalLM(
 
 <RustOnly>
 ```rust
-use ochreml::nn::transformer::CausalLM;
+use _ochreml::nn::transformer::CausalLM;
 
-// CausalLM constructor signature:
-// CausalLM::pub fn new(config: CausalLMConfig, device: DeviceType, seed: u64) -> OchreResult<Self>
+// Constructor on `CausalLM`:
+pub fn new(config: CausalLMConfig, device: DeviceType, seed: u64) -> OchreResult<Self>
+
+// Key methods:
+pub fn parameters(&self) -> Vec<&Tensor>
+pub fn new_kv_caches(&self, batch: usize) -> OchreResult<Vec<KVCache>>
+pub fn forward_ids(&self, input_ids: &[usize], batch: usize, seq_len: usize, mut kv_cache: Option<&mut [KVCache]>) -> OchreResult<Tensor>
+pub fn generate_cuda_vram(&self, gpu_id: usize, prompt_ids: &[usize], max_new_tokens: usize, temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Option<OchreResult<Vec<usize>>>
+pub fn generate(&self, prompt_ids: &[usize], max_new_tokens: usize, temperature: f32, top_k: usize, top_p: f32, seed: u64) -> OchreResult<Vec<usize>>
+pub fn train_steps(&mut self, input_ids: &[usize], targets: &[usize], batch: usize, seq_len: usize, steps: usize, lr: f32, weight_decay: f32, grad_clip: Option<f32>) -> OchreResult<Vec<f32>>
+pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
+pub fn to_dit_bytes(&self) -> Vec<u8>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/transformer/)
+**Key Rust Struct Fields:** `config: CausalLMConfig`, `tok_embeddings: Embedding`, `layers: Vec<CausalLMBlock>`, `final_norm: RMSNorm`, `lm_head: Linear`, `device: DeviceType`
 </RustOnly>
 
 ## Key Methods
@@ -72,12 +82,13 @@ reloaded = nn.CausalLM.load("causal_lm.dit", device="cpu")
 
 <RustOnly>
 ```rust
-use ochreml::nn::transformer::CausalLM;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::transformer::CausalLM;
+use _ochreml::device::DeviceType;
 
-// Instantiate `CausalLM` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let layer = CausalLM::new(Default::default(), DeviceType::Cpu, 42)?;
+    println!("Initialized CausalLM");
+    Ok(())
+}
 ```
 </RustOnly>

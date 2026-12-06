@@ -33,13 +33,28 @@ KernelRidge(
 
 <RustOnly>
 ```rust
-use ochreml::kernel_models::KernelRidge;
+use _ochreml::kernel_models::KernelRidge;
 
-// KernelRidge constructor signature:
-// KernelRidge::pub fn new(alpha: f64, kernel: String, gamma: Option<f64>, degree: usize, coef0: f64, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `KernelRidge`:
+pub fn new(
+    alpha: f64,
+    kernel: String,
+    gamma: Option<f64>,
+    degree: usize,
+    coef0: f64,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score(&self, x: &Matrix, y: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/kernel_models/)
+**Key Rust Struct Fields:** `alpha: f64`, `kernel: String`, `gamma: Option<f64>`, `degree: usize`, `coef0: f64`, `device_: Option<String>`, `dual_coef_: Option<Matrix>`, `x_fit_: Option<Matrix>`, `gamma_: Option<f64>`, `n_features_in_: usize` *(+2 more)*
 </RustOnly>
 
 ## Parameters
@@ -95,15 +110,21 @@ print("dual_coef_ shape:", model.dual_coef_.shape)
 
 <RustOnly>
 ```rust
-use ochreml::kernel_models::KernelRidge;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::kernel_models::KernelRidge;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `KernelRidge` via `KernelRidge::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = KernelRidge::new(1.0, "rbf".to_string(), None, 2, 1.0, Some("auto".to_string()))?;
+    let y_mat = Matrix::from_vec(4, 1, vec![0.0, 0.0, 1.0, 1.0])?;
+    model.fit(&x, &y_mat, None)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

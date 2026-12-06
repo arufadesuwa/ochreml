@@ -50,13 +50,33 @@ reg = LinearSVR(
 
 <RustOnly>
 ```rust
-use ochreml::linear_svm::LinearSVR;
+use _ochreml::linear_svm::LinearSVR;
 
-// LinearSVR constructor signature:
-// LinearSVR::pub fn new(epsilon: f64, tol: f64, c: f64, loss: String, fit_intercept: bool, intercept_scaling: f64, dual: bool, max_iter: usize, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `LinearSVR`:
+pub fn new(
+    epsilon: f64,
+    tol: f64,
+    c: f64,
+    loss: String,
+    fit_intercept: bool,
+    intercept_scaling: f64,
+    dual: bool,
+    max_iter: usize,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn fit_weighted(&mut self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/linear_svm/)
+**Key Rust Struct Fields:** `epsilon: f64`, `tol: f64`, `c: f64`, `loss: String`, `fit_intercept: bool`, `intercept_scaling: f64`, `dual: bool`, `max_iter: usize`, `random_state: Option<u64>`, `device: DeviceType` *(+5 more)*
 </RustOnly>
 
 ## Parameters
@@ -129,15 +149,32 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use ochreml::linear_svm::LinearSVR;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::linear_svm::LinearSVR;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Call `LinearSVR::new(...)`, then `.fit(...)` and `.predict(...)`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = LinearSVR::new(
+        1e-4,
+        1e-4,
+        1.0,
+        "squared_error".to_string(),
+        true,
+        1.0,
+        false,
+        100,
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

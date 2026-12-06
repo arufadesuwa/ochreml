@@ -85,14 +85,21 @@ The trained `nn.Sequential` MLP (32-64-2) serializes to just **8.84 KB** in `.di
 
 <RustOnly>
 ```rust
-use ochreml::nn::sequential::Sequential;
-use ochreml::nn::transformer::CausalLM;
-use ochreml::nn::lora::LoRAAdapterState;
-use ochreml::nn::cnn::Conv2d;
+use _ochreml::nn::sequential::Sequential;
 
-// Sequential constructor signature:
-// Sequential::pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
+// Constructor on `Sequential`:
+pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
+
+// Key methods:
+pub fn fit(&mut self, x: &[f32], n_samples: usize, in_dim: usize, y_class: Option<&[usize]>, y_reg: Option<&[f32]>, out_dim: usize, epochs: usize, batch_size: usize, lr: f32, optimizer: OptimKind, loss: LossKind, weight_decay: f32, grad_clip: Option<f32>, shuffle: bool, seed: u64) -> OchreResult<Vec<f32>>
+pub fn predict(&self, x: &[f32], n_samples: usize, in_dim: usize, batch_size: usize) -> OchreResult<(Vec<f32>, usize)>
+pub fn forward(&mut self, x: &Tensor) -> OchreResult<Tensor>
+pub fn parameters(&self) -> Vec<&Tensor>
+pub fn eval(&mut self)
+pub fn train(&mut self)
+pub fn from_specs(specs: &[LayerSpec], dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
+pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/sequential/)
+**Key Rust Struct Fields:** `layers: Vec<SequentialLayer>`, `device: DeviceType`, `dtype: DType`, `training: bool`
 </RustOnly>

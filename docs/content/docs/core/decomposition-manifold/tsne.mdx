@@ -22,13 +22,29 @@ from ochreml import TSNE
 
 <RustOnly>
 ```rust
-use ochreml::manifold::TSNE;
+use _ochreml::manifold::TSNE;
 
-// TSNE constructor signature:
-// TSNE::pub fn new(n_components: usize, perplexity: f64, early_exaggeration: f64, learning_rate: Option<f64>, max_iter: usize, init: String, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `TSNE`:
+pub fn new(
+    n_components: usize,
+    perplexity: f64,
+    early_exaggeration: f64,
+    learning_rate: Option<f64>,
+    max_iter: usize,
+    init: String,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix) -> OchreResult<()>
+pub fn fit_transform(&mut self, x: &Matrix) -> OchreResult<Matrix>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(data: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/manifold/)
+**Key Rust Struct Fields:** `n_components: usize`, `perplexity: f64`, `early_exaggeration: f64`, `learning_rate: Option<f64>`, `max_iter: usize`, `init: String`, `random_state: Option<u64>`, `device: DeviceType`, `device_: Option<String>`, `embedding_: Option<Matrix>` *(+4 more)*
 </RustOnly>
 
 <PythonOnly>
@@ -119,15 +135,28 @@ assert np.allclose(embedding, loaded.embedding_)
 
 <RustOnly>
 ```rust
-use ochreml::manifold::TSNE;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::manifold::TSNE;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Call `TSNE::new(...)`, then `.fit_transform(&x)`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = TSNE::new(
+        2,
+        1.0,
+        1.0,
+        None,
+        100,
+        "k-means++".to_string(),
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x)?;
+    println!("TSNE fitted on {}x{} matrix", x.rows, x.cols);
     Ok(())
 }
 ```

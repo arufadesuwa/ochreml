@@ -49,13 +49,30 @@ model = Lasso(
 
 <RustOnly>
 ```rust
-use ochreml::sparse_linear::Lasso;
+use _ochreml::sparse_linear::Lasso;
 
-// Lasso constructor signature:
-// Lasso::pub fn new(alpha: f64, fit_intercept: bool, max_iter: usize, tol: f64, positive: bool, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `Lasso`:
+pub fn new(
+    alpha: f64,
+    fit_intercept: bool,
+    max_iter: usize,
+    tol: f64,
+    positive: bool,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn fit_weighted_1d(&mut self, x: &Matrix, y: &[f64], sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn fit_weighted_multi(&mut self, x: &Matrix, y: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn predict_multi(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score_multi(&self, x: &Matrix, y: &Matrix) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<&str>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/sparse_linear/)
+**Key Rust Struct Fields:** `alpha: f64`, `fit_intercept: bool`, `max_iter: usize`, `tol: f64`, `positive: bool`, `device: DeviceType`, `device_: Option<String>`, `coef_: Option<Vec<f64>>`, `intercept_: Option<f64>`, `coef_multi_: Option<Matrix>` *(+5 more)*
 </RustOnly>
 
 ## Parameters
@@ -117,15 +134,19 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use ochreml::sparse_linear::Lasso;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::sparse_linear::Lasso;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `Lasso` via `Lasso::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let model = Lasso::new(1.0, true, 100, 1e-4, false, Some("auto".to_string()))?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

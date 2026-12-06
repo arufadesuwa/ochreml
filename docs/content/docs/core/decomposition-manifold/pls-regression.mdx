@@ -22,13 +22,29 @@ from ochreml import PLSRegression
 
 <RustOnly>
 ```rust
-use ochreml::cross_decomposition::PLSRegression;
+use _ochreml::cross_decomposition::PLSRegression;
 
-// PLSRegression constructor signature:
-// PLSRegression::pub fn new(n_components: usize, scale: bool, max_iter: usize, tol: f64, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `PLSRegression`:
+pub fn new(
+    n_components: usize,
+    scale: bool,
+    max_iter: usize,
+    tol: f64,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &Matrix) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn transform(&self, x: &Matrix, y: Option<&Matrix>) -> OchreResult<(Matrix, Option<Matrix>)>
+pub fn inverse_transform(&self, x_scores: &Matrix) -> OchreResult<Matrix>
+pub fn fit_transform(&mut self, x: &Matrix, y: &Matrix) -> OchreResult<(Matrix, Matrix)>
+pub fn score(&self, x: &Matrix, y: &Matrix) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cross_decomposition/)
+**Key Rust Struct Fields:** `n_components: usize`, `scale: bool`, `max_iter: usize`, `tol: f64`, `device: DeviceType`, `device_: Option<String>`, `x_weights_: Option<Matrix>`, `y_weights_: Option<Matrix>`, `x_loadings_: Option<Matrix>`, `y_loadings_: Option<Matrix>` *(+13 more)*
 </RustOnly>
 
 <PythonOnly>
@@ -114,15 +130,21 @@ assert np.allclose(Y_pred, loaded.predict(X))
 
 <RustOnly>
 ```rust
-use ochreml::cross_decomposition::PLSRegression;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::cross_decomposition::PLSRegression;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Call `PLSRegression::new(...)`, then `.fit_transform(&x)`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = PLSRegression::new(2, true, 100, 1e-4, Some("auto".to_string()))?;
+    let y_mat = Matrix::from_vec(4, 1, vec![0.0, 0.0, 1.0, 1.0])?;
+    model.fit(&x, &y_mat)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

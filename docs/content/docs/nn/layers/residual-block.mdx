@@ -24,14 +24,19 @@ block = nn.ResidualBlock(
 
 <RustOnly>
 ```rust
-use ochreml::nn::cnn::ResidualBlock;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::cnn::ResidualBlock;
 
-// ResidualBlock constructor signature:
-// ResidualBlock::pub fn new(in_channels: usize, out_channels: usize, stride: (usize, usize)
+// Public type: `ResidualBlock`
+
+// Key methods:
+pub fn forward(&mut self, x: &Tensor) -> OchreResult<Tensor>
+pub fn parameters(&self) -> Vec<&Tensor>
+pub fn eval(&mut self)
+pub fn train(&mut self)
+pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/cnn/)
+**Key Rust Struct Fields:** `conv1: Conv2d`, `bn1: BatchNorm2d`, `conv2: Conv2d`, `bn2: BatchNorm2d`, `downsample: Option<(Conv2d`, `in_channels: usize`, `out_channels: usize`, `stride: (usize`
 </RustOnly>
 
 ## Parameters
@@ -61,12 +66,11 @@ out = res2(res1(x))  # shape: (4, 32, 8, 8)
 
 <RustOnly>
 ```rust
-use ochreml::nn::cnn::ResidualBlock;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::cnn::ResidualBlock;
 
-// Instantiate `ResidualBlock` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("Using ResidualBlock from _ochreml::nn::cnn::ResidualBlock");
+    Ok(())
+}
 ```
 </RustOnly>

@@ -31,13 +31,25 @@ AgglomerativeClustering(
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::AgglomerativeClustering;
+use _ochreml::cluster_advanced::AgglomerativeClustering;
 
-// AgglomerativeClustering constructor signature:
-// AgglomerativeClustering::pub fn new(n_clusters: usize, metric: String, linkage: String, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `AgglomerativeClustering`:
+pub fn new(
+    n_clusters: usize,
+    metric: String,
+    linkage: String,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix) -> OchreResult<()>
+pub fn fit_predict(&mut self, x: &Matrix) -> OchreResult<Vec<usize>>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+**Key Rust Struct Fields:** `n_clusters: usize`, `metric: String`, `linkage: String`, `labels_: Option<Vec<usize>>`, `n_leaves_: usize`, `n_connected_components_: usize`, `children_: Option<Vec<usize>>`, `n_features_in_: Option<usize>`, `device_: Option<String>`
 </RustOnly>
 
 ## Parameters
@@ -93,15 +105,25 @@ print("Merge tree (children_):\n", agg.children_)
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::AgglomerativeClustering;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::cluster_advanced::AgglomerativeClustering;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `AgglomerativeClustering` via `AgglomerativeClustering::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = AgglomerativeClustering::new(
+        2,
+        "euclidean".to_string(),
+        "ward".to_string(),
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x)?;
+    let labels = model.fit_predict(&x, None)?;
+    println!("Labels: {:?}", labels);
     Ok(())
 }
 ```

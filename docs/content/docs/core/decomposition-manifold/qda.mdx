@@ -22,13 +22,29 @@ from ochreml import QuadraticDiscriminantAnalysis
 
 <RustOnly>
 ```rust
-use ochreml::discriminant::QuadraticDiscriminantAnalysis;
+use _ochreml::discriminant::QuadraticDiscriminantAnalysis;
 
-// QuadraticDiscriminantAnalysis constructor signature:
-// QuadraticDiscriminantAnalysis::pub fn new(priors: Option<Vec<f64>>, reg_param: f64, tol: f64, store_covariance: bool, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `QuadraticDiscriminantAnalysis`:
+pub fn new(
+    priors: Option<Vec<f64>>,
+    reg_param: f64,
+    tol: f64,
+    store_covariance: bool,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn predict_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn decision_function(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn predict_log_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn to_bytes(&self) -> Vec<u8>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/discriminant/)
+**Key Rust Struct Fields:** `priors: Option<Vec<f64>>`, `reg_param: f64`, `tol: f64`, `store_covariance: bool`, `device: DeviceType`, `device_: Option<String>`, `classes_: Option<Vec<f64>>`, `priors_: Option<Vec<f64>>`, `means_: Option<Matrix>`, `scalings_: Option<Vec<Vec<f64>>>` *(+3 more)*
 </RustOnly>
 
 <PythonOnly>
@@ -109,15 +125,21 @@ assert np.array_equal(qda.predict(X), loaded.predict(X))
 
 <RustOnly>
 ```rust
-use ochreml::discriminant::QuadraticDiscriminantAnalysis;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::discriminant::QuadraticDiscriminantAnalysis;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `QuadraticDiscriminantAnalysis` via `QuadraticDiscriminantAnalysis::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = QuadraticDiscriminantAnalysis::new(None, 1.0, 1e-4, false, Some("auto".to_string()))?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

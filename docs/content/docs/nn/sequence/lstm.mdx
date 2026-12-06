@@ -26,14 +26,32 @@ lstm = nn.LSTM(
 
 <RustOnly>
 ```rust
-use ochreml::nn::rnn::LSTM;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::rnn::LSTM;
 
-// LSTM constructor signature:
-// LSTM::pub fn new(input_size: usize, hidden_size: usize, num_layers: usize, bias: bool, bidirectional: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+// Constructor on `LSTM`:
+pub fn new(
+    input_size: usize,
+    hidden_size: usize,
+    num_layers: usize,
+    bias: bool,
+    bidirectional: bool,
+    dtype: DType,
+    device: DeviceType,
+    seed: u64,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn parameters(&self) -> Vec<&Tensor>
+pub fn weight_ih(&self) -> &[Tensor]
+pub fn weight_hh(&self) -> &[Tensor]
+pub fn bias_ih(&self) -> &[Option<Tensor>]
+pub fn bias_hh(&self) -> &[Option<Tensor>]
+pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
+pub fn clip_grad_store_norm(&self, grads: &mut GradStore, max_norm: f32) -> f32
+pub fn train_steps(&mut self, x: &[f32], target: &[f32], batch: usize, seq_len: usize, steps: usize, lr: f32, weight_decay: f32, grad_clip: Option<f32>) -> OchreResult<Vec<f32>>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/rnn/)
+**Key Rust Struct Fields:** `input_size: usize`, `hidden_size: usize`, `num_layers: usize`, `bias: bool`, `bidirectional: bool`, `dtype: DType`, `device: DeviceType`
 </RustOnly>
 
 ## Parameters
@@ -68,12 +86,14 @@ out, (hn, cn) = lstm(x)  # out: (8, 12, 32), hn/cn: (2, 8, 32)
 
 <RustOnly>
 ```rust
-use ochreml::nn::rnn::LSTM;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::rnn::LSTM;
+use _ochreml::device::DeviceType;
+use _ochreml::nn::dtype::DType;
 
-// Instantiate `LSTM` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let layer = LSTM::new(4, 2, 2, true, false, DType::Float32, DeviceType::Cpu, 42)?;
+    println!("Initialized LSTM");
+    Ok(())
+}
 ```
 </RustOnly>

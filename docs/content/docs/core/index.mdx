@@ -57,8 +57,7 @@ ochreml = "0.3.7"
 # CPU-only minimal build (zero GPU/TPU runtime loaders)
 [dependencies]
 ochreml = { version = "0.3.7", default-features = false }
-```
-</RustOnly>
+```</RustOnly>
 
 Default Cargo features (`cuda-dynamic`, `wgpu-backend`, `tpu-pjrt`) compile on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU libraries are loaded dynamically at runtime.
 
@@ -80,7 +79,7 @@ print("Hardware info:", ochreml.get_device_info())
 
 <RustOnly>
 ```rust
-use ochreml::device::{parse_device, SystemCapabilities};
+use _ochreml::device::{parse_device, SystemCapabilities};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let caps = SystemCapabilities::probe();
@@ -90,8 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Resolved device: {:?}", device);
     Ok(())
 }
-```
-</RustOnly>
+```</RustOnly>
 
 ### 2. Fit, Predict, and Score
 
@@ -118,9 +116,9 @@ print("R2:", r2_score(y_test, preds))
 
 <RustOnly>
 ```rust
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
-use ochreml::ridge::Ridge;
+use _ochreml::device::parse_device;
+use _ochreml::matrix::Matrix;
+use _ochreml::ridge::Ridge;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(
@@ -137,8 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Predictions: {:?}", preds);
     Ok(())
 }
-```
-</RustOnly>
+```</RustOnly>
 
 ### 3. Build a Pipeline and Save to `.dit`
 
@@ -168,9 +165,9 @@ preds = loaded.predict(X_test)
 
 <RustOnly>
 ```rust
-use ochreml::dit_io;
-use ochreml::matrix::Matrix;
-use ochreml::preprocessing::scalers::StandardScaler;
+use _ochreml::dit_io;
+use _ochreml::matrix::Matrix;
+use _ochreml::preprocessing::scalers::StandardScaler;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0])?;
@@ -178,12 +175,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x_scaled = scaler.fit_transform(&x)?;
     println!("Scaled shape: {}x{}", x_scaled.rows, x_scaled.cols);
 
-    // See full Rust API & `.dit` binary helpers on docs.rs/ochreml
     let _ = std::any::type_name::<dit_io::ByteReader>();
     Ok(())
 }
-```
-</RustOnly>
+```</RustOnly>
 
 ## Next Steps
 

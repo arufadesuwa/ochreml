@@ -31,13 +31,25 @@ DBSCAN(
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::DBSCAN;
+use _ochreml::cluster_advanced::DBSCAN;
 
-// DBSCAN constructor signature:
-// DBSCAN::pub fn new(eps: f64, min_samples: usize, metric: String, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `DBSCAN`:
+pub fn new(
+    eps: f64,
+    min_samples: usize,
+    metric: String,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix) -> OchreResult<()>
+pub fn fit_predict(&mut self, x: &Matrix) -> OchreResult<Vec<i64>>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+**Key Rust Struct Fields:** `eps: f64`, `min_samples: usize`, `metric: String`, `labels_: Option<Vec<i64>>`, `core_sample_indices_: Option<Vec<usize>>`, `components_: Option<Matrix>`, `n_features_in_: Option<usize>`, `device_: Option<String>`
 </RustOnly>
 
 ## Parameters
@@ -92,15 +104,20 @@ print("Core indices:", model.core_sample_indices_)
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::DBSCAN;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::cluster_advanced::DBSCAN;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `DBSCAN` via `DBSCAN::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = DBSCAN::new(1e-4, 2, "euclidean".to_string(), Some("auto".to_string()))?;
+    model.fit(&x)?;
+    let labels = model.fit_predict(&x, None)?;
+    println!("Labels: {:?}", labels);
     Ok(())
 }
 ```

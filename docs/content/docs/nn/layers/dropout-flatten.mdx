@@ -18,15 +18,18 @@ flat = nn.Flatten(start_dim=1)
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::Dropout;
-use ochreml::nn::cnn::Flatten;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::layers::Dropout;
 
-// Dropout constructor signature:
-// Dropout::pub fn new(p: f32, seed: u64) -> OchreResult<Self>
+// Constructor on `Dropout`:
+pub fn new(p: f32, seed: u64) -> OchreResult<Self>
+
+// Key methods:
+pub fn forward(&mut self, x: &Tensor) -> OchreResult<Tensor>
+pub fn forward_raw(&mut self, x: &[f32], out: &mut [f32], mask: &mut [f32], training: bool) -> OchreResult<()>
+pub fn backward_raw(&self, dy: &[f32], mask: &[f32], dx: &mut [f32]) -> OchreResult<()>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/layers/)
+**Key Rust Struct Fields:** `p: f32`, `training: bool`, `seed: u64`
 </RustOnly>
 
 ## Parameters
@@ -57,12 +60,17 @@ h_eval = drop(flat)  # identity pass-through
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::Dropout;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::layers::Dropout;
+use _ochreml::device::DeviceType;
+use _ochreml::nn::dtype::DType;
+use _ochreml::nn::tensor::Tensor;
 
-// Instantiate `Dropout` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let layer = Dropout::new(0.1, 42)?;
+    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
+    let out = layer.forward(&x)?;
+    println!("Forward output shape: {:?}", out.shape());
+    Ok(())
+}
 ```
 </RustOnly>

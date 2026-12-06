@@ -43,14 +43,11 @@ enc = OneHotEncoder(
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::encoders::{OneHotEncoder, OrdinalEncoder, TargetEncoder, LabelEncoder};
+use _ochreml::preprocessing::encoders::{OneHotEncoder, OrdinalEncoder, TargetEncoder, LabelEncoder};
 
 // OneHotEncoder constructor signature:
-// OneHotEncoder::pub fn new(handle_unknown: String, drop_mode: Option<String>, min_frequency: Option<f64>, max_categories: Option<usize>, device: Option<String>,) -> OchreResult<Self>
-```
-
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/preprocessing/encoders/)
-</RustOnly>
+// OneHotEncoder::new(handle_unknown: String, drop_mode: Option<String>, min_frequency: Option<f64>, max_categories: Option<usize>, device: Option<String>) -> OchreResult<Self>
+```</RustOnly>
 
 ### Parameters
 
@@ -224,9 +221,9 @@ tags_back = mlb.inverse_transform(Y)
 
 <RustOnly>
 ```rust
-use ochreml::preprocessing::encoders::OneHotEncoder;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::preprocessing::encoders::OneHotEncoder;
+use _ochreml::device::parse_device;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _device = parse_device("auto")?;
@@ -235,8 +232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Matrix ready: {}x{}", x.rows, x.cols);
     Ok(())
 }
-```
-</RustOnly>
+```</RustOnly>
 
 - **Parameters:** `classes: Sequence[Any] | None = None`, `sparse_output: bool = False`, `device: str | None = None`
 - **Methods:** `fit(y)`, `transform(y)`, `fit_transform(y)`, `inverse_transform(yt)` (returns `list[tuple]`)

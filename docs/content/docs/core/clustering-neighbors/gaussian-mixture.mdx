@@ -35,13 +35,33 @@ GaussianMixture(
 
 <RustOnly>
 ```rust
-use ochreml::mixture::GaussianMixture;
+use _ochreml::mixture::GaussianMixture;
 
-// GaussianMixture constructor signature:
-// GaussianMixture::pub fn new(n_components: usize, covariance_type: String, tol: f64, reg_covar: f64, max_iter: usize, n_init: usize, init_params: String, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `GaussianMixture`:
+pub fn new(
+    n_components: usize,
+    covariance_type: String,
+    tol: f64,
+    reg_covar: f64,
+    max_iter: usize,
+    n_init: usize,
+    init_params: String,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<usize>>
+pub fn predict_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn fit_predict(&mut self, x: &Matrix) -> OchreResult<Vec<usize>>
+pub fn score(&self, x: &Matrix) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn score_samples(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn aic(&self, x: &Matrix) -> OchreResult<f64>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/mixture/)
+**Key Rust Struct Fields:** `n_components: usize`, `covariance_type: String`, `tol: f64`, `reg_covar: f64`, `max_iter: usize`, `n_init: usize`, `init_params: String`, `random_state: Option<u64>`, `device_: Option<String>`, `device_type: DeviceType` *(+8 more)*
 </RustOnly>
 
 ## Parameters
@@ -115,15 +135,30 @@ print("Generated samples shape:", X_gen.shape, "Components:", y_gen)
 
 <RustOnly>
 ```rust
-use ochreml::mixture::GaussianMixture;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::mixture::GaussianMixture;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `GaussianMixture` via `GaussianMixture::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = GaussianMixture::new(
+        2,
+        "auto".to_string(),
+        1e-4,
+        1.0,
+        100,
+        5,
+        "k-means++".to_string(),
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

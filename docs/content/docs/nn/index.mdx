@@ -66,25 +66,23 @@ reloaded = ochreml.load("mlp_classifier.dit", device="cpu")
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::{Dropout, GELU, Linear};
-use ochreml::nn::sequential::Sequential;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::sequential::Sequential;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Build a 2-layer MLP directly in Rust (`ochreml::nn::sequential::Sequential`)
-    let mut model = Sequential::new();
-    model.add_linear(Linear::new(32, 64, true, 42)?);
-    model.add_gelu(GELU::new());
-    model.add_dropout(Dropout::new(0.1));
-    model.add_linear(Linear::new(64, 2, true, 43)?);
+// Constructor on `Sequential`:
+pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
 
-    // Forward pass on an f32 Tensor (shape: [batch, 32])
-    let x = Tensor::zeros(vec![8, 32]);
-    let logits = model.forward(&x)?;
-    println!("Output logits shape: {:?}", logits.shape());
-    Ok(())
-}
+// Key methods:
+pub fn fit(&mut self, x: &[f32], n_samples: usize, in_dim: usize, y_class: Option<&[usize]>, y_reg: Option<&[f32]>, out_dim: usize, epochs: usize, batch_size: usize, lr: f32, optimizer: OptimKind, loss: LossKind, weight_decay: f32, grad_clip: Option<f32>, shuffle: bool, seed: u64) -> OchreResult<Vec<f32>>
+pub fn predict(&self, x: &[f32], n_samples: usize, in_dim: usize, batch_size: usize) -> OchreResult<(Vec<f32>, usize)>
+pub fn forward(&mut self, x: &Tensor) -> OchreResult<Tensor>
+pub fn parameters(&self) -> Vec<&Tensor>
+pub fn eval(&mut self)
+pub fn train(&mut self)
+pub fn from_specs(specs: &[LayerSpec], dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
+pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
 ```
+
+**Key Rust Struct Fields:** `layers: Vec<SequentialLayer>`, `device: DeviceType`, `dtype: DType`, `training: bool`
 </RustOnly>
 
 <Callout type="info">
@@ -149,14 +147,18 @@ with nn.no_grad():
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::{Linear, SiLU};
-use ochreml::nn::losses::CrossEntropyLoss;
-use ochreml::nn::norm::RMSNorm;
-use ochreml::nn::optim::{AdamW, WarmupCosineLR};
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::sequential::Sequential;
+use _ochreml::device::DeviceType;
+use _ochreml::nn::dtype::DType;
+use _ochreml::nn::tensor::Tensor;
 
-// Compose custom forward graphs using ochreml::nn primitives directly in Rust.
-// Full module signatures and autograd tape APIs are documented on docs.rs/ochreml.
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut layer = Sequential::new(vec![], DType::Float32, DeviceType::Cpu);
+    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
+    let out = layer.forward(&x)?;
+    println!("Forward output shape: {:?}", out.shape());
+    Ok(())
+}
 ```
 </RustOnly>
 

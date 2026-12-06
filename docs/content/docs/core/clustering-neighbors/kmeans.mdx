@@ -33,13 +33,31 @@ KMeans(
 
 <RustOnly>
 ```rust
-use ochreml::cluster::KMeans;
+use _ochreml::cluster::KMeans;
 
-// KMeans constructor signature:
-// KMeans::pub fn new(n_clusters: usize, init: String, n_init: usize, max_iter: usize, tol: f64, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `KMeans`:
+pub fn new(
+    n_clusters: usize,
+    init: String,
+    n_init: usize,
+    max_iter: usize,
+    tol: f64,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<usize>>
+pub fn transform(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn fit_transform(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<Matrix>
+pub fn fit_predict(&mut self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<Vec<usize>>
+pub fn score(&self, x: &Matrix, sample_weight: Option<&[f64]>) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster/)
+**Key Rust Struct Fields:** `n_clusters: usize`, `init: String`, `n_init: usize`, `max_iter: usize`, `tol: f64`, `random_state: Option<u64>`, `cluster_centers_: Option<Matrix>`, `labels_: Option<Vec<usize>>`, `inertia_: Option<f64>`, `n_iter_: usize` *(+2 more)*
 </RustOnly>
 
 ## Parameters
@@ -103,15 +121,28 @@ print("Distances to centers:\n", km.transform(np.array([[1.0, 1.9], [8.1, 9.0]])
 
 <RustOnly>
 ```rust
-use ochreml::cluster::KMeans;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::cluster::KMeans;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `KMeans` via `KMeans::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = KMeans::new(
+        2,
+        "k-means++".to_string(),
+        5,
+        100,
+        1e-4,
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x, None)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

@@ -22,13 +22,31 @@ from ochreml import LinearDiscriminantAnalysis
 
 <RustOnly>
 ```rust
-use ochreml::discriminant::LinearDiscriminantAnalysis;
+use _ochreml::discriminant::LinearDiscriminantAnalysis;
 
-// LinearDiscriminantAnalysis constructor signature:
-// LinearDiscriminantAnalysis::pub fn new(solver: String, shrinkage: Option<f64>, shrinkage_auto: bool, priors: Option<Vec<f64>>, n_components: Option<usize>, tol: f64, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `LinearDiscriminantAnalysis`:
+pub fn new(
+    solver: String,
+    shrinkage: Option<f64>,
+    shrinkage_auto: bool,
+    priors: Option<Vec<f64>>,
+    n_components: Option<usize>,
+    tol: f64,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn predict_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn decision_function(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn transform(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn fit_transform(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<Matrix>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/discriminant/)
+**Key Rust Struct Fields:** `solver: String`, `shrinkage: Option<f64>`, `shrinkage_auto: bool`, `priors: Option<Vec<f64>>`, `n_components: Option<usize>`, `tol: f64`, `device: DeviceType`, `device_: Option<String>`, `classes_: Option<Vec<f64>>`, `priors_: Option<Vec<f64>>` *(+8 more)*
 </RustOnly>
 
 <PythonOnly>
@@ -117,15 +135,29 @@ assert np.array_equal(lda.predict(X), loaded.predict(X))
 
 <RustOnly>
 ```rust
-use ochreml::discriminant::LinearDiscriminantAnalysis;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::discriminant::LinearDiscriminantAnalysis;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `LinearDiscriminantAnalysis` via `LinearDiscriminantAnalysis::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = LinearDiscriminantAnalysis::new(
+        "auto".to_string(),
+        None,
+        false,
+        None,
+        None,
+        1e-4,
+        Some("auto".to_string()),
+    )?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

@@ -23,13 +23,29 @@ p = nn.Parameter(
 
 <RustOnly>
 ```rust
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::tensor::Tensor;
 
-// Tensor constructor signature:
-// Tensor::pub fn new(data: Vec<f32>, shape: Vec<usize>, dtype: DType, device: DeviceType, requires_grad: bool,) -> OchreResult<Self>
+// Constructor on `Tensor`:
+pub fn new(
+    data: Vec<f32>,
+    shape: Vec<usize>,
+    dtype: DType,
+    device: DeviceType,
+    requires_grad: bool,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn backward(&self) -> OchreResult<GradStore>
+pub fn to_device(&self, device: DeviceType) -> Self
+pub fn to_dtype(&self, dtype: DType) -> Self
+pub fn zeros(shape: Vec<usize>, dtype: DType, device: DeviceType) -> Self
+pub fn ones(shape: Vec<usize>, dtype: DType, device: DeviceType) -> Self
+pub fn from_f64_slice(data: &[f64], shape: Vec<usize>, dtype: DType, device: DeviceType, requires_grad: bool) -> OchreResult<Self>
+pub fn randn(shape: Vec<usize>, dtype: DType, device: DeviceType, seed: u64) -> Self
+pub fn randn_with(shape: Vec<usize>, mean: f32, std: f32, dtype: DType, device: DeviceType, seed: u64, requires_grad: bool) -> Self
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/tensor/)
+**Key Rust Struct Fields:** `shape: Vec<usize>`, `strides: Vec<usize>`, `data: Vec<f32>`, `dtype: DType`, `device: DeviceType`, `requires_grad: bool`, `node_id: Option<usize>`
 </RustOnly>
 
 ## Parameters
@@ -66,12 +82,17 @@ print([name for name, _ in layer.named_parameters()])  # ['scale', 'shift']
 
 <RustOnly>
 ```rust
-use ochreml::nn::tensor::Tensor;
-use ochreml::nn::tensor::Tensor;
+use _ochreml::nn::tensor::Tensor;
+use _ochreml::device::DeviceType;
+use _ochreml::nn::dtype::DType;
 
-// Instantiate `Tensor` in Rust and run forward/training passes on `Tensor`.
-// See exact constructor arguments and trait methods on docs.rs/ochreml.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;
+    let w = Tensor::new(vec![0.5, -0.5, 1.0, 0.25], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;
+    let y = x.matmul(&w)?.relu()?.mean(None)?;
+    y.backward()?;
+    println!("Output shape: {:?}, x grad: {:?}", y.shape(), x.grad().is_some());
+    Ok(())
+}
 ```
 </RustOnly>

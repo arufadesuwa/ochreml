@@ -38,13 +38,35 @@ GaussianProcessClassifier(
 
 <RustOnly>
 ```rust
-use ochreml::gaussian_process::GaussianProcessClassifier;
+use _ochreml::gaussian_process::GaussianProcessClassifier;
 
-// GaussianProcessClassifier constructor signature:
-// GaussianProcessClassifier::pub fn new(kernel: String, length_scale: f64, constant_value: f64, nu: f64, noise_level: f64, rq_alpha: f64, max_iter_predict: usize, optimize_hyperparams: bool, n_restarts_optimizer: usize, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `GaussianProcessClassifier`:
+pub fn new(
+    kernel: String,
+    length_scale: f64,
+    constant_value: f64,
+    nu: f64,
+    noise_level: f64,
+    rq_alpha: f64,
+    max_iter_predict: usize,
+    optimize_hyperparams: bool,
+    n_restarts_optimizer: usize,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn predict_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn log_marginal_likelihood(&self) -> OchreResult<f64>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/gaussian_process/)
+**Key Rust Struct Fields:** `kernel: String`, `length_scale: f64`, `constant_value: f64`, `nu: f64`, `noise_level: f64`, `rq_alpha: f64`, `max_iter_predict: usize`, `optimize_hyperparams: bool`, `n_restarts_optimizer: usize`, `random_state: Option<u64>` *(+5 more)*
 </RustOnly>
 
 ## Parameters
@@ -116,15 +138,33 @@ print("LML:", gpc.log_marginal_likelihood())
 
 <RustOnly>
 ```rust
-use ochreml::gaussian_process::GaussianProcessClassifier;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::gaussian_process::GaussianProcessClassifier;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `GaussianProcessClassifier` via `GaussianProcessClassifier::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = GaussianProcessClassifier::new(
+        "rbf".to_string(),
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        100,
+        false,
+        2,
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

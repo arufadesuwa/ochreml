@@ -22,13 +22,31 @@ from ochreml import KernelPCA
 
 <RustOnly>
 ```rust
-use ochreml::kernel_models::KernelPCA;
+use _ochreml::kernel_models::KernelPCA;
 
-// KernelPCA constructor signature:
-// KernelPCA::pub fn new(n_components: Option<usize>, kernel: String, gamma: Option<f64>, degree: usize, coef0: f64, fit_inverse_transform: bool, alpha: f64, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `KernelPCA`:
+pub fn new(
+    n_components: Option<usize>,
+    kernel: String,
+    gamma: Option<f64>,
+    degree: usize,
+    coef0: f64,
+    fit_inverse_transform: bool,
+    alpha: f64,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix) -> OchreResult<()>
+pub fn transform(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn inverse_transform(&self, z: &Matrix) -> OchreResult<Matrix>
+pub fn fit_transform(&mut self, x: &Matrix) -> OchreResult<Matrix>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/kernel_models/)
+**Key Rust Struct Fields:** `n_components: Option<usize>`, `kernel: String`, `gamma: Option<f64>`, `degree: usize`, `coef0: f64`, `fit_inverse_transform: bool`, `alpha: f64`, `device_: Option<String>`, `eigenvalues_: Option<Vec<f64>>`, `eigenvectors_: Option<Matrix>` *(+9 more)*
 </RustOnly>
 
 <PythonOnly>
@@ -116,15 +134,29 @@ assert np.allclose(X_proj, loaded.transform(X))
 
 <RustOnly>
 ```rust
-use ochreml::kernel_models::KernelPCA;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::kernel_models::KernelPCA;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `KernelPCA` via `KernelPCA::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = KernelPCA::new(
+        None,
+        "rbf".to_string(),
+        None,
+        2,
+        1.0,
+        false,
+        1.0,
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x)?;
+    let transformed = model.transform(&x)?;
+    println!("Transformed shape: {}x{}", transformed.rows, transformed.cols);
     Ok(())
 }
 ```

@@ -34,13 +34,28 @@ SpectralClustering(
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::SpectralClustering;
+use _ochreml::cluster_advanced::SpectralClustering;
 
-// SpectralClustering constructor signature:
-// SpectralClustering::pub fn new(n_clusters: usize, affinity: String, gamma: f64, n_neighbors: usize, n_init: usize, random_state: Option<u64>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `SpectralClustering`:
+pub fn new(
+    n_clusters: usize,
+    affinity: String,
+    gamma: f64,
+    n_neighbors: usize,
+    n_init: usize,
+    random_state: Option<u64>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix) -> OchreResult<()>
+pub fn fit_predict(&mut self, x: &Matrix) -> OchreResult<Vec<usize>>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn to_bytes(&self) -> Vec<u8>
+pub fn from_bytes(bytes: &[u8], device: Option<&str>) -> OchreResult<Self>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/cluster_advanced/)
+**Key Rust Struct Fields:** `n_clusters: usize`, `affinity: String`, `gamma: f64`, `n_neighbors: usize`, `n_init: usize`, `random_state: Option<u64>`, `labels_: Option<Vec<usize>>`, `affinity_matrix_: Option<Matrix>`, `n_features_in_: Option<usize>`, `device_: Option<String>`
 </RustOnly>
 
 ## Parameters
@@ -96,15 +111,28 @@ print("Affinity matrix shape:", sc.affinity_matrix_.shape)
 
 <RustOnly>
 ```rust
-use ochreml::cluster_advanced::SpectralClustering;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::cluster_advanced::SpectralClustering;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `SpectralClustering` via `SpectralClustering::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = SpectralClustering::new(
+        2,
+        "k-means++".to_string(),
+        1.0,
+        2,
+        5,
+        Some(42),
+        Some("auto".to_string()),
+    )?;
+    model.fit(&x)?;
+    let labels = model.fit_predict(&x, None)?;
+    println!("Labels: {:?}", labels);
     Ok(())
 }
 ```

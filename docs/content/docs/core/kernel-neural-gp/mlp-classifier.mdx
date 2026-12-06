@@ -49,13 +49,45 @@ MLPClassifier(
 
 <RustOnly>
 ```rust
-use ochreml::neural_network::MLPClassifier;
+use _ochreml::neural_network::MLPClassifier;
 
-// MLPClassifier constructor signature:
-// MLPClassifier::pub fn new(hidden_layer_sizes: Option<Vec<usize>>, activation: Option<String>, solver: Option<String>, alpha: Option<f64>, batch_size: Option<usize>, learning_rate: Option<String>, learning_rate_init: Option<f64>, power_t: Option<f64>, max_iter: Option<usize>, shuffle: Option<bool>, random_state: Option<u64>, tol: Option<f64>, momentum: Option<f64>, nesterovs_momentum: Option<bool>, early_stopping: Option<bool>, validation_fraction: Option<f64>, beta_1: Option<f64>, beta_2: Option<f64>, epsilon: Option<f64>, n_iter_no_change: Option<usize>, device: Option<String>,) -> OchreResult<Self>
+// Constructor on `MLPClassifier`:
+pub fn new(
+    hidden_layer_sizes: Option<Vec<usize>>,
+    activation: Option<String>,
+    solver: Option<String>,
+    alpha: Option<f64>,
+    batch_size: Option<usize>,
+    learning_rate: Option<String>,
+    learning_rate_init: Option<f64>,
+    power_t: Option<f64>,
+    max_iter: Option<usize>,
+    shuffle: Option<bool>,
+    random_state: Option<u64>,
+    tol: Option<f64>,
+    momentum: Option<f64>,
+    nesterovs_momentum: Option<bool>,
+    early_stopping: Option<bool>,
+    validation_fraction: Option<f64>,
+    beta_1: Option<f64>,
+    beta_2: Option<f64>,
+    epsilon: Option<f64>,
+    n_iter_no_change: Option<usize>,
+    device: Option<String>,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn fit(&mut self, x: &Matrix, y: &[f64]) -> OchreResult<()>
+pub fn partial_fit(&mut self, x: &Matrix, y: &[f64], classes: Option<&[f64]>) -> OchreResult<()>
+pub fn predict(&self, x: &Matrix) -> OchreResult<Vec<f64>>
+pub fn predict_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn score(&self, x: &Matrix, y: &[f64]) -> OchreResult<f64>
+pub fn set_device(&mut self, device: Option<String>) -> OchreResult<()>
+pub fn predict_log_proba(&self, x: &Matrix) -> OchreResult<Matrix>
+pub fn to_bytes(&self) -> Vec<u8>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/neural_network/)
+**Key Rust Struct Fields:** `device_: Option<String>`
 </RustOnly>
 
 ## Parameters
@@ -143,15 +175,43 @@ print("Online accuracy:", online_clf.score(X, y))
 
 <RustOnly>
 ```rust
-use ochreml::neural_network::MLPClassifier;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::neural_network::MLPClassifier;
+use _ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `MLPClassifier` via `MLPClassifier::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let x = Matrix::from_vec(4, 2, vec![
+        1.0, 2.0,
+        1.5, 1.8,
+        8.0, 9.0,
+        8.5, 8.8,
+    ])?;
+    let mut model = MLPClassifier::new(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(42),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("auto".to_string()),
+    )?;
+    let y = vec![0.0, 0.0, 1.0, 1.0];
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
     Ok(())
 }
 ```

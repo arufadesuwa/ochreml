@@ -45,14 +45,28 @@ X_gauss_once = power_transform(X, method="yeo-johnson", standardize=True, copy=T
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::Linear;
-use ochreml::preprocessing::transforms::{PowerTransformer, QuantileTransformer, KBinsDiscretizer};
+use _ochreml::nn::layers::Linear;
 
-// Linear constructor signature:
-// Linear::pub fn new(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64,) -> OchreResult<Self>
+// Constructor on `Linear`:
+pub fn new(
+    in_features: usize,
+    out_features: usize,
+    use_bias: bool,
+    dtype: DType,
+    device: DeviceType,
+    seed: u64,
+) -> OchreResult<Self>
+
+// Key methods:
+pub fn forward(&self, x: &Tensor) -> OchreResult<Tensor>
+pub fn new_kaiming(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
+pub fn new_xavier(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
+pub fn from_weights(weight: Tensor, bias: Option<Tensor>) -> OchreResult<Self>
+pub fn forward_raw(&self, x: &[f32], batch: usize, out: &mut [f32]) -> OchreResult<()>
+pub fn backward_raw(&self, x: &[f32], dy: &[f32], batch: usize, dx: Option<&mut [f32]>, dw: &mut [f32], db: Option<&mut [f32]>) -> OchreResult<()>
 ```
 
-Full Rust API documentation: [docs.rs/ochreml](https://docs.rs/ochreml/latest/ochreml/nn/layers/)
+**Key Rust Struct Fields:** `weight: Tensor`, `bias: Option<Tensor>`, `in_features: usize`, `out_features: usize`, `dtype: DType`, `device: DeviceType`
 </RustOnly>
 
 ### Parameters & Attributes
@@ -329,15 +343,16 @@ X_rff = rbf.fit_transform(X)
 
 <RustOnly>
 ```rust
-use ochreml::nn::layers::Linear;
-use ochreml::device::parse_device;
-use ochreml::matrix::Matrix;
+use _ochreml::nn::layers::Linear;
+use _ochreml::device::DeviceType;
+use _ochreml::nn::dtype::DType;
+use _ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _device = parse_device("auto")?;
-    let x = Matrix::from_vec(4, 2, vec![1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0])?;
-    // Construct `Linear` via `Linear::new(...)` and pass `&Matrix`
-    println!("Matrix ready: {}x{}", x.rows, x.cols);
+    let layer = Linear::new(4, 2, true, DType::Float32, DeviceType::Cpu, 42)?;
+    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
+    let out = layer.forward(&x)?;
+    println!("Forward output shape: {:?}", out.shape());
     Ok(())
 }
 ```
