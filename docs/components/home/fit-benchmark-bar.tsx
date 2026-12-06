@@ -77,6 +77,15 @@ const MONKEY_TAIL_ASCII = String.raw`      |
        @(o^o)@
         '---'`;
 
+const MONKEY_ONE_ARM_ASCII = String.raw`    \
+     \ .-.
+     @(o_o)@
+      ( ~ )\
+      |   | \
+    .-|   |
+   /  / \ /
+  '--^   ^`;
+
 function formatMs(ms: number): string {
   return ms >= 1000
     ? `${ms.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ms`
@@ -195,10 +204,10 @@ export function FitBenchmarkBar() {
                 {/* Monkeys swinging directly off the bottom edge of the baseline bar inside the plot */}
                 <div
                   role="img"
-                  aria-label="Playful ASCII monkeys named atar and adit swinging from the bottom of the long baseline bar inside the benchmark plot"
+                  aria-label="Playful ASCII monkeys named atar, akmal, and adit swinging from the bottom of the long baseline bar inside the benchmark plot"
                   className="relative h-32 w-full overflow-hidden select-none sm:h-36"
                 >
-                  <div className="absolute top-0 left-[12%] flex flex-col items-center sm:left-[26%]">
+                  <div className="absolute top-0 left-[4%] flex flex-col items-center sm:left-[14%]">
                     <pre className="ochre-monkey-swing -mt-[2px] w-fit font-mono text-[8.5px] leading-[1.1] font-semibold text-fd-foreground/85 sm:text-[10px]">
                       {MONKEY_ARMS_ASCII}
                     </pre>
@@ -207,7 +216,16 @@ export function FitBenchmarkBar() {
                     </span>
                   </div>
 
-                  <div className="absolute top-0 left-[54%] flex items-start gap-2 sm:left-[64%]">
+                  <div className="absolute top-0 left-[37%] flex flex-col items-center sm:left-[44%]">
+                    <pre className="ochre-monkey-swing -mt-[2px] w-fit font-mono text-[8.5px] leading-[1.1] font-semibold text-rose-600/90 [animation-delay:-0.9s] dark:text-rose-400/90 sm:text-[10px]">
+                      {MONKEY_ONE_ARM_ASCII}
+                    </pre>
+                    <span className="mt-0.5 font-mono text-[10px] font-semibold text-rose-600/90 dark:text-rose-400/90">
+                      akmal
+                    </span>
+                  </div>
+
+                  <div className="absolute top-0 left-[66%] flex items-start gap-2 sm:left-[70%]">
                     <div className="flex flex-col items-center">
                       <pre className="ochre-monkey-swing -mt-[2px] w-fit font-mono text-[8.5px] leading-[1.1] font-semibold text-amber-700 [animation-delay:-1.7s] dark:text-amber-400 sm:text-[10px]">
                         {MONKEY_TAIL_ASCII}
