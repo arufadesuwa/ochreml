@@ -35,6 +35,7 @@ pub mod nn;
 pub mod preprocessing;
 pub mod primitives;
 pub mod ridge;
+pub mod rl;
 pub mod sgd;
 pub mod sparse_linear;
 
