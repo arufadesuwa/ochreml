@@ -9,12 +9,17 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
@@ -294,12 +299,14 @@ impl RBFSampler {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "RBFSampler")]
 #[derive(Clone)]
 pub struct PyRBFSampler {
     inner: RBFSampler,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyRBFSampler, RBFSampler, {
     #[new]
     #[pyo3(signature = (gamma_val = None, gamma_mode = None, n_components = 100, random_state = None, device = None))]
@@ -391,6 +398,7 @@ pymethods_with_dit!(PyRBFSampler, RBFSampler, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRBFSampler>()?;
     Ok(())

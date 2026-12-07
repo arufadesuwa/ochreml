@@ -178,6 +178,122 @@ class StreamDecoder:
         self._rust.reset()
 
 
+class TokenDataset:
+    """Streaming `.bin` (u16/u32), `.jsonl`, and `.txt` token dataset backed by Rust (*≧ω≦*)."""
+
+    def __init__(self, _rust_ds: _rust_nn.TokenDataset) -> None:
+        self._rust = _rust_ds
+
+    @classmethod
+    def from_bin(
+        cls,
+        path: str,
+        dtype: str = "u16",
+        seq_len: int = 512,
+        batch_size: int = 4,
+        shuffle: bool = True,
+        seed: int = 42,
+    ) -> "TokenDataset":
+        """Open a little-endian `.bin` (`u16` or `u32`) token corpus for zero-RAM streaming (＾▽＾)."""
+        return cls(
+            _rust_nn.TokenDataset.from_bin(
+                str(path),
+                dtype=str(dtype),
+                seq_len=int(seq_len),
+                batch_size=int(batch_size),
+                shuffle=bool(shuffle),
+                seed=int(seed),
+            )
+        )
+
+    @classmethod
+    def from_jsonl(
+        cls,
+        path: str,
+        tokenizer: BpeTokenizer,
+        seq_len: int = 512,
+        batch_size: int = 4,
+        text_field: Optional[str] = None,
+        shuffle: bool = True,
+        seed: int = 42,
+    ) -> "TokenDataset":
+        """Open a `.jsonl` corpus (`text` / `messages` / `text_field`) with lazy offset streaming (＾▽＾)."""
+        return cls(
+            _rust_nn.TokenDataset.from_jsonl(
+                str(path),
+                tokenizer._rust,
+                seq_len=int(seq_len),
+                batch_size=int(batch_size),
+                text_field=str(text_field) if text_field is not None else None,
+                shuffle=bool(shuffle),
+                seed=int(seed),
+            )
+        )
+
+    @classmethod
+    def from_text(
+        cls,
+        path: str,
+        tokenizer: BpeTokenizer,
+        seq_len: int = 512,
+        batch_size: int = 4,
+        shuffle: bool = True,
+        seed: int = 42,
+    ) -> "TokenDataset":
+        """Open a plain-text `.txt` corpus with lazy line-offset streaming (＾▽＾)."""
+        return cls(
+            _rust_nn.TokenDataset.from_text(
+                str(path),
+                tokenizer._rust,
+                seq_len=int(seq_len),
+                batch_size=int(batch_size),
+                shuffle=bool(shuffle),
+                seed=int(seed),
+            )
+        )
+
+    def next_batch(self) -> Optional[Dict[str, Any]]:
+        """Load the next `(batch, seq_len)` token batch dict, or `None` at EOF (o´∀｀o)."""
+        res = self._rust.next_batch()
+        if res is None:
+            return None
+        input_ids, targets, batch, seq_len = res
+        return {
+            "input_ids": list(input_ids),
+            "targets": list(targets),
+            "batch": int(batch),
+            "seq_len": int(seq_len),
+        }
+
+    def checkpoint_offset(self) -> int:
+        """Return the current batch step cursor for checkpointing (＾ω＾)."""
+        return int(self._rust.checkpoint_offset())
+
+    def seek(self, step: int) -> None:
+        """Seek directly to batch `step` for checkpoint resumption (＾▽＾)."""
+        self._rust.seek(int(step))
+
+    def reset(self) -> None:
+        """Reset the batch cursor back to step 0 (＾ω＾)."""
+        self._rust.reset()
+
+    def num_batches(self) -> int:
+        """Return the total number of batches in the dataset."""
+        return int(self._rust.num_batches())
+
+    def __len__(self) -> int:
+        return int(self._rust.__len__())
+
+    def __iter__(self) -> "TokenDataset":
+        return self
+
+    def __next__(self) -> Dict[str, Any]:
+        batch = self.next_batch()
+        if batch is None:
+            raise StopIteration
+        return batch
+
+
 def _debug_log(msg: str) -> None:
     if os.environ.get("OCHREML_DEBUG") == "1":
         sys.stderr.write(f"[ochreml] {msg}\n")
@@ -887,8 +1003,14 @@ class CausalLM(Module):
         lr: float = 1e-3,
         weight_decay: float = 0.0,
         grad_clip: Optional[float] = None,
+        checkpoint: bool = False,
+        grad_accum_steps: int = 1,
+        warmup_steps: int = 0,
+        min_lr: Optional[float] = None,
+        chunk_tokens: int = 64,
+        use_loss_scaler: bool = False,
     ) -> List[float]:
-        """Run zero-GIL multi-step AdamW + CrossEntropy training in Rust and return per-step losses (＾▽＾)."""
+        """Run zero-GIL multi-step AdamW + Chunked CrossEntropy training in Rust (＾▽＾)."""
         losses = list(
             self._rust.train_steps(
                 input_ids,
@@ -899,10 +1021,93 @@ class CausalLM(Module):
                 lr=float(lr),
                 weight_decay=float(weight_decay),
                 grad_clip=float(grad_clip) if grad_clip is not None else None,
+                checkpoint=bool(checkpoint),
+                grad_accum_steps=int(grad_accum_steps),
+                warmup_steps=int(warmup_steps),
+                min_lr=float(min_lr) if min_lr is not None else None,
+                chunk_tokens=int(chunk_tokens),
+                use_loss_scaler=bool(use_loss_scaler),
             )
         )
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
         return losses
+
+    def attach_lora(
+        self,
+        rank: int = 8,
+        alpha: float = 16.0,
+        target_modules: Optional[Sequence[str]] = None,
+        seed: int = 42,
+    ) -> None:
+        """Attach zero-initialized LoRA adapters to target linear projections (＾▽＾)."""
+        targets = [str(m) for m in target_modules] if target_modules is not None else None
+        self._rust.attach_lora(
+            rank=int(rank),
+            alpha=float(alpha),
+            target_modules=targets,
+            seed=int(seed),
+        )
+
+    def train_lora_steps(
+        self,
+        input_ids: Any,
+        targets: Any,
+        batch: Optional[int] = None,
+        seq_len: Optional[int] = None,
+        steps: int = 1,
+        lr: float = 2e-4,
+        min_lr: Optional[float] = None,
+        warmup_steps: int = 0,
+        weight_decay: float = 0.01,
+        grad_clip: Optional[float] = 1.0,
+        checkpoint: bool = True,
+        grad_accum_steps: int = 1,
+        chunk_tokens: int = 64,
+        optimizer: str = "adamw8bit",
+        use_loss_scaler: bool = False,
+    ) -> List[float]:
+        """Run zero-GIL QLoRA fine-tuning on attached LoRA adapters while keeping base weights frozen (*≧ω≦*)."""
+        return list(
+            self._rust.train_lora_steps(
+                input_ids,
+                targets,
+                batch=int(batch) if batch is not None else None,
+                seq_len=int(seq_len) if seq_len is not None else None,
+                steps=int(steps),
+                lr=float(lr),
+                min_lr=float(min_lr) if min_lr is not None else None,
+                warmup_steps=int(warmup_steps),
+                weight_decay=float(weight_decay),
+                grad_clip=float(grad_clip) if grad_clip is not None else None,
+                checkpoint=bool(checkpoint),
+                grad_accum_steps=int(grad_accum_steps),
+                chunk_tokens=int(chunk_tokens),
+                optimizer=str(optimizer),
+                use_loss_scaler=bool(use_loss_scaler),
+            )
+        )
+
+    def save_lora(self, path: str) -> None:
+        """Save attached LoRA adapters to a `.dit` (`TAG 102`) file (＾ω＾)."""
+        self._rust.save_lora(validate_dit_path(path))
+
+    def load_lora(self, path: str) -> None:
+        """Load and attach LoRA adapters from a `.dit` (`TAG 102`) file (＾▽＾)."""
+        self._rust.load_lora(validate_dit_path(path))
+
+    def save_safetensors(self, path: str, lora_only: bool = False) -> None:
+        """Export attached LoRA adapters or full merged model weights to `.safetensors` (*≧ω≦*)."""
+        self._rust.save_safetensors(str(path), lora_only=bool(lora_only))
+
+    @property
+    def has_lora(self) -> bool:
+        """Return `True` when LoRA adapters are attached to this model."""
+        return bool(self._rust.has_lora)
+
+    @property
+    def lora_num_parameters(self) -> int:
+        """Return total number of trainable scalar LoRA parameters (`0` if unattached)."""
+        return int(self._rust.lora_num_parameters)
 
     def num_parameters(self) -> int:
         return int(self._rust.num_parameters())

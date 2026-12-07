@@ -16,13 +16,18 @@ use crate::matrix::{
     solve_lower_triangular_4col_4row_into, solve_lower_triangular_4row_into,
     solve_upper_triangular_t_4row_into,
 };
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes,
 };
 use crate::primitives::ElementwiseOp;
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -2525,12 +2530,14 @@ impl GaussianProcessRegressor {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "GaussianProcessRegressor")]
 #[derive(Clone)]
 pub struct PyGaussianProcessRegressor {
     inner: GaussianProcessRegressor,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyGaussianProcessRegressor, GaussianProcessRegressor, {
     #[new]
     #[pyo3(signature = (
@@ -3827,12 +3834,14 @@ impl GaussianProcessClassifier {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "GaussianProcessClassifier")]
 #[derive(Clone)]
 pub struct PyGaussianProcessClassifier {
     inner: GaussianProcessClassifier,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyGaussianProcessClassifier, GaussianProcessClassifier, {
     #[new]
     #[pyo3(signature = (
@@ -3988,6 +3997,7 @@ pymethods_with_dit!(PyGaussianProcessClassifier, GaussianProcessClassifier, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGaussianProcessRegressor>()?;
     m.add_class::<PyGaussianProcessClassifier>()?;

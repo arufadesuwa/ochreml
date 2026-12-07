@@ -13,13 +13,18 @@ use crate::matrix::Matrix;
 use crate::preprocessing::math_utils::{
     map_range_maybe_par, should_parallelize_cols, should_parallelize_matrix,
 };
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
     usize_slice_to_i64_pybytes,
 };
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -558,6 +563,7 @@ fn inverse_select_columns_by_mask(x: &Matrix, mask: &[bool]) -> OchreResult<Matr
     Matrix::from_vec(n, p_out, out)
 }
 
+#[cfg(feature = "python")]
 fn mask_to_indices(mask: &[bool]) -> Vec<usize> {
     mask.iter()
         .enumerate()
@@ -689,12 +695,14 @@ impl VarianceThreshold {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "VarianceThreshold")]
 #[derive(Clone)]
 pub struct PyVarianceThreshold {
     inner: VarianceThreshold,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyVarianceThreshold, VarianceThreshold, {
     #[new]
     #[pyo3(signature = (threshold = 0.0, device = None))]
@@ -983,12 +991,14 @@ impl SelectKBest {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "SelectKBest")]
 #[derive(Clone)]
 pub struct PySelectKBest {
     inner: SelectKBest,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PySelectKBest, SelectKBest, {
     #[new]
     #[pyo3(signature = (score_func_name = "f_classif".to_string(), k = Some(10), device = None))]
@@ -1248,12 +1258,14 @@ impl SelectPercentile {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "SelectPercentile")]
 #[derive(Clone)]
 pub struct PySelectPercentile {
     inner: SelectPercentile,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PySelectPercentile, SelectPercentile, {
     #[new]
     #[pyo3(signature = (score_func_name = "f_classif".to_string(), percentile = 10.0, device = None))]
@@ -1364,6 +1376,7 @@ pymethods_with_dit!(PySelectPercentile, SelectPercentile, {
 // PyO3 Statistical Functions
 // ============================================================================
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (x, y, center = true, force_finite = true))]
 pub fn f_regression_buffer<'py>(
@@ -1382,6 +1395,7 @@ pub fn f_regression_buffer<'py>(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn f_classif_buffer<'py>(
     py: Python<'py>,
@@ -1396,6 +1410,7 @@ pub fn f_classif_buffer<'py>(
     ))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn chi2_buffer<'py>(
     py: Python<'py>,
@@ -1410,6 +1425,7 @@ pub fn chi2_buffer<'py>(
     ))
 }
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVarianceThreshold>()?;
     m.add_class::<PySelectKBest>()?;

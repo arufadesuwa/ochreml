@@ -109,6 +109,60 @@ class AdamW(Optimizer):
         super().__init__(params, rust_opt)
 
 
+class AdamW8bit(Optimizer):
+    """Blockwise 8-bit AdamW optimizer (~4x state memory reduction) (*≧ω≦*)."""
+
+    def __init__(
+        self,
+        params: Iterable[Any],
+        lr: float = 1e-3,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+    ) -> None:
+        rust_opt = _rust_nn.AdamW8bit(
+            lr=float(lr),
+            beta1=float(betas[0]),
+            beta2=float(betas[1]),
+            eps=float(eps),
+            weight_decay=float(weight_decay),
+        )
+        super().__init__(params, rust_opt)
+
+    def state_bytes(self) -> int:
+        """Return total bytes occupied by quantized 8-bit optimizer states (＾▽＾)."""
+        return int(self._rust.state_bytes())
+
+
+class Muon(Optimizer):
+    """Muon (MomentUm Orthogonalized by Newton-schulz) optimizer with 1D AdamW fallback (＾▽＾)."""
+
+    def __init__(
+        self,
+        params: Iterable[Any],
+        lr: float = 0.02,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        weight_decay: float = 0.01,
+        adamw_lr: float = 1e-3,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+    ) -> None:
+        rust_opt = _rust_nn.Muon(
+            lr=float(lr),
+            momentum=float(momentum),
+            nesterov=bool(nesterov),
+            ns_steps=int(ns_steps),
+            weight_decay=float(weight_decay),
+            adamw_lr=float(adamw_lr),
+            beta1=float(betas[0]),
+            beta2=float(betas[1]),
+            eps=float(eps),
+        )
+        super().__init__(params, rust_opt)
+
+
 def clip_grad_norm_(
     parameters: Iterable[Any], max_norm: float, grads: Optional[Any] = None
 ) -> float:

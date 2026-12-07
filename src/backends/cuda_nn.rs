@@ -13392,7 +13392,7 @@ fn hash_u8_slice(src: &[u8], tag: u64) -> (usize, u64, u64) {
 }
 
 /// CUDA fused dequant-GEMV supporting `BF16`, `F16`, `Q8_0`, and `Q4_0` via runtime `sm_50` PTX (*≧ω≦*).
-/// Returns `None` cleanly when CUDA is unavailable, below dispatch threshold, or for `Q4_K`/`Q6_K`/`F32`
+/// Returns `None` cleanly when CUDA is unavailable, below dispatch threshold, or for `Q4_K`/`Q6_K`/`Q5_0`/`Q5_K`/`NF4`/`F32`
 /// so CPU SIMD+Rayon fallback executes seamlessly.
 pub fn cuda_quant_matvec_f32(
     gpu_id: usize,
@@ -13406,11 +13406,14 @@ pub fn cuda_quant_matvec_f32(
     if rows == 0 || cols == 0 {
         return Some(Ok(()));
     }
-    if !matches!(
-        qtype,
-        QuantType::BF16 | QuantType::F16 | QuantType::Q8_0 | QuantType::Q4_0
-    ) {
-        return None;
+    match qtype {
+        QuantType::BF16 | QuantType::F16 | QuantType::Q8_0 | QuantType::Q4_0 => {}
+        QuantType::F32
+        | QuantType::Q4_K
+        | QuantType::Q6_K
+        | QuantType::Q5_0
+        | QuantType::Q5_K
+        | QuantType::NF4 => return None,
     }
     if rows.saturating_mul(cols) < MIN_CUDA_NN_ELEMENTS {
         return None;

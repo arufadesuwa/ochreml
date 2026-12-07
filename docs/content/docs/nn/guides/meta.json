@@ -5,6 +5,7 @@
     "cnn-resnet",
     "sequence-models",
     "transformer-lora",
-    "llm-inference"
+    "llm-inference",
+    "llm-training"
   ]
 }

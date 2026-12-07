@@ -12,12 +12,16 @@ use crate::dit_io::{
 use crate::error::{OchreError, OchreResult};
 use crate::logistic_regression::{extract_sorted_classes, map_labels_to_indices};
 use crate::matrix::{Matrix, r2_score};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
 use crate::primitives::{BinnedMatrix, ElementwiseOp, GradHessBin, subtract_histogram};
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -2363,11 +2367,13 @@ impl AdaBoostRegressor {
 // PyO3 Bindings
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 #[pyclass(name = "GradientBoostingRegressor")]
 pub struct PyGradientBoostingRegressor {
     inner: GradientBoostingRegressor,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyGradientBoostingRegressor, GradientBoostingRegressor, {
     #[new]
     #[pyo3(signature = (
@@ -2506,11 +2512,13 @@ crate::pymethods_with_dit!(PyGradientBoostingRegressor, GradientBoostingRegresso
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(name = "GradientBoostingClassifier")]
 pub struct PyGradientBoostingClassifier {
     inner: GradientBoostingClassifier,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyGradientBoostingClassifier, GradientBoostingClassifier, {
     #[new]
     #[pyo3(signature = (
@@ -2656,11 +2664,13 @@ crate::pymethods_with_dit!(PyGradientBoostingClassifier, GradientBoostingClassif
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(name = "AdaBoostClassifier")]
 pub struct PyAdaBoostClassifier {
     inner: AdaBoostClassifier,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyAdaBoostClassifier, AdaBoostClassifier, {
     #[new]
     #[pyo3(signature = (
@@ -2785,11 +2795,13 @@ crate::pymethods_with_dit!(PyAdaBoostClassifier, AdaBoostClassifier, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(name = "AdaBoostRegressor")]
 pub struct PyAdaBoostRegressor {
     inner: AdaBoostRegressor,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyAdaBoostRegressor, AdaBoostRegressor, {
     #[new]
     #[pyo3(signature = (
@@ -2897,6 +2909,7 @@ crate::pymethods_with_dit!(PyAdaBoostRegressor, AdaBoostRegressor, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGradientBoostingClassifier>()?;
     m.add_class::<PyGradientBoostingRegressor>()?;

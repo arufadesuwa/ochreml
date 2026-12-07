@@ -13,13 +13,18 @@ use crate::dit_io::{
 use crate::error::{OchreError, OchreResult};
 use crate::logistic_regression::{extract_sorted_classes, validate_sample_weights};
 use crate::matrix::{Matrix, r2_score, r2_score_multi, solve_cholesky_multi};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
 use crate::primitives::ElementwiseOp;
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
@@ -3702,11 +3707,13 @@ impl OneClassSVM {
 // PyO3 Bindings
 // ============================================================================
 
+#[cfg(feature = "python")]
 #[pyclass(name = "KernelRidge")]
 pub struct PyKernelRidge {
     pub inner: KernelRidge,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyKernelRidge, KernelRidge, {
     #[new]
     #[pyo3(signature = (alpha=1.0, kernel="linear".to_string(), gamma=None, degree=3, coef0=1.0, device=None))]
@@ -3796,11 +3803,13 @@ pymethods_with_dit!(PyKernelRidge, KernelRidge, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(name = "KernelPCA")]
 pub struct PyKernelPCA {
     pub inner: KernelPCA,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyKernelPCA, KernelPCA, {
     #[new]
     #[pyo3(signature = (n_components=None, kernel="linear".to_string(), gamma=None, degree=3, coef0=1.0, fit_inverse_transform=false, alpha=1.0, device=None))]
@@ -3890,11 +3899,13 @@ pymethods_with_dit!(PyKernelPCA, KernelPCA, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(name = "SVC")]
 pub struct PySVC {
     pub inner: SVC,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PySVC, SVC, {
     #[new]
     #[pyo3(signature = (c=1.0, kernel="rbf".to_string(), degree=3, gamma_mode="scale".to_string(), gamma=None, coef0=0.0, probability=false, tol=1e-3, max_iter=None, random_state=None, device=None))]
@@ -4022,11 +4033,13 @@ pymethods_with_dit!(PySVC, SVC, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(name = "SVR")]
 pub struct PySVR {
     pub inner: SVR,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PySVR, SVR, {
     #[new]
     #[pyo3(signature = (kernel="rbf".to_string(), degree=3, gamma_mode="scale".to_string(), gamma=None, coef0=0.0, tol=1e-3, c=1.0, epsilon=0.1, max_iter=None, device=None))]
@@ -4110,11 +4123,13 @@ pymethods_with_dit!(PySVR, SVR, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(name = "OneClassSVM")]
 pub struct PyOneClassSVM {
     pub inner: OneClassSVM,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyOneClassSVM, OneClassSVM, {
     #[new]
     #[pyo3(signature = (kernel="rbf".to_string(), degree=3, gamma_mode="scale".to_string(), gamma=None, coef0=0.0, tol=1e-3, nu=0.5, max_iter=None, device=None))]
@@ -4215,6 +4230,7 @@ pymethods_with_dit!(PyOneClassSVM, OneClassSVM, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySVC>()?;
     m.add_class::<PySVR>()?;

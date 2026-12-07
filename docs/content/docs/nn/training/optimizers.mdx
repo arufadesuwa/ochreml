@@ -1,9 +1,9 @@
 ---
-title: Optimizers & Gradient Clipping
-description: Rust-backed SGD, Adam, fused N9 AdamW optimizers, and global L2 clip_grad_norm_.
+title: Optimizers, Gradient Clipping & Loss Scaling
+description: Rust-backed SGD, Adam, fused N9 AdamW, 8-bit blockwise AdamW8bit, Muon orthogonalized optimizer, DynamicLossScaler, and global L2 clip_grad_norm_.
 ---
 
-All `ochreml.nn` optimizers inherit from `Optimizer` and execute parameter updates directly in Rust (maintaining `f32` master weights for `bfloat16`/`float16` parameters in `Adam` and `AdamW`).
+All `ochreml.nn` optimizers inherit from `Optimizer` and execute parameter updates directly in Rust (maintaining `f32` master weights for `bfloat16`/`float16` parameters in `Adam`, `AdamW`, `AdamW8bit`, and `Muon`) `(＾▽＾)`.
 
 ## Import & Signatures
 
@@ -14,6 +14,18 @@ import ochreml.nn as nn
 opt_sgd = nn.SGD(params, lr=1e-2, momentum=0.0, nesterov=False, weight_decay=0.0)
 opt_adam = nn.Adam(params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
 opt_adamw = nn.AdamW(params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, device=None)
+opt_8bit = nn.AdamW8bit(params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+opt_muon = nn.Muon(
+    params,
+    lr=0.02,
+    momentum=0.95,
+    nesterov=True,
+    ns_steps=5,
+    weight_decay=0.01,
+    adamw_lr=1e-3,
+    betas=(0.9, 0.999),
+    eps=1e-8,
+)
 
 pre_clip_norm = nn.clip_grad_norm_(parameters, max_norm, grads=None)
 ```
@@ -21,28 +33,15 @@ pre_clip_norm = nn.clip_grad_norm_(parameters, max_norm, grads=None)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Linear;
+use _ochreml::nn::optim::{AdamW, AdamW8bit, DynamicLossScaler, Muon};
 
-// Constructor on `Linear`:
-pub fn new(
-    in_features: usize,
-    out_features: usize,
-    use_bias: bool,
-    dtype: DType,
-    device: DeviceType,
-    seed: u64,
-) -> OchreResult<Self>
+// Constructors in `src/nn/optim.rs`:
+let adamw8 = AdamW8bit::new(1e-3, 0.9, 0.999, 1e-8, 0.01)?;
+println!("AdamW8bit state bytes: {}", adamw8.state_bytes());
 
-// Key methods:
-pub fn forward(&self, x: &Tensor) -> OchreResult<Tensor>
-pub fn new_kaiming(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
-pub fn new_xavier(in_features: usize, out_features: usize, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
-pub fn from_weights(weight: Tensor, bias: Option<Tensor>) -> OchreResult<Self>
-pub fn forward_raw(&self, x: &[f32], batch: usize, out: &mut [f32]) -> OchreResult<()>
-pub fn backward_raw(&self, x: &[f32], dy: &[f32], batch: usize, dx: Option<&mut [f32]>, dw: &mut [f32], db: Option<&mut [f32]>) -> OchreResult<()>
+let muon = Muon::new(0.02, 0.95, true, 5, 0.01, 1e-3, 0.9, 0.999, 1e-8)?;
+let mut scaler = DynamicLossScaler::new(65536.0, 2.0, 0.5, 2000)?;
 ```
-
-**Key Rust Struct Fields:** `weight: Tensor`, `bias: Option<Tensor>`, `in_features: usize`, `out_features: usize`, `dtype: DType`, `device: DeviceType`
 </RustOnly>
 
 ## Optimizer Comparison
@@ -51,13 +50,27 @@ pub fn backward_raw(&self, x: &[f32], dy: &[f32], batch: usize, dx: Option<&mut 
 | :--- | :--- | :--- |
 | `SGD` | `lr=1e-2`, `momentum=0.0`, `nesterov=False`, `weight_decay=0.0` | Classic SGD with optional Nesterov momentum and L2 decay. |
 | `Adam` | `lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8`, `weight_decay=0.0` | Bias-corrected Adam with `f32` master weights for `bf16`/`f16`. |
-| `AdamW` | `lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8`, `weight_decay=0.01`, `device=None` | Fused `N9` decoupled weight decay AdamW (recommended default). |
+| `AdamW` | `lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8`, `weight_decay=0.01`, `device=None` | Fused `N9` decoupled weight decay AdamW (recommended default for standard models). |
+| `AdamW8bit` | `lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8`, `weight_decay=0.01` | Blockwise 8-bit `m` and `sqrt(v)` states (`block_size=256`); cuts optimizer memory ~4x and exposes `.state_bytes()`. |
+| `Muon` | `lr=0.02`, `momentum=0.95`, `nesterov=True`, `ns_steps=5`, `weight_decay=0.01`, `adamw_lr=1e-3`, `betas=(0.9, 0.999)`, `eps=1e-8` | Frobenius-normalized 5-step Newton-Schulz orthogonalized momentum on 2D non-embedding matrices, with AdamW fallback for 1D/embeddings. |
+
+## `DynamicLossScaler` (Mixed-Precision Rust Training)
+
+For `fp16` / mixed-precision LLM training loops (`CausalLM.train_steps(..., use_loss_scaler=True)` and `train_lora_steps(..., use_loss_scaler=True)`), Rust's `DynamicLossScaler` prevents gradient underflow without manual tuning:
+
+| Field / Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `scale` | `65536.0` | Initial gradient loss scale factor (`2^16`). |
+| `growth_factor` | `2.0` | Multiplier applied after `growth_interval` consecutive finite steps. |
+| `backoff_factor` | `0.5` | Multiplier applied immediately when `NaN` or `Inf` gradients occur (skipping the optimizer step). |
+| `growth_interval` | `2000` | Number of consecutive overflow-free steps before scaling up. |
 
 ## Shared `Optimizer` Interface
 
 - `optimizer.lr` (read/write `float` property, updated automatically by LR schedulers)
 - `optimizer.step(grads=None)`
 - `optimizer.zero_grad()`
+- `optimizer.state_bytes()` (available on `AdamW8bit` to inspect quantized state footprint in bytes)
 
 ## Usage Example
 

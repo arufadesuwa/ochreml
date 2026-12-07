@@ -1,9 +1,9 @@
 ---
 title: CausalLM
-description: LLaMA/Qwen/Mistral causal language model with RMSNorm, GQA + RoPE scaling, QK-Norm, SwiGLU, Hugging Face safetensors & GGUF loading, generate_stream(), and .dit Tag 101 / Tag 103 persistence.
+description: LLaMA/Qwen/Mistral causal language model with RMSNorm, GQA + RoPE scaling, QK-Norm, SwiGLU, Hugging Face safetensors & GGUF loading, QLoRA fine-tuning, generate_stream(), and .dit Tag 101 / Tag 102 / Tag 103 persistence.
 ---
 
-`ochreml.nn.CausalLM` is a native Rust decoder-only language model supporting both **from-scratch training** (`train_steps()`) and **pretrained LLM inference** from Hugging Face `.safetensors` (`from_pretrained()`) or GGUF v2/v3 (`from_gguf()`), complete with `RMSNorm`, Grouped-Query Attention (`num_kv_heads`), `RoPE` (with Linear & Llama-3 scaling), `SwiGLU`, quantized `KVCache` (`"f32"`, `"f16"`, `"q8_0"`), `generate_stream()`, and **`.dit` Tag 101 / Tag 103** binary persistence `(＾▽＾)`.
+`ochreml.nn.CausalLM` is a native Rust decoder-only language model supporting **from-scratch training** (`train_steps()`), **NF4 QLoRA fine-tuning** (`attach_lora()`, `train_lora_steps()`), and **pretrained LLM inference** from Hugging Face `.safetensors` (`from_pretrained()`) or GGUF v2/v3 (`from_gguf()`), complete with `RMSNorm`, Grouped-Query Attention (`num_kv_heads`), `RoPE` (with Linear & Llama-3 scaling), `SwiGLU`, quantized `KVCache` (`"f32"`, `"f16"`, `"q8_0"`), `generate_stream()`, and **`.dit` Tag 101 / Tag 102 / Tag 103** binary persistence `(＾▽＾)`.
 
 ## Import & Signatures
 
@@ -64,6 +64,12 @@ pub fn forward_ids(&self, input_ids: &[usize], batch: usize, seq_len: usize, mut
 pub fn generate_cuda_vram(&self, gpu_id: usize, prompt_ids: &[usize], max_new_tokens: usize, temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Option<OchreResult<Vec<usize>>>
 pub fn generate(&self, prompt_ids: &[usize], max_new_tokens: usize, temperature: f32, top_k: usize, top_p: f32, seed: u64) -> OchreResult<Vec<usize>>
 pub fn train_steps(&mut self, input_ids: &[usize], targets: &[usize], batch: usize, seq_len: usize, steps: usize, lr: f32, weight_decay: f32, grad_clip: Option<f32>) -> OchreResult<Vec<f32>>
+pub fn train_steps_with_options(&mut self, input_ids: &[usize], targets: &[usize], batch: usize, seq_len: usize, opts: &TrainStepsOptions) -> OchreResult<Vec<f32>>
+pub fn attach_lora(&mut self, rank: usize, alpha: f32, target_modules: Option<&[String]>, seed: u64) -> OchreResult<()>
+pub fn train_lora_steps(&mut self, input_ids: &[usize], targets: &[usize], batch: usize, seq_len: usize, opts: &LoRATrainOptions) -> OchreResult<Vec<f32>>
+pub fn save_lora(&self, path: &str) -> OchreResult<()>
+pub fn load_lora(&mut self, path: &str) -> OchreResult<()>
+pub fn export_safetensors(&self, path: &str, lora_only: bool) -> OchreResult<()>
 pub fn parameters_mut(&mut self) -> Vec<&mut Tensor>
 pub fn to_dit_bytes(&self) -> Vec<u8>
 ```
@@ -83,6 +89,7 @@ Zero-dependency Rust/stdlib loader for Hugging Face repositories and local model
 - **Llama-3**: Supports `rope_scaling` (`"llama3"` wavelength-interpolated RoPE and `"linear"` scaling).
 - **Mistral**: Supports Mistral GQA + sliding-window/standard causal attention layouts.
 - **Caching & Conversion**: Pass `save_dit="model.dit"` to persist a compact **Tag 103** `.dit` snapshot immediately after loading, or pass `cache_dir` / `token` for Hugging Face Hub downloads.
+- **QLoRA Quantization (`quant="nf4"`)**: Pass `quant="nf4"` to quantize frozen linear weights into 4-bit NormalFloat (`block_size=64` with `f16` absmax scales; layers with `cols % 64 != 0` fall back automatically to `q8_0`/`f16`). Also supports `"q8_0"` and `"q4_0"`.
 
 ### `CausalLM.from_gguf(...)`
 
@@ -96,15 +103,24 @@ Native Rust **GGUF v2/v3** parser with embedded `BpeTokenizer` extraction and **
 
 | Method | Signature | Description |
 | :--- | :--- | :--- |
-| `from_pretrained` | `(repo_id_or_dir, device="auto", dtype="bf16", quant=None, max_seq_len=2048, kv_dtype="f16", save_dit=None, cache_dir=None, token=None) -> CausalLM` | Zero-dep loader for single/sharded `.safetensors` + `config.json` + `tokenizer.json`. |
+| `from_pretrained` | `(repo_id_or_dir, device="auto", dtype="bf16", quant=None, max_seq_len=2048, kv_dtype="f16", save_dit=None, cache_dir=None, token=None) -> CausalLM` | Zero-dep loader for single/sharded `.safetensors` + `config.json` + `tokenizer.json`. `quant` accepts `None`, `"nf4"`, `"q8_0"`, or `"q4_0"`. |
 | `from_gguf` | `(path, device="auto", max_seq_len=None, kv_dtype="f16") -> CausalLM` | Native GGUF v2/v3 loader with fused SIMD/CUDA dequant-GEMV and embedded tokenizer. |
 | `forward` | `(input_ids, batch=None, seq_len=None, kv_caches=None) -> Tensor` | Computes next-token logits `(batch, seq_len, vocab_size)`. |
 | `new_kv_caches` | `(batch=1) -> list[KVCache]` | Allocates one `KVCache` per transformer layer. |
-| `train_steps` | `(input_ids, targets, batch=None, seq_len=None, steps=1, lr=1e-3, weight_decay=0.0, grad_clip=None) -> list[float]` | Zero-GIL multi-step AdamW + CrossEntropy training in Rust. |
+| `train_steps` | `(input_ids, targets, batch=None, seq_len=None, steps=1, lr=1e-3, weight_decay=0.0, grad_clip=None, checkpoint=False, grad_accum_steps=1, warmup_steps=0, min_lr=None, chunk_tokens=64, use_loss_scaler=False) -> list[float]` | Zero-GIL multi-step AdamW + Chunked Linear CrossEntropy training in Rust with optional activation checkpointing, gradient accumulation, warmup/cosine LR decay, and `DynamicLossScaler`. |
+| `attach_lora` | `(rank=8, alpha=16.0, target_modules=None, seed=42) -> None` | Freezes base weights and attaches trainable LoRA adapters (defaults to `["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]`). |
+| `train_lora_steps` | `(input_ids, targets, batch=None, seq_len=None, steps=1, lr=2e-4, min_lr=None, warmup_steps=0, weight_decay=0.01, grad_clip=1.0, checkpoint=True, grad_accum_steps=1, chunk_tokens=64, optimizer="adamw8bit", use_loss_scaler=False) -> list[float]` | Fine-tunes attached LoRA adapters zero-GIL in Rust (`optimizer`: `"adamw8bit"`, `"adamw"`, or `"muon"`). |
+| `save_lora` / `load_lora` | `save_lora(path)` / `load_lora(path)` | Persists and reloads `CausalLM` LoRA adapters in compact **Tag 102** `.dit` format using canonical layer keys. |
+| `save_safetensors` | `(path, lora_only=False) -> None` | Exports full model weights or LoRA-only adapter tensors to Hugging Face `.safetensors` (Rust: `export_safetensors(path, lora_only)`). |
 | `generate` | `(prompt_ids, max_new_tokens=32, temperature=1.0, top_k=0, top_p=1.0, seed=42, eos_token_id=None, stop_token_ids=None, kv_dtype=None) -> list[int]` | Zero-GIL autoregressive sampling with pre-allocated `KVCache`. |
 | `generate_stream` | `(prompt_ids, max_new_tokens=64, temperature=0.7, top_k=40, top_p=0.9, eos_token_id=None, stop_token_ids=None, kv_dtype="f16", seed=42) -> Iterator[int]` | Incrementally yields generated token IDs one step at a time for streaming output. |
 | `save` / `load` | `save(path)` / `CausalLM.load(path, device=None)` | Binary `.dit` persistence (**Tag 101** / compact streaming **Tag 103**); also works with `ochreml.save()` / `ochreml.load()`. |
 | `to_dit_bytes` / `from_dit_bytes` | `to_dit_bytes() -> bytes` / `CausalLM.from_dit_bytes(data, device=None)` | In-memory `.dit` serialization. |
+
+### LoRA Properties
+
+- `lm.has_lora` (`bool`) — `True` when LoRA adapters have been attached via `attach_lora()` or `load_lora()`.
+- `lm.lora_num_parameters` (`int`) — Total count of trainable LoRA adapter parameters across all attached projections.
 
 ## Usage Examples
 
@@ -172,4 +188,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 </RustOnly>
 
-See [BpeTokenizer, Quantization & KVCache](/docs/nn/transformer/tokenizer-quant) for quantization and KV-cache memory details, or the [LLM Inference Guide](/docs/nn/guides/llm-inference) for end-to-end Hugging Face, GGUF, and CLI serving workflows.
+See [BpeTokenizer, Quantization & KVCache](/docs/nn/transformer/tokenizer-quant) for quantization and KV-cache memory details, the [LLM Inference Guide](/docs/nn/guides/llm-inference) for serving workflows, or the [LLM Fine-Tuning & QLoRA Guide](/docs/nn/guides/llm-training) for end-to-end NF4 QLoRA training.

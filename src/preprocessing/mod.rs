@@ -6,17 +6,23 @@ pub mod encoders;
 pub mod features;
 pub mod impute;
 pub mod math_utils;
+#[cfg(feature = "python")]
 pub mod py_encoders;
+#[cfg(feature = "python")]
 pub mod py_helpers;
+#[cfg(feature = "python")]
 pub mod py_impute_text;
+#[cfg(feature = "python")]
 pub mod py_scalers;
 pub mod scalers;
 pub mod text_fe;
 pub mod transforms;
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 /// Register all preprocessing, imputation, and feature extraction classes/functions on `_ochreml`.
+#[cfg(feature = "python")]
 pub fn register_py_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_scalers::_rust_normalize_buffer, m)?)?;
     m.add_function(wrap_pyfunction!(py_scalers::_rust_normalize_into, m)?)?;

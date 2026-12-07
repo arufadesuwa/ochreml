@@ -1,9 +1,9 @@
 ---
-title: LoRALinear & LoRAAdapterState
-description: Low-Rank Adaptation (LoRA) wrappers around frozen Linear layers with weight merging and .dit Tag 102 adapter persistence.
+title: LoRALinear, CausalLM QLoRA & LoRAAdapterState
+description: Low-Rank Adaptation (LoRA) wrappers around frozen Linear layers, NF4 CausalLM QLoRA fine-tuning, weight merging, and .dit Tag 102 canonical adapter persistence.
 ---
 
-`ochreml.nn.LoRALinear` wraps a frozen base `Linear` weight `W` with trainable low-rank matrices `lora_a` `(rank, in_features)` and `lora_b` `(out_features, rank)`. `ochreml.nn.LoRAAdapterState` bundles multiple named `LoRALinear` adapters into a single compact **`.dit` Tag 102** file without storing the frozen base weights.
+`ochreml.nn.LoRALinear` wraps a frozen base `Linear` weight `W` with trainable low-rank matrices `lora_a` `(rank, in_features)` and `lora_b` `(out_features, rank)`. `ochreml.nn.LoRAAdapterState` bundles multiple named `LoRALinear` adapters into a single compact **`.dit` Tag 102** file without storing the frozen base weights, and powers `CausalLM` **NF4 QLoRA** fine-tuning (`attach_lora()`, `train_lora_steps()`, `save_lora()`, `load_lora()`) `(＾▽＾)`.
 
 ## Import & Signatures
 
@@ -100,16 +100,76 @@ out = lora(x)
 <RustOnly>
 ```rust
 use _ochreml::nn::layers::Linear;
+use _ochreml::nn::lora::{LoRAAdapterState, LoRALinear};
 use _ochreml::device::DeviceType;
 use _ochreml::nn::dtype::DType;
 use _ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layer = Linear::new(4, 2, true, DType::Float32, DeviceType::Cpu, 42)?;
-    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
-    let out = layer.forward(&x)?;
-    println!("Forward output shape: {:?}", out.shape());
+    let base = Linear::new(64, 64, true, DType::Float32, DeviceType::Cpu, 42)?;
+    let mut lora = LoRALinear::new(base, 4, 8.0, 42)?;
+    let x = Tensor::zeros(vec![2, 64], DType::Float32, DeviceType::Cpu, false)?;
+    let _out = lora.forward(&x)?;
+    let mut state = LoRAAdapterState::new();
+    state.insert("layers.0.self_attn.q_proj", &lora)?;
+    lora.merge_weights()?;
     Ok(())
 }
 ```
 </RustOnly>
+
+---
+
+## `CausalLM` QLoRA & Canonical Tag 102 Keys
+
+For decoder-only LLMs (`CausalLM`), you do not need to wrap individual `Linear` modules manually. Load a quantized base model (`quant="nf4"`, block size `64` with `f16` absmax scales and automatic `q8_0`/`f16` fallback for non-divisible columns) and attach adapters directly on the model:
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+lm = nn.CausalLM.from_pretrained("HuggingFaceTB/SmolLM2-135M-Instruct", quant="nf4", dtype="bf16")
+lm.attach_lora(
+    rank=8,
+    alpha=16.0,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    seed=42,
+)
+print(lm.has_lora, lm.lora_num_parameters)
+
+# Train only LoRA adapters using activation checkpointing + AdamW8bit
+losses = lm.train_lora_steps(
+    input_ids,
+    targets,
+    steps=10,
+    lr=2e-4,
+    checkpoint=True,
+    grad_accum_steps=4,
+    chunk_tokens=64,
+    optimizer="adamw8bit",
+)
+
+# Persist compact TAG 102 .dit adapter or export LoRA-only .safetensors
+lm.save_lora("adapter.dit")
+lm.save_safetensors("adapter.safetensors", lora_only=True)
+
+# Reload adapter onto any matching CausalLM checkpoint
+lm.load_lora("adapter.dit")
+```
+</PythonOnly>
+
+### Canonical Tag 102 Key Naming (`CausalLM`)
+
+When `CausalLM.save_lora()` writes a **Tag 102** `LoRAAdapterState` `.dit` file, every layer adapter is registered under a deterministic canonical key so adapters remain portable across `CausalLM.load_lora()`, `ochreml chat --lora`, and `LoRAAdapterState.load()`:
+
+| Target Module | Canonical Tag 102 Key (`i` = layer index) |
+| :--- | :--- |
+| Query projection (`q_proj`) | `` `layers.{i}.self_attn.q_proj` `` |
+| Key projection (`k_proj`) | `` `layers.{i}.self_attn.k_proj` `` |
+| Value projection (`v_proj`) | `` `layers.{i}.self_attn.v_proj` `` |
+| Output projection (`o_proj`) | `` `layers.{i}.self_attn.o_proj` `` |
+| SwiGLU gate projection (`gate_proj`) | `` `layers.{i}.mlp.gate_proj` `` |
+| SwiGLU up projection (`up_proj`) | `` `layers.{i}.mlp.up_proj` `` |
+| SwiGLU down projection (`down_proj`) | `` `layers.{i}.mlp.down_proj` `` |
+
+See the [LLM Fine-Tuning & QLoRA Guide](/docs/nn/guides/llm-training) for end-to-end streaming training with `TokenDataset` and `ochreml finetune`.

@@ -10,14 +10,20 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
 use crate::primitives::stats_ops::ElementwiseOp;
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 
 pub const TAG_MLP_CLASSIFIER: u8 = 81;
@@ -1789,6 +1795,7 @@ impl MLPRegressor {
 // PYO3 WRAPPERS
 // =========================================================================
 
+#[cfg(feature = "python")]
 fn y_any_to_matrix(py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<Matrix> {
     let buf = PyBuffer::<f64>::get(y)?;
     let shape = buf.shape();
@@ -1812,12 +1819,14 @@ fn y_any_to_matrix(py: Python<'_>, y: &Bound<'_, PyAny>) -> PyResult<Matrix> {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "MLPClassifier")]
 #[derive(Clone)]
 pub struct PyMLPClassifier {
     inner: MLPClassifier,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyMLPClassifier, MLPClassifier, {
     #[new]
     #[pyo3(signature = (
@@ -2112,12 +2121,14 @@ pymethods_with_dit!(PyMLPClassifier, MLPClassifier, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "MLPRegressor")]
 #[derive(Clone)]
 pub struct PyMLPRegressor {
     inner: MLPRegressor,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyMLPRegressor, MLPRegressor, {
     #[new]
     #[pyo3(signature = (
@@ -2381,6 +2392,7 @@ pymethods_with_dit!(PyMLPRegressor, MLPRegressor, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMLPClassifier>()?;
     m.add_class::<PyMLPRegressor>()?;

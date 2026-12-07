@@ -4,6 +4,7 @@
 pub mod attention;
 pub mod autograd;
 pub mod cnn;
+pub mod dataset;
 pub mod dtype;
 pub mod gemm_f32;
 pub mod gguf;
@@ -13,7 +14,9 @@ pub mod lora;
 pub mod losses;
 pub mod norm;
 pub mod optim;
+#[cfg(feature = "python")]
 pub mod py_bindings;
+pub mod qlora_train;
 pub mod quant;
 pub mod rnn;
 pub mod safetensors;

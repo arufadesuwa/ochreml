@@ -27,9 +27,11 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify formatting and package dry-run
+      - name: Verify formatting, no-default-features checks, and package dry-run
         run: |
           cargo fmt --check
+          cargo check --no-default-features
+          cargo test --lib --no-default-features nn::
           cargo publish --dry-run --allow-dirty
 
       - name: Publish to crates.io

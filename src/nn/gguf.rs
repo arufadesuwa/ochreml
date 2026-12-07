@@ -667,17 +667,20 @@ fn ggml_type_to_quant(ggml_type: u32, tensor_name: &str) -> OchreResult<QuantTyp
     }
 }
 
-fn quant_to_ggml_type(qtype: QuantType) -> u32 {
+fn quant_to_ggml_type(qtype: QuantType) -> OchreResult<u32> {
     match qtype {
-        QuantType::F32 => 0,
-        QuantType::F16 => 1,
-        QuantType::Q4_0 => 2,
-        QuantType::Q5_0 => 6,
-        QuantType::Q8_0 => 8,
-        QuantType::Q4_K => 12,
-        QuantType::Q5_K => 13,
-        QuantType::Q6_K => 14,
-        QuantType::BF16 => 30,
+        QuantType::F32 => Ok(0),
+        QuantType::F16 => Ok(1),
+        QuantType::Q4_0 => Ok(2),
+        QuantType::Q5_0 => Ok(6),
+        QuantType::Q8_0 => Ok(8),
+        QuantType::Q4_K => Ok(12),
+        QuantType::Q5_K => Ok(13),
+        QuantType::Q6_K => Ok(14),
+        QuantType::BF16 => Ok(30),
+        QuantType::NF4 => Err(OchreError::InvalidParameter(
+            "QuantType::NF4 has no standard GGUF GGML tensor type ( >_< )".to_string(),
+        )),
     }
 }
 
@@ -819,7 +822,7 @@ pub fn write_gguf_v3(
         for &d in dims {
             hdr.extend_from_slice(&(d as u64).to_le_bytes());
         }
-        hdr.extend_from_slice(&quant_to_ggml_type(qtype).to_le_bytes());
+        hdr.extend_from_slice(&quant_to_ggml_type(qtype)?.to_le_bytes());
         hdr.extend_from_slice(&rel_offset.to_le_bytes());
         rel_offset = rel_offset
             .checked_add(data.len() as u64)

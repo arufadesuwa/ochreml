@@ -12,14 +12,19 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::{Matrix, r2_score};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, i64_slice_to_pybytes,
     matrix_to_pybytes,
 };
 use crate::primitives::{BinnedMatrix, GradHessBin, subtract_histogram};
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
@@ -4534,6 +4539,7 @@ impl IsolationForest {
 // PYO3 WRAPPERS & MODULE REGISTRATION
 // =========================================================================
 
+#[cfg(feature = "python")]
 macro_rules! impl_py_forest_classifier {
     ($py_name:ident, $rust_ty:ty, $py_str:literal) => {
         #[pyclass(from_py_object, name = $py_str)]
@@ -4651,6 +4657,7 @@ macro_rules! impl_py_forest_classifier {
     };
 }
 
+#[cfg(feature = "python")]
 macro_rules! impl_py_forest_regressor {
     ($py_name:ident, $rust_ty:ty, $py_str:literal) => {
         #[pyclass(from_py_object, name = $py_str)]
@@ -4747,33 +4754,39 @@ macro_rules! impl_py_forest_regressor {
     };
 }
 
+#[cfg(feature = "python")]
 impl_py_forest_classifier!(
     PyRandomForestClassifier,
     RandomForestClassifier,
     "RandomForestClassifier"
 );
+#[cfg(feature = "python")]
 impl_py_forest_classifier!(
     PyExtraTreesClassifier,
     ExtraTreesClassifier,
     "ExtraTreesClassifier"
 );
+#[cfg(feature = "python")]
 impl_py_forest_regressor!(
     PyRandomForestRegressor,
     RandomForestRegressor,
     "RandomForestRegressor"
 );
+#[cfg(feature = "python")]
 impl_py_forest_regressor!(
     PyExtraTreesRegressor,
     ExtraTreesRegressor,
     "ExtraTreesRegressor"
 );
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "IsolationForest")]
 #[derive(Clone)]
 pub struct PyIsolationForest {
     inner: IsolationForest,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyIsolationForest, IsolationForest, {
     #[new]
     #[pyo3(signature = (
@@ -4859,6 +4872,7 @@ pymethods_with_dit!(PyIsolationForest, IsolationForest, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRandomForestClassifier>()?;
     m.add_class::<PyRandomForestRegressor>()?;

@@ -12,12 +12,17 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::{Matrix, solve_cholesky_multi};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
@@ -2812,15 +2817,19 @@ impl CCA {
 // 5. PyO3 Bindings (*≧ω≦*)
 // ============================================================================
 
+#[cfg(feature = "python")]
 type PyMatrixReturn<'py> = (usize, usize, Bound<'py, PyBytes>);
+#[cfg(feature = "python")]
 type PyOptMatrixReturn<'py> = Option<PyMatrixReturn<'py>>;
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "NMF")]
 #[derive(Clone)]
 pub struct PyNMF {
     inner: NMF,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyNMF, NMF, {
     #[new]
     #[pyo3(signature = (
@@ -2954,12 +2963,14 @@ pymethods_with_dit!(PyNMF, NMF, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "PLSRegression")]
 #[derive(Clone)]
 pub struct PyPLSRegression {
     inner: PLSRegression,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyPLSRegression, PLSRegression, {
     #[new]
     #[pyo3(signature = (n_components = 2, scale = true, max_iter = 500, tol = 1e-6, device = None))]
@@ -3141,12 +3152,14 @@ pymethods_with_dit!(PyPLSRegression, PLSRegression, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "CCA")]
 #[derive(Clone)]
 pub struct PyCCA {
     inner: CCA,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyCCA, CCA, {
     #[new]
     #[pyo3(signature = (n_components = 2, scale = true, max_iter = 500, tol = 1e-6, device = None))]
@@ -3318,6 +3331,7 @@ pymethods_with_dit!(PyCCA, CCA, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNMF>()?;
     m.add_class::<PyCCA>()?;

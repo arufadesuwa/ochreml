@@ -43,18 +43,27 @@ use decision_tree::{DecisionTreeClassifier, DecisionTreeRegressor, TreeNode};
 use device::parse_device;
 use error::{OchreError, OchreResult};
 use linear_regression::LinearRegression;
+#[cfg(feature = "python")]
 use logistic_regression::LogisticRegression;
 use matrix::Matrix;
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use ridge::{Ridge, RidgeCV, RidgeClassifier};
+#[cfg(feature = "python")]
 use sgd::{SGDClassifier, SGDRegressor};
+#[cfg(feature = "python")]
 use sparse_linear::{ElasticNet, Lasso};
+#[cfg(feature = "python")]
 use std::collections::HashMap;
+#[cfg(feature = "python")]
 use std::fs;
 
 // Auto-convert OchreError to PyValueError with kaomoji preserved (*≧ω≦*)
+#[cfg(feature = "python")]
 impl From<OchreError> for pyo3::PyErr {
     fn from(err: OchreError) -> Self {
         pyo3::exceptions::PyValueError::new_err(err.to_string())
@@ -179,6 +188,7 @@ pub const TAG_RL_PPO: u8 = rl::TAG_RL_PPO;
 pub const TAG_RL_SAC: u8 = rl::TAG_RL_SAC;
 pub const TAG_RL_TD3: u8 = rl::TAG_RL_TD3;
 
+#[cfg(feature = "python")]
 fn validate_dit_path(path: &str) -> OchreResult<()> {
     if !path.trim().to_lowercase().ends_with(".dit") {
         return Err(OchreError::InvalidModelExtension(path.to_string()));
@@ -443,6 +453,7 @@ fn resolve_loaded_device(
     Ok((dev, device_))
 }
 
+#[cfg(feature = "python")]
 fn matrix_to_nested_vec(m: &Matrix) -> Vec<Vec<f64>> {
     let mut out = Vec::with_capacity(m.rows);
     for r in 0..m.rows {
@@ -811,22 +822,27 @@ impl DecisionTreeRegressor {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn get_available_devices() -> Vec<String> {
     device::get_available_devices_list()
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 pub fn get_device_info() -> HashMap<String, String> {
     device::get_device_info_map()
 }
 
+#[cfg(feature = "python")]
 const MAX_POOLED_VEC_CAP: usize = 48 * 1024 * 1024;
 
+#[cfg(feature = "python")]
 thread_local! {
     static MATRIX_BUF_POOL: std::cell::RefCell<Vec<Vec<f64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "python")]
 fn pop_pooled_vec_for_copy(min_len: usize) -> Option<Vec<f64>> {
     MATRIX_BUF_POOL.with(|pool| {
         let mut slots = pool.borrow_mut();
@@ -842,10 +858,12 @@ fn pop_pooled_vec_for_copy(min_len: usize) -> Option<Vec<f64>> {
     })
 }
 
+#[cfg(feature = "python")]
 struct PooledMatrix {
     mat: Matrix,
 }
 
+#[cfg(feature = "python")]
 impl std::ops::Deref for PooledMatrix {
     type Target = Matrix;
 
@@ -855,6 +873,7 @@ impl std::ops::Deref for PooledMatrix {
     }
 }
 
+#[cfg(feature = "python")]
 impl Drop for PooledMatrix {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.mat.data);
@@ -874,6 +893,7 @@ impl Drop for PooledMatrix {
     }
 }
 
+#[cfg(feature = "python")]
 fn buffer_to_matrix(py: Python<'_>, x: &pyo3::buffer::PyBuffer<f64>) -> PyResult<PooledMatrix> {
     let shape = x.shape();
     if shape.len() != 2 {
@@ -908,6 +928,7 @@ fn buffer_to_matrix(py: Python<'_>, x: &pyo3::buffer::PyBuffer<f64>) -> PyResult
     })
 }
 
+#[cfg(feature = "python")]
 fn buffer_to_target_vector(py: Python<'_>, y: &pyo3::buffer::PyBuffer<f64>) -> PyResult<Vec<f64>> {
     let shape = y.shape();
     if shape.len() > 2 || (shape.len() == 2 && shape[1] != 1) {
@@ -920,6 +941,7 @@ fn buffer_to_target_vector(py: Python<'_>, y: &pyo3::buffer::PyBuffer<f64>) -> P
     })
 }
 
+#[cfg(feature = "python")]
 fn buffer_to_target_matrix(
     py: Python<'_>,
     y: &pyo3::buffer::PyBuffer<f64>,
@@ -959,6 +981,7 @@ fn buffer_to_target_matrix(
     Ok((PooledMatrix { mat }, is_2d))
 }
 
+#[cfg(feature = "python")]
 fn buffer_to_sample_weight(py: Python<'_>, sw: &pyo3::buffer::PyBuffer<f64>) -> PyResult<Vec<f64>> {
     let shape = sw.shape();
     if shape.len() != 1 {
@@ -975,12 +998,14 @@ fn buffer_to_sample_weight(py: Python<'_>, sw: &pyo3::buffer::PyBuffer<f64>) -> 
     })
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "LinearRegression")]
 #[derive(Clone)]
 pub struct PyLinearRegression {
     inner: LinearRegression,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyLinearRegression {
     #[new]
@@ -1206,12 +1231,14 @@ impl PyLinearRegression {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "DecisionTreeClassifier")]
 #[derive(Clone)]
 pub struct PyDecisionTreeClassifier {
     inner: DecisionTreeClassifier,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyDecisionTreeClassifier {
     #[new]
@@ -1361,12 +1388,14 @@ impl PyDecisionTreeClassifier {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "DecisionTreeRegressor")]
 #[derive(Clone)]
 pub struct PyDecisionTreeRegressor {
     inner: DecisionTreeRegressor,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyDecisionTreeRegressor {
     #[new]
@@ -1511,12 +1540,14 @@ impl PyDecisionTreeRegressor {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "Ridge")]
 #[derive(Clone)]
 pub struct PyRidge {
     inner: Ridge,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyRidge {
     #[new]
@@ -1735,12 +1766,14 @@ impl PyRidge {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "RidgeClassifier")]
 #[derive(Clone)]
 pub struct PyRidgeClassifier {
     inner: RidgeClassifier,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyRidgeClassifier {
     #[new]
@@ -1948,12 +1981,14 @@ impl PyRidgeClassifier {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "RidgeCV")]
 #[derive(Clone)]
 pub struct PyRidgeCV {
     inner: RidgeCV,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyRidgeCV {
     #[new]
@@ -2195,6 +2230,7 @@ impl PyRidgeCV {
 
 // --- Thin PyO3 Diagnostic & Benchmark Wrappers for Primitives N1..N6 (*≧ω≦*) ---
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (x_buf, device = "cpu"))]
 fn _prim_n1_col_stats(
@@ -2209,6 +2245,7 @@ fn _prim_n1_col_stats(
     Ok((stats.mean, stats.std, stats.min, stats.max))
 }
 
+#[cfg(feature = "python")]
 fn matrix_to_pybytes<'py>(py: Python<'py>, mat: &Matrix) -> (usize, usize, Bound<'py, PyBytes>) {
     let mut raw = Vec::with_capacity(mat.data.len() * std::mem::size_of::<f64>());
     for &v in &mat.data {
@@ -2217,6 +2254,7 @@ fn matrix_to_pybytes<'py>(py: Python<'py>, mat: &Matrix) -> (usize, usize, Bound
     (mat.rows, mat.cols, PyBytes::new(py, &raw))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (x_buf, op = "relu", param = 0.0, device = "cpu"))]
 fn _prim_n2_elementwise<'py>(
@@ -2252,6 +2290,7 @@ fn _prim_n2_elementwise<'py>(
     Ok(matrix_to_pybytes(py, &out))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (a_buf, b_buf, device = "cpu"))]
 fn _prim_n3_pairwise_l2<'py>(
@@ -2269,6 +2308,7 @@ fn _prim_n3_pairwise_l2<'py>(
     Ok(matrix_to_pybytes(py, &out))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (d_buf, k = 1, device = "cpu"))]
 fn _prim_n4_topk_argmin(
@@ -2288,6 +2328,7 @@ fn _prim_n4_topk_argmin(
     Ok((idx, dists.data))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (x_buf, center = true, device = "cpu"))]
 fn _prim_n5_gram_svd(
@@ -2303,6 +2344,7 @@ fn _prim_n5_gram_svd(
     Ok((svals, matrix_to_nested_vec(&v), mean))
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (x_buf, grad, hess, max_bins = 64, device = "cpu"))]
 fn _prim_n6_histogram_split(
@@ -2324,6 +2366,7 @@ fn _prim_n6_histogram_split(
     Ok(split.map(|s| (s.feature_idx, s.bin_idx, s.threshold, s.gain)))
 }
 
+#[cfg(feature = "python")]
 #[pyclass(
     name = "LogisticRegression",
     module = "ochreml._ochreml",
@@ -2334,6 +2377,7 @@ pub struct PyLogisticRegression {
     inner: LogisticRegression,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyLogisticRegression {
     #[new]
@@ -2592,12 +2636,14 @@ impl PyLogisticRegression {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(name = "Lasso", module = "ochreml._ochreml", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyLasso {
     inner: Lasso,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyLasso {
     #[new]
@@ -2833,12 +2879,14 @@ impl PyLasso {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(name = "ElasticNet", module = "ochreml._ochreml", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyElasticNet {
     inner: ElasticNet,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyElasticNet {
     #[new]
@@ -3087,6 +3135,7 @@ impl PyElasticNet {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(
     name = "SGDClassifier",
     module = "ochreml._ochreml",
@@ -3097,6 +3146,7 @@ pub struct PySGDClassifier {
     inner: SGDClassifier,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PySGDClassifier {
     #[new]
@@ -3395,6 +3445,7 @@ impl PySGDClassifier {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(
     name = "SGDRegressor",
     module = "ochreml._ochreml",
@@ -3405,6 +3456,7 @@ pub struct PySGDRegressor {
     inner: SGDRegressor,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl PySGDRegressor {
     #[new]
@@ -3623,6 +3675,7 @@ impl PySGDRegressor {
 /// Caps the default Rayon global thread pool on mega-core hosts (>32 vCPUs, e.g., 224-vCPU
 /// Cloud TPU VMs) to avoid cross-NUMA barrier/futex oversubscription on small-to-medium matrices.
 /// Respects explicit `RAYON_NUM_THREADS` or `OCHREML_NUM_THREADS` environment overrides (＾▽＾).
+#[cfg(feature = "python")]
 fn init_rayon_pool() {
     if std::env::var_os("RAYON_NUM_THREADS").is_some() {
         return;
@@ -3645,6 +3698,7 @@ fn init_rayon_pool() {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymodule]
 fn _ochreml(m: &Bound<'_, PyModule>) -> PyResult<()> {
     init_rayon_pool();

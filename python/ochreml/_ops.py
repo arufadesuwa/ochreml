@@ -16,7 +16,7 @@ import random
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import ochreml
 
@@ -1144,6 +1144,7 @@ def op_load_llm(
     kv_dtype: str = "f16",
     cache_dir: Optional[str] = None,
     token: Optional[str] = None,
+    lora_path: Optional[str] = None,
 ) -> Any:
     """Load a `CausalLM` from `.dit`, `.gguf`, local HF SafeTensors dir, or HF repo ID (zero stdout) (＾▽＾)."""
     nn = ochreml.nn
@@ -1187,6 +1188,9 @@ def op_load_llm(
         tok_file = cand_dir / "tokenizer.json"
         if tok_file.is_file():
             model.tokenizer = nn.BpeTokenizer.from_file(str(tok_file))
+
+    if lora_path is not None:
+        model.load_lora(lora_path)
 
     return model
 
@@ -1307,6 +1311,203 @@ def op_llm_generate(
         "quant_summary": loaded.quant_summary(),
         "weight_bytes": loaded.weight_bytes(),
         "stats": stats,
+    }
+
+
+def _finetune_step_lr(
+    base_lr: float,
+    min_lr: Optional[float],
+    warmup_steps: int,
+    total_steps: int,
+    step: int,
+) -> float:
+    if warmup_steps == 0 and min_lr is None:
+        return float(base_lr)
+    floor = float(min_lr) if min_lr is not None else 0.0
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(base_lr) * ((step + 1) / warmup_steps)
+    decay_steps = max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, (step - warmup_steps) / decay_steps))
+    return floor + 0.5 * (float(base_lr) - floor) * (1.0 + math.cos(math.pi * progress))
+
+
+def op_llm_finetune(
+    model_ref: str,
+    data_path: str,
+    out_path: str,
+    lora_rank: int = 8,
+    lora_alpha: float = 16.0,
+    target_modules: Optional[Sequence[str]] = None,
+    quant: Optional[str] = "nf4",
+    dtype: str = "bf16",
+    optimizer: str = "adamw8bit",
+    lr: float = 2e-4,
+    min_lr: Optional[float] = None,
+    warmup_steps: int = 0,
+    weight_decay: float = 0.01,
+    grad_clip: Optional[float] = 1.0,
+    checkpoint: bool = True,
+    grad_accum_steps: int = 1,
+    chunk_tokens: int = 64,
+    use_loss_scaler: bool = False,
+    seq_len: int = 256,
+    batch_size: int = 1,
+    steps: int = 50,
+    tokenizer_path: Optional[str] = None,
+    device: str = "auto",
+    max_seq_len: Optional[int] = None,
+    text_field: Optional[str] = None,
+    bin_dtype: str = "u16",
+    shuffle: bool = True,
+    seed: int = 42,
+    save_safetensors: Optional[str] = None,
+    save_safetensors_lora_only: bool = True,
+    progress_cb: Optional[Callable[[int, int, float, Optional[float]], None]] = None,
+) -> Dict[str, Any]:
+    """Run zero-stdout QLoRA fine-tuning over a streaming `TokenDataset` and save `.dit` adapter (*≧ω≦*)."""
+    wall_t0 = time.perf_counter()
+    cpu_t0 = time.process_time()
+    out_str = ochreml._validate_dit_path(out_path)
+    data_file = Path(data_path)
+    if not data_file.is_file():
+        raise FileNotFoundError(f"Training dataset not found: '{data_path}' (´；ω；`)")
+    if int(steps) <= 0:
+        raise ValueError(f"steps must be > 0, got {steps} ( >_< )")
+    if int(seq_len) <= 0:
+        raise ValueError(f"seq_len must be > 0, got {seq_len} ( >_< )")
+
+    quant_arg = None if (quant is None or str(quant).strip().lower() in ("", "none")) else str(quant)
+    nn = ochreml.nn
+    model = op_load_llm(
+        model_ref=model_ref,
+        tokenizer_path=tokenizer_path,
+        device=device,
+        dtype=dtype,
+        quant=quant_arg,
+        max_seq_len=max_seq_len,
+    )
+    model.attach_lora(
+        rank=int(lora_rank),
+        alpha=float(lora_alpha),
+        target_modules=list(target_modules) if target_modules is not None else None,
+        seed=int(seed),
+    )
+
+    eff_seq_len = min(int(seq_len), int(model.max_seq_len))
+    data_low = str(data_path).strip().lower()
+    if data_low.endswith(".bin"):
+        dataset = nn.TokenDataset.from_bin(
+            str(data_file),
+            dtype=str(bin_dtype),
+            seq_len=eff_seq_len,
+            batch_size=int(batch_size),
+            shuffle=bool(shuffle),
+            seed=int(seed),
+        )
+    else:
+        tok = model.tokenizer
+        if tok is None:
+            raise ValueError(
+                "Model has no embedded tokenizer; provide 'tokenizer_path' pointing to tokenizer.json ( >_< )"
+            )
+        if data_low.endswith(".jsonl"):
+            dataset = nn.TokenDataset.from_jsonl(
+                str(data_file),
+                tok,
+                seq_len=eff_seq_len,
+                batch_size=int(batch_size),
+                text_field=text_field,
+                shuffle=bool(shuffle),
+                seed=int(seed),
+            )
+        else:
+            dataset = nn.TokenDataset.from_text(
+                str(data_file),
+                tok,
+                seq_len=eff_seq_len,
+                batch_size=int(batch_size),
+                shuffle=bool(shuffle),
+                seed=int(seed),
+            )
+
+    total_steps = int(steps)
+    loss_history: List[float] = []
+    if dataset.num_batches() == 1 and progress_cb is None:
+        batch = dataset.next_batch()
+        assert batch is not None
+        loss_history = model.train_lora_steps(
+            batch["input_ids"],
+            batch["targets"],
+            batch=batch["batch"],
+            seq_len=batch["seq_len"],
+            steps=total_steps,
+            lr=float(lr),
+            min_lr=float(min_lr) if min_lr is not None else None,
+            warmup_steps=int(warmup_steps),
+            weight_decay=float(weight_decay),
+            grad_clip=float(grad_clip) if grad_clip is not None else None,
+            checkpoint=bool(checkpoint),
+            grad_accum_steps=int(grad_accum_steps),
+            chunk_tokens=int(chunk_tokens),
+            optimizer=str(optimizer),
+            use_loss_scaler=bool(use_loss_scaler),
+        )
+    else:
+        for step_idx in range(total_steps):
+            batch = dataset.next_batch()
+            if batch is None:
+                dataset.reset()
+                batch = dataset.next_batch()
+            assert batch is not None
+            step_lr = _finetune_step_lr(float(lr), min_lr, int(warmup_steps), total_steps, step_idx)
+            step_losses = model.train_lora_steps(
+                batch["input_ids"],
+                batch["targets"],
+                batch=batch["batch"],
+                seq_len=batch["seq_len"],
+                steps=1,
+                lr=step_lr,
+                min_lr=step_lr,
+                warmup_steps=0,
+                weight_decay=float(weight_decay),
+                grad_clip=float(grad_clip) if grad_clip is not None else None,
+                checkpoint=bool(checkpoint),
+                grad_accum_steps=int(grad_accum_steps),
+                chunk_tokens=int(chunk_tokens),
+                optimizer=str(optimizer),
+                use_loss_scaler=bool(use_loss_scaler),
+            )
+            loss_val = float(step_losses[-1])
+            loss_history.append(loss_val)
+            if progress_cb is not None:
+                rss = _resource_stats(wall_t0, cpu_t0)["peak_rss_mb"]
+                progress_cb(step_idx + 1, total_steps, loss_val, rss)
+
+    Path(out_str).parent.mkdir(parents=True, exist_ok=True)
+    model.save_lora(out_str)
+
+    safetensors_out: Optional[str] = None
+    if save_safetensors is not None:
+        st_path = Path(save_safetensors)
+        st_path.parent.mkdir(parents=True, exist_ok=True)
+        model.save_safetensors(str(st_path), lora_only=bool(save_safetensors_lora_only))
+        safetensors_out = str(st_path)
+
+    stats = _resource_stats(wall_t0, cpu_t0)
+    return {
+        "out_path": out_str,
+        "initial_loss": round(float(loss_history[0]), 6),
+        "final_loss": round(float(loss_history[-1]), 6),
+        "loss_history": [round(float(v), 6) for v in loss_history],
+        "steps": total_steps,
+        "lora_rank": int(lora_rank),
+        "lora_alpha": float(lora_alpha),
+        "lora_params": int(model.lora_num_parameters),
+        "optimizer": str(optimizer),
+        "quant_summary": model.quant_summary(),
+        "peak_rss_mb": stats["peak_rss_mb"],
+        "elapsed_sec": stats["total_time_sec"],
+        "safetensors_path": safetensors_out,
     }
 
 
@@ -1542,9 +1743,10 @@ def op_catalog() -> Dict[str, Any]:
             {"name": "TransformerDecoder", "params": ["num_layers", "d_model", "num_heads", "d_ff"]},
             {"name": "BpeTokenizer", "methods": ["from_file", "from_json", "from_gguf", "encode", "decode", "apply_chat_template"]},
             {"name": "StreamDecoder", "params": ["tokenizer", "skip_special_tokens=True"], "methods": ["push", "flush", "reset"]},
-            {"name": "CausalLM", "tag": [101, 103], "params": ["vocab_size", "d_model", "num_layers", "num_heads", "max_seq_len=2048"], "methods": ["from_pretrained", "from_gguf", "generate", "generate_stream", "save", "load", "weight_bytes", "quant_summary"]},
+            {"name": "TokenDataset", "methods": ["from_bin", "from_jsonl", "from_text", "next_batch", "checkpoint_offset", "seek", "reset", "num_batches"]},
+            {"name": "CausalLM", "tag": [101, 103], "params": ["vocab_size", "d_model", "num_layers", "num_heads", "max_seq_len=2048", "quant=['nf4', 'q4_k', 'q8_0', 'bf16', 'f16', 'f32']"], "methods": ["from_pretrained", "from_gguf", "generate", "generate_stream", "train_steps", "attach_lora", "train_lora_steps", "save_lora", "load_lora", "save_safetensors", "save", "load", "weight_bytes", "quant_summary"]},
             {"name": "LoRALinear", "params": ["base_linear", "rank=4", "alpha=1.0"]},
-            {"name": "LoRAAdapterState", "methods": ["save", "from_dit_bytes"]},
+            {"name": "LoRAAdapterState", "tag": 102, "methods": ["save", "from_dit_bytes"]},
         ],
         "losses_and_optimizers": [
             {"name": "MSELoss", "params": []},
@@ -1552,6 +1754,8 @@ def op_catalog() -> Dict[str, Any]:
             {"name": "SGD", "params": ["params", "lr=0.01", "momentum=0.0", "weight_decay=0.0"]},
             {"name": "Adam", "params": ["params", "lr=0.001", "betas=(0.9, 0.999)", "weight_decay=0.0"]},
             {"name": "AdamW", "params": ["params", "lr=0.001", "betas=(0.9, 0.999)", "weight_decay=0.01"]},
+            {"name": "AdamW8bit", "params": ["params", "lr=0.001", "betas=(0.9, 0.999)", "weight_decay=0.01"], "methods": ["step", "zero_grad", "state_bytes"]},
+            {"name": "Muon", "params": ["params", "lr=0.02", "momentum=0.95", "nesterov=True", "ns_steps=5", "weight_decay=0.01", "adamw_lr=0.001"]},
             {"name": "StepLR", "params": ["optimizer", "step_size", "gamma=0.1"]},
             {"name": "CosineAnnealingLR", "params": ["optimizer", "t_max", "eta_min=0.0"]},
             {"name": "WarmupCosineLR", "params": ["optimizer", "warmup_steps", "total_steps"]},

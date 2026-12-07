@@ -11,12 +11,16 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
     usize_slice_to_i64_pybytes,
 };
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -3172,6 +3176,7 @@ impl MiniBatchKMeans {
 
 /// Zero-copy CPU cluster prediction reading directly from a C-contiguous `PyBuffer<f64>`
 /// into `PyBytes` (`i64` LE), avoiding both the full `Matrix` copy and intermediate `Vec<usize>`.
+#[cfg(feature = "python")]
 fn predict_buffer_zero_copy<'py>(
     py: Python<'py>,
     x: &PyBuffer<f64>,
@@ -3282,12 +3287,14 @@ fn predict_buffer_zero_copy<'py>(
     Ok(Some(bytes))
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "KMeans")]
 #[derive(Clone)]
 pub struct PyKMeans {
     inner: KMeans,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyKMeans, KMeans, {
     #[new]
     #[pyo3(signature = (
@@ -3470,12 +3477,14 @@ crate::pymethods_with_dit!(PyKMeans, KMeans, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "MiniBatchKMeans")]
 #[derive(Clone)]
 pub struct PyMiniBatchKMeans {
     inner: MiniBatchKMeans,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyMiniBatchKMeans, MiniBatchKMeans, {
     #[new]
     #[pyo3(signature = (
@@ -3707,6 +3716,7 @@ crate::pymethods_with_dit!(PyMiniBatchKMeans, MiniBatchKMeans, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyKMeans>()?;
     m.add_class::<PyMiniBatchKMeans>()?;

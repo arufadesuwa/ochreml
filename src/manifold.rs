@@ -11,10 +11,15 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{buffer_to_pooled_matrix, matrix_to_pybytes};
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
@@ -557,12 +562,14 @@ impl TSNE {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "TSNE")]
 #[derive(Clone)]
 pub struct PyTSNE {
     inner: TSNE,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyTSNE, TSNE, {
     #[new]
     #[allow(clippy::too_many_arguments)]
@@ -1139,12 +1146,14 @@ impl MDS {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "MDS")]
 #[derive(Clone)]
 pub struct PyMDS {
     inner: MDS,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(PyMDS, MDS, {
     #[new]
     #[allow(clippy::too_many_arguments)]
@@ -1262,6 +1271,7 @@ pymethods_with_dit!(PyMDS, MDS, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTSNE>()?;
     m.add_class::<PyMDS>()?;

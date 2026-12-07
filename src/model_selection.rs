@@ -2,8 +2,11 @@
 // Implements KFold, StratifiedKFold, GroupKFold, TimeSeriesSplit, and train_test_split index generation.
 
 use crate::error::{OchreError, OchreResult};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::usize_slice_to_i64_pybytes;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
 
@@ -449,6 +452,7 @@ pub fn compute_train_test_split_indices(
     }
 }
 
+#[cfg(feature = "python")]
 fn folds_to_py<'py>(
     py: Python<'py>,
     folds: Vec<(Vec<usize>, Vec<usize>)>,
@@ -462,6 +466,7 @@ fn folds_to_py<'py>(
     Ok(out)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (n_samples, n_splits = 5, shuffle = false, random_state = None))]
 pub fn kfold_split<'py>(
@@ -475,6 +480,7 @@ pub fn kfold_split<'py>(
     folds_to_py(py, folds)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (y, n_splits = 5, shuffle = false, random_state = None))]
 pub fn stratified_kfold_split<'py>(
@@ -488,6 +494,7 @@ pub fn stratified_kfold_split<'py>(
     folds_to_py(py, folds)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (groups, n_splits = 5))]
 pub fn group_kfold_split<'py>(
@@ -499,6 +506,7 @@ pub fn group_kfold_split<'py>(
     folds_to_py(py, folds)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (n_samples, n_splits = 5, max_train_size = None, test_size = None, gap = 0))]
 pub fn time_series_split<'py>(
@@ -513,6 +521,7 @@ pub fn time_series_split<'py>(
     folds_to_py(py, folds)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (n_samples, n_test, n_train, shuffle = true, random_state = None, stratify = None))]
 pub fn train_test_split_indices<'py>(
@@ -537,6 +546,7 @@ pub fn train_test_split_indices<'py>(
     Ok((tr_b, te_b))
 }
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(kfold_split, m)?)?;
     m.add_function(wrap_pyfunction!(stratified_kfold_split, m)?)?;

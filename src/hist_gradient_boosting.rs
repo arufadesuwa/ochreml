@@ -10,6 +10,7 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::{Matrix, r2_score};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
@@ -19,9 +20,13 @@ use crate::primitives::histogram::{
     find_best_unit_histogram_split, subtract_gh_hist_inplace, subtract_unit_hist_inplace,
 };
 use crate::primitives::{BinnedMatrix, HistogramSplit};
+#[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -1916,12 +1921,14 @@ impl HistGradientBoostingClassifier {
 // PYO3 WRAPPERS
 // =========================================================================
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "HistGradientBoostingRegressor")]
 #[derive(Clone)]
 pub struct PyHistGradientBoostingRegressor {
     inner: HistGradientBoostingRegressor,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(
     PyHistGradientBoostingRegressor,
     HistGradientBoostingRegressor,
@@ -2063,12 +2070,14 @@ pymethods_with_dit!(
     }
 );
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "HistGradientBoostingClassifier")]
 #[derive(Clone)]
 pub struct PyHistGradientBoostingClassifier {
     inner: HistGradientBoostingClassifier,
 }
 
+#[cfg(feature = "python")]
 pymethods_with_dit!(
     PyHistGradientBoostingClassifier,
     HistGradientBoostingClassifier,
@@ -2227,6 +2236,7 @@ pymethods_with_dit!(
     }
 );
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHistGradientBoostingClassifier>()?;
     m.add_class::<PyHistGradientBoostingRegressor>()?;

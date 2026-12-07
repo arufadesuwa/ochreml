@@ -1,0 +1,241 @@
+---
+title: Large-Scale LLM Fine-Tuning & QLoRA
+description: Fine-tune CausalLM checkpoints with NF4 QLoRA, activation checkpointing, ChunkedLinearCrossEntropy, AdamW8bit, Muon, DynamicLossScaler, TokenDataset, dynamic libnccl.so.2 DDP, ochreml finetune CLI, and ochreml_llm_finetune MCP.
+---
+
+`ochreml.nn` brings memory-efficient **QLoRA fine-tuning** and **from-scratch LLM training** directly to Rust and Python — combining **NF4 4-bit quantized base weights**, **activation checkpointing**, **chunked linear cross-entropy**, **8-bit blockwise AdamW** (`AdamW8bit`), **Muon** orthogonalized momentum, **streaming `TokenDataset` pipelines**, and **dynamic `libnccl.so.2` Multi-GPU DDP** with zero PyTorch or `bitsandbytes` dependencies `(＾▽＾)`.
+
+---
+
+## Memory-Saving Architecture Overview
+
+| Technique | Module / Flag | Memory & Compute Impact |
+| :--- | :--- | :--- |
+| **NF4 QLoRA** | `quant="nf4"` + `attach_lora(...)` | Compresses frozen base weights to 4-bit NormalFloat (block size `64`, `f16` absmax scales); trains only low-rank `lora_a` / `lora_b` adapters. |
+| **Activation Checkpointing** | `checkpoint=True` | Discards intermediate transformer layer activations during forward and recomputes per block in backward, cutting activation RAM/VRAM across long sequences. |
+| **Chunked Linear Cross-Entropy** | `chunk_tokens=64` / `ChunkedLinearCrossEntropy` | Streams `hidden @ lm_head^T` and cross-entropy in token chunks instead of materializing a full `[B * T, vocab_size]` logits matrix. |
+| **8-bit Blockwise Optimizer** | `nn.AdamW8bit` (`optimizer="adamw8bit"`) | Quantizes `m` and `sqrt(v)` optimizer states into 8-bit blocks (block size `256`), shrinking optimizer memory ~4x vs `f32`. |
+| **Muon Optimizer** | `nn.Muon` (`optimizer="muon"`) | Applies Frobenius normalization + 5-step Newton-Schulz orthogonalization to 2D non-embedding matrices, with AdamW fallback for 1D/embeddings. |
+| **Dynamic Loss Scaling** | `use_loss_scaler=True` / `DynamicLossScaler` | Prevents `fp16` gradient underflow with automatic backoff on overflow (`init_scale=65536.0`). |
+
+---
+
+## Step 1: Stream Tokenized Data with `TokenDataset`
+
+`nn.TokenDataset` streams training sequences from pre-tokenized binary files (`.bin`), JSONL (`text` or chat `messages`), or raw `.txt` files using byte-offset indexing — keeping host RAM flat even on large corpora `(o´∀｀o)`.
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+# 1. Pre-tokenized binary dataset ("u16" or "u32")
+bin_ds = nn.TokenDataset.from_bin(
+    "train_tokens.bin",
+    dtype="u16",
+    seq_len=512,
+    batch_size=4,
+    shuffle=True,
+    seed=42,
+)
+
+# 2. Streaming JSONL (reads "text" field, or formats chat "messages" automatically)
+tok = nn.BpeTokenizer.from_file("tokenizer.json")
+jsonl_ds = nn.TokenDataset.from_jsonl(
+    "chat_sft.jsonl",
+    tok,
+    seq_len=256,
+    batch_size=2,
+    text_field=None,   # None auto-detects "text" or applies chat template to "messages"
+    shuffle=True,
+    seed=42,
+)
+
+# 3. Raw newline-delimited text file
+txt_ds = nn.TokenDataset.from_text(
+    "corpus.txt",
+    tok,
+    seq_len=256,
+    batch_size=2,
+    shuffle=True,
+    seed=42,
+)
+
+print(f"Samples: {len(jsonl_ds)}, Batches: {jsonl_ds.num_batches()}")
+
+batch = jsonl_ds.next_batch()  # dict with "input_ids", "targets", "batch", "seq_len"
+if batch is not None:
+    step_idx = jsonl_ds.checkpoint_offset()
+    # Resume cleanly from a saved step offset later:
+    jsonl_ds.seek(step_idx)
+```
+</PythonOnly>
+
+### `TokenDataset` API Summary
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `from_bin` | `(path, dtype="u16", seq_len=512, batch_size=4, shuffle=True, seed=42)` | Streams `(seq_len + 1)` windows from `"u16"` or `"u32"` flat token files without loading the whole file into RAM. |
+| `from_jsonl` | `(path, tokenizer, seq_len=512, batch_size=4, text_field=None, shuffle=True, seed=42)` | Indexes line byte offsets once and tokenizes batches on the fly in parallel (`text` field or chat `messages`). |
+| `from_text` | `(path, tokenizer, seq_len=512, batch_size=4, shuffle=True, seed=42)` | Indexes line byte offsets for plain `.txt` corpora and tokenizes batches on demand. |
+| `next_batch` | `() -> Optional[dict]` | Returns the next batch dict (`input_ids`, `targets`, `batch`, `seq_len`) or `None` at epoch end. |
+| `checkpoint_offset` / `seek` / `reset` | `() -> int` / `(step: int)` / `()` | Inspects current batch cursor, resumes at a deterministic step offset, or resets to step `0`. |
+| `len(ds)` / `num_batches` | `__len__() -> int` / `() -> int` | Returns total indexed windows/lines and total batches per epoch. |
+
+---
+
+## Step 2: Load a Pretrained Base Model in NF4 & Attach QLoRA
+
+Load a Hugging Face `.safetensors` checkpoint with `quant="nf4"` and attach low-rank LoRA adapters across attention and MLP projections:
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+# Load base model with 4-bit NormalFloat (NF4) quantization
+lm = nn.CausalLM.from_pretrained(
+    "HuggingFaceTB/SmolLM2-135M-Instruct",
+    device="auto",
+    dtype="bf16",
+    quant="nf4",
+    max_seq_len=512,
+)
+
+# Attach LoRA adapters to attention + SwiGLU MLP projections (base weights stay frozen)
+lm.attach_lora(
+    rank=8,
+    alpha=16.0,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    seed=42,
+)
+print(f"has_lora={lm.has_lora}, trainable LoRA params={lm.lora_num_parameters:,}")
+```
+</PythonOnly>
+
+<Callout type="info">
+NF4 packs 4-bit NormalFloat weights with `block_size=64` and `f16` absmax scales. Any linear projection whose column count is not divisible by `64` automatically falls back to `q8_0` or `f16` without errors.
+</Callout>
+
+---
+
+## Step 3: Train with Checkpointing, Chunked Loss & `AdamW8bit`
+
+Run zero-GIL QLoRA fine-tuning in Rust with activation checkpointing (`checkpoint=True`), gradient accumulation (`grad_accum_steps`), warmup-cosine LR scheduling, chunked linear cross-entropy (`chunk_tokens=64`), and `AdamW8bit`:
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+tok = lm.tokenizer
+dataset = nn.TokenDataset.from_jsonl("train.jsonl", tok, seq_len=256, batch_size=1, seed=42)
+
+all_losses = []
+while (batch := dataset.next_batch()) is not None:
+    losses = lm.train_lora_steps(
+        batch["input_ids"],
+        batch["targets"],
+        batch=batch["batch"],
+        seq_len=batch["seq_len"],
+        steps=1,
+        lr=2e-4,
+        min_lr=2e-5,
+        warmup_steps=10,
+        weight_decay=0.01,
+        grad_clip=1.0,
+        checkpoint=True,
+        grad_accum_steps=4,
+        chunk_tokens=64,
+        optimizer="adamw8bit",
+        use_loss_scaler=False,
+    )
+    all_losses.extend(losses)
+
+# Save compact TAG 102 LoRA adapter (.dit) or export SafeTensors
+lm.save_lora("smollm2-lora.dit")
+lm.save_safetensors("smollm2-lora.safetensors", lora_only=True)
+```
+</PythonOnly>
+
+For full-parameter pretraining or custom loops in Rust or Python, `CausalLM.train_steps(...)` exposes the same `checkpoint`, `grad_accum_steps`, `warmup_steps`, `min_lr`, `chunk_tokens`, and `use_loss_scaler` flags, while `nn.AdamW8bit`, `nn.Muon`, `DynamicLossScaler`, and `ChunkedLinearCrossEntropy` can be composed directly.
+
+<RustOnly>
+```rust
+use _ochreml::nn::losses::ChunkedLinearCrossEntropy;
+use _ochreml::nn::optim::{AdamW8bit, DynamicLossScaler, Muon};
+
+fn inspect_training_primitives() -> Result<(), Box<dyn std::error::Error>> {
+    let opt_8bit = AdamW8bit::new(2e-4, 0.9, 0.999, 1e-8, 0.01)?;
+    let _muon = Muon::new(0.02, 0.95, true, 5, 0.01, 1e-3, 0.9, 0.999, 1e-8)?;
+    let _scaler = DynamicLossScaler::new(65536.0, 2.0, 0.5, 2000)?;
+    let _loss_fn = ChunkedLinearCrossEntropy::new(64, 0.0, None)?;
+    println!("8-bit optimizer initialized, state_bytes={}", opt_8bit.state_bytes());
+    Ok(())
+}
+```
+</RustOnly>
+
+---
+
+## Multi-GPU DDP via Dynamic `libnccl.so.2`
+
+OchreML loads `libnccl.so.2` (with fallback `libnccl.so`) dynamically at runtime via `libloading` — keeping Python wheels free of bundled NCCL binaries. When training on `cuda:all` with `2` or more GPUs:
+
+- **NCCL path**: Executes `ncclAllReduce`, `ncclReduceScatter`, and `ncclAllGather` across device ranks via RAII communicator management (`NcclCommGroup`).
+- **Graceful fallback**: When `libnccl.so.2` is absent (or on single-GPU / CPU hosts), `all_reduce_grad_vecs` falls back cleanly to parallel CPU thread-reduction (`CpuThreadReduce`) with identical numerical results.
+- **Capability probing**: `ochreml info`, `ochreml doctor`, and `ochreml_device_info` report `nccl_available` alongside `cuda`, `wgpu`, and `tpu`.
+
+---
+
+## CLI (`ochreml finetune`) & MCP (`ochreml_llm_finetune`)
+
+Launch QLoRA fine-tuning directly from your terminal or an AI agent with zero Python scripts `(*≧ω≦*)`:
+
+```bash
+# Fine-tune with NF4 QLoRA, activation checkpointing, and AdamW8bit
+ochreml finetune HuggingFaceTB/SmolLM2-135M-Instruct \
+  --data train.jsonl \
+  --out adapter.dit \
+  --quant nf4 \
+  --dtype bf16 \
+  --lora-rank 8 \
+  --lora-alpha 16.0 \
+  --optimizer adamw8bit \
+  --lr 2e-4 \
+  --checkpoint \
+  --grad-accum 4 \
+  --seq-len 256 \
+  --batch-size 1 \
+  --steps 50 \
+  --device auto
+
+# Chat immediately using the base model + trained TAG 102 LoRA adapter
+ochreml chat HuggingFaceTB/SmolLM2-135M-Instruct --lora adapter.dit
+```
+
+Inside `ochreml mcp`, the **`ochreml_llm_finetune`** tool exposes the same QLoRA pipeline over JSON-RPC 2.0 with strict `--root` path containment, mandatory `.dit` output validation, and zero stdout pollution.
+
+---
+
+## Next Steps
+
+<Cards>
+  <Card
+    title="CausalLM Reference"
+    description="Full API for train_steps, attach_lora, train_lora_steps, save_lora, load_lora, and save_safetensors."
+    href="/docs/nn/transformer/causal-lm"
+  />
+  <Card
+    title="LoRALinear & TAG 102"
+    description="Layer-level LoRA adapters, weight merging, and canonical TAG 102 adapter keys for CausalLM."
+    href="/docs/nn/transformer/lora"
+  />
+  <Card
+    title="Optimizers & DynamicLossScaler"
+    description="Detailed signatures for AdamW8bit, Muon, AdamW, SGD, and DynamicLossScaler."
+    href="/docs/nn/training/optimizers"
+  />
+  <Card
+    title="ochreml CLI & MCP"
+    description="Terminal commands including ochreml finetune, ochreml chat --lora, and MCP tools."
+    href="/docs/cli"
+  />
+</Cards>

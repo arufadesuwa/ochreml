@@ -166,6 +166,9 @@ Run streaming terminal chat directly against a `.dit` (`CausalLM` Tag 101 / Tag 
 ochreml chat models/qwen3-0.6b-q4_k_m.gguf
 ochreml chat HuggingFaceTB/SmolLM2-135M-Instruct
 
+# Apply a trained TAG 102 LoRA adapter on top of the base model
+ochreml chat HuggingFaceTB/SmolLM2-135M-Instruct --lora adapter.dit
+
 # Single-shot non-interactive prompt
 ochreml chat models/smollm2.dit --prompt "Explain GQA in two sentences."
 ```
@@ -202,3 +205,51 @@ curl -N -X POST http://127.0.0.1:8000/v1/chat/completions \
     "stream": true
   }'
 ```
+
+## 10. QLoRA LLM Fine-Tuning (`ochreml finetune` & `ochreml_llm_finetune`)
+
+Fine-tune Hugging Face `.safetensors` or `.dit` `CausalLM` models directly from JSONL, `.txt`, or pre-tokenized `.bin` datasets using NF4 QLoRA, activation checkpointing, chunked linear cross-entropy, and `AdamW8bit` or `Muon` `(＾▽＾)`:
+
+```bash
+ochreml finetune HuggingFaceTB/SmolLM2-135M-Instruct \
+  --data train.jsonl \
+  --out adapter.dit \
+  --quant nf4 \
+  --dtype bf16 \
+  --lora-rank 8 \
+  --lora-alpha 16.0 \
+  --target-modules q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj \
+  --optimizer adamw8bit \
+  --lr 2e-4 \
+  --warmup-steps 10 \
+  --checkpoint \
+  --grad-accum 4 \
+  --seq-len 256 \
+  --batch-size 1 \
+  --steps 50 \
+  --device auto \
+  --save-safetensors adapter.safetensors
+```
+
+### Key `ochreml finetune` Flags
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--data` | required | Path to training corpus (`.jsonl`, `.txt`, or pre-tokenized `.bin`). |
+| `--out` | required | Output **Tag 102** LoRA adapter `.dit` path. |
+| `--lora-rank` / `--lora-alpha` | `8` / `16.0` | LoRA rank and scaling factor `alpha`. |
+| `--target-modules` | `q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj` | Comma-separated target linear projection names. |
+| `--quant` / `--dtype` | `nf4` / `bf16` | Base quantization (`nf4`, `q8_0`, `q4_0`, `none`) and base compute dtype (`bf16`, `f16`, `f32`). |
+| `--optimizer` | `adamw8bit` | LoRA optimizer (`adamw8bit`, `adamw`, or `muon`). |
+| `--lr` / `--min-lr` / `--warmup-steps` | `2e-4` / `None` / `0` | Peak learning rate, cosine decay floor, and linear warmup steps. |
+| `--checkpoint` / `--no-checkpoint` | `--checkpoint` | Enable or disable per-block activation checkpointing during backward. |
+| `--grad-accum` | `1` | Gradient accumulation micro-steps per optimizer update. |
+| `--seq-len` / `--batch-size` / `--steps` | `256` / `1` / `50` | Sequence window length, micro-batch size, and total training steps. |
+| `--tokenizer` | `None` | Optional path to `tokenizer.json` (auto-detected from model directory by default). |
+| `--device` | `auto` | Target execution device (`auto`, `cpu`, `cuda:0`, `cuda:all`, `wgpu`, `tpu`). |
+| `--save-safetensors` | `None` | Optional path to also export LoRA adapter weights as `.safetensors`. |
+| `--json` | `false` | Emit structured JSON training summary (loss curve, step telemetry, output path). |
+
+### MCP Tool: `ochreml_llm_finetune`
+
+When running `ochreml mcp`, AI agents can invoke `ochreml_llm_finetune` over JSON-RPC 2.0 (`stdio`). All input/output paths are strictly contained under `--root` (`OCHREML_MCP_ROOT`), `out_path` must end with `.dit`, and `stdout` remains strictly reserved for JSON-RPC frames.

@@ -12,11 +12,15 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes, usize_slice_to_i64_pybytes,
 };
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -2611,12 +2615,14 @@ impl GaussianMixture {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "GaussianMixture")]
 #[derive(Clone)]
 pub struct PyGaussianMixture {
     inner: GaussianMixture,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyGaussianMixture, GaussianMixture, {
     #[new]
     #[pyo3(signature = (
@@ -2829,6 +2835,7 @@ crate::pymethods_with_dit!(PyGaussianMixture, GaussianMixture, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGaussianMixture>()?;
     Ok(())

@@ -12,6 +12,7 @@ use crate::nn::cnn::{
     AvgPool2d, BatchNorm2d, Conv2d, DepthwiseConv2d, Flatten, GlobalAvgPool2d, MaxPool2d,
     ResidualBlock,
 };
+use crate::nn::dataset::{TokenBinDType, TokenDataset};
 use crate::nn::dtype::DType;
 use crate::nn::gguf::{GgufFile, load_causal_lm_from_gguf};
 use crate::nn::layers::{Dropout, Embedding, Linear};
@@ -19,8 +20,10 @@ use crate::nn::lora::{LoRAAdapterState, LoRALinear};
 use crate::nn::losses::{CrossEntropyLoss, MSELoss, Reduction};
 use crate::nn::norm::{LayerNorm, RMSNorm};
 use crate::nn::optim::{
-    Adam, AdamW, CosineAnnealingLR, SGD, StepLR, WarmupCosineLR, clip_grad_store_norm_,
+    Adam, AdamW, AdamW8bit, CosineAnnealingLR, Muon, SGD, StepLR, WarmupCosineLR,
+    clip_grad_store_norm_,
 };
+use crate::nn::qlora_train::{LoRAOptimizerKind, LoRATrainOptions};
 use crate::nn::quant::QuantType;
 use crate::nn::rnn::{GRU, LSTM, RNN, RnnNonlinearity};
 use crate::nn::safetensors::load_causal_lm_from_safetensors;
@@ -28,8 +31,8 @@ use crate::nn::sequential::{LossKind, OptimKind, Sequential, SequentialLayer};
 use crate::nn::tensor::Tensor;
 use crate::nn::tokenizer::{BpeTokenizer, StreamDecoder};
 use crate::nn::transformer::{
-    CausalLM, CausalLMConfig, DecodeSession, FeedForward, SwiGLU, TransformerDecoder,
-    TransformerDecoderLayer, TransformerEncoder, TransformerEncoderLayer,
+    CausalLM, CausalLMConfig, DecodeSession, FeedForward, SwiGLU, TrainStepsOptions,
+    TransformerDecoder, TransformerDecoderLayer, TransformerEncoder, TransformerEncoderLayer,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
@@ -130,6 +133,27 @@ fn parse_nonlinearity(s: &str) -> OchreResult<RnnNonlinearity> {
         "relu" => Ok(RnnNonlinearity::Relu),
         other => Err(OchreError::InvalidParameter(format!(
             "Unsupported RNN nonlinearity '{other}'. Expected 'tanh' or 'relu' ( >_< )"
+        ))),
+    }
+}
+
+fn parse_token_bin_dtype(s: &str) -> OchreResult<TokenBinDType> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "u16" | "uint16" => Ok(TokenBinDType::U16),
+        "u32" | "uint32" => Ok(TokenBinDType::U32),
+        other => Err(OchreError::InvalidParameter(format!(
+            "Unsupported binary token dtype '{other}'. Expected 'u16' or 'u32' ( >_< )"
+        ))),
+    }
+}
+
+fn parse_lora_optimizer(s: &str) -> OchreResult<LoRAOptimizerKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "adamw8bit" | "adamw_8bit" | "8bit" => Ok(LoRAOptimizerKind::AdamW8bit),
+        "adamw" => Ok(LoRAOptimizerKind::AdamW),
+        "muon" => Ok(LoRAOptimizerKind::Muon),
+        other => Err(OchreError::InvalidParameter(format!(
+            "Unsupported LoRA optimizer '{other}'. Expected 'adamw8bit', 'adamw', or 'muon' ( >_< )"
         ))),
     }
 }
@@ -3234,6 +3258,109 @@ impl PyDecodeSession {
     }
 }
 
+type PyTokenBatchTuple = (Vec<usize>, Vec<usize>, usize, usize);
+
+/// Streaming token dataset loader for `.bin` (`u16`/`u32`), `.jsonl`, and `.txt` corpora (＾▽＾).
+#[pyclass(
+    name = "TokenDataset",
+    module = "ochreml._ochreml.nn",
+    skip_from_py_object
+)]
+pub struct PyTokenDataset {
+    inner: TokenDataset,
+}
+
+#[pymethods]
+impl PyTokenDataset {
+    #[staticmethod]
+    #[pyo3(signature = (path, dtype = "u16".to_string(), seq_len = 512, batch_size = 4, shuffle = true, seed = 42))]
+    pub fn from_bin(
+        path: &str,
+        dtype: String,
+        seq_len: usize,
+        batch_size: usize,
+        shuffle: bool,
+        seed: u64,
+    ) -> PyResult<Self> {
+        let dt = parse_token_bin_dtype(&dtype)?;
+        Ok(Self {
+            inner: TokenDataset::from_bin(Path::new(path), dt, seq_len, batch_size, shuffle, seed)?,
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (path, tokenizer, seq_len = 512, batch_size = 4, text_field = None, shuffle = true, seed = 42))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_jsonl(
+        py: Python<'_>,
+        path: &str,
+        tokenizer: &PyBpeTokenizer,
+        seq_len: usize,
+        batch_size: usize,
+        text_field: Option<String>,
+        shuffle: bool,
+        seed: u64,
+    ) -> PyResult<Self> {
+        let tok = tokenizer.inner.clone();
+        let ds = py.detach(|| {
+            TokenDataset::from_jsonl(
+                Path::new(path),
+                tok,
+                seq_len,
+                batch_size,
+                text_field.as_deref(),
+                shuffle,
+                seed,
+            )
+        })?;
+        Ok(Self { inner: ds })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (path, tokenizer, seq_len = 512, batch_size = 4, shuffle = true, seed = 42))]
+    pub fn from_text(
+        py: Python<'_>,
+        path: &str,
+        tokenizer: &PyBpeTokenizer,
+        seq_len: usize,
+        batch_size: usize,
+        shuffle: bool,
+        seed: u64,
+    ) -> PyResult<Self> {
+        let tok = tokenizer.inner.clone();
+        let ds = py.detach(|| {
+            TokenDataset::from_text(Path::new(path), tok, seq_len, batch_size, shuffle, seed)
+        })?;
+        Ok(Self { inner: ds })
+    }
+
+    pub fn next_batch(&mut self, py: Python<'_>) -> PyResult<Option<PyTokenBatchTuple>> {
+        let inner = &mut self.inner;
+        let maybe = py.detach(|| inner.next_batch())?;
+        Ok(maybe.map(|b| (b.input_ids, b.targets, b.batch, b.seq_len)))
+    }
+
+    pub fn checkpoint_offset(&self) -> usize {
+        self.inner.checkpoint_offset()
+    }
+
+    pub fn seek(&mut self, step: usize) {
+        self.inner.seek(step);
+    }
+
+    pub fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    pub fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn num_batches(&self) -> usize {
+        self.inner.num_batches()
+    }
+}
+
 #[pyclass(name = "CausalLM", module = "ochreml._ochreml.nn", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyCausalLM {
@@ -3370,7 +3497,7 @@ impl PyCausalLM {
         Ok(PyTensor::from_tensor(out))
     }
 
-    #[pyo3(signature = (input_ids, targets, batch = None, seq_len = None, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None))]
+    #[pyo3(signature = (input_ids, targets, batch = None, seq_len = None, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn train_steps(
         &self,
@@ -3383,17 +3510,148 @@ impl PyCausalLM {
         lr: f32,
         weight_decay: f32,
         grad_clip: Option<f32>,
+        checkpoint: bool,
+        grad_accum_steps: usize,
+        warmup_steps: usize,
+        min_lr: Option<f32>,
+        chunk_tokens: usize,
+        use_loss_scaler: bool,
     ) -> PyResult<Vec<f32>> {
         let (ids, b, s) = ingest_token_ids_with_shape(py, input_ids, batch, seq_len)?;
         let tgt = ingest_usize_vec(py, targets)?;
+        let opts = TrainStepsOptions {
+            steps,
+            lr,
+            min_lr,
+            warmup_steps,
+            weight_decay,
+            grad_clip,
+            checkpoint,
+            grad_accum_steps,
+            chunk_tokens,
+            use_loss_scaler,
+        };
         let inner = &self.inner;
         let losses = py.detach(|| -> OchreResult<Vec<f32>> {
             let mut guard = inner
                 .write()
                 .map_err(|_| OchreError::General("CausalLM lock poisoned ( >_< )".into()))?;
-            guard.train_steps(&ids, &tgt, b, s, steps, lr, weight_decay, grad_clip)
+            guard.train_steps_with_options(&ids, &tgt, b, s, &opts)
         })?;
         Ok(losses)
+    }
+
+    #[pyo3(signature = (rank = 8, alpha = 16.0, target_modules = None, seed = 42))]
+    pub fn attach_lora(
+        &self,
+        rank: usize,
+        alpha: f32,
+        target_modules: Option<Vec<String>>,
+        seed: u64,
+    ) -> PyResult<()> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| PyValueError::new_err("CausalLM lock poisoned ( >_< )"))?;
+        guard.attach_lora(rank, alpha, target_modules.as_deref(), seed)?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (input_ids, targets, batch = None, seq_len = None, steps = 1, lr = 2e-4, min_lr = None, warmup_steps = 0, weight_decay = 0.01, grad_clip = Some(1.0), checkpoint = true, grad_accum_steps = 1, chunk_tokens = 64, optimizer = "adamw8bit".to_string(), use_loss_scaler = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_lora_steps(
+        &self,
+        py: Python<'_>,
+        input_ids: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        batch: Option<usize>,
+        seq_len: Option<usize>,
+        steps: usize,
+        lr: f32,
+        min_lr: Option<f32>,
+        warmup_steps: usize,
+        weight_decay: f32,
+        grad_clip: Option<f32>,
+        checkpoint: bool,
+        grad_accum_steps: usize,
+        chunk_tokens: usize,
+        optimizer: String,
+        use_loss_scaler: bool,
+    ) -> PyResult<Vec<f32>> {
+        let (ids, b, s) = ingest_token_ids_with_shape(py, input_ids, batch, seq_len)?;
+        let tgt = ingest_usize_vec(py, targets)?;
+        let opt_kind = parse_lora_optimizer(&optimizer)?;
+        let opts = LoRATrainOptions {
+            steps,
+            lr,
+            min_lr,
+            warmup_steps,
+            weight_decay,
+            grad_clip,
+            checkpoint,
+            grad_accum_steps,
+            chunk_tokens,
+            optimizer: opt_kind,
+            use_loss_scaler,
+        };
+        let inner = &self.inner;
+        let losses = py.detach(|| -> OchreResult<Vec<f32>> {
+            let mut guard = inner
+                .write()
+                .map_err(|_| OchreError::General("CausalLM lock poisoned ( >_< )".into()))?;
+            guard.train_lora_steps(&ids, &tgt, b, s, &opts)
+        })?;
+        Ok(losses)
+    }
+
+    pub fn save_lora(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        validate_dit_path(path)?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| PyValueError::new_err("CausalLM lock poisoned ( >_< )"))?;
+        py.detach(|| guard.save_lora(path))?;
+        Ok(())
+    }
+
+    pub fn load_lora(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        validate_dit_path(path)?;
+        let inner = &self.inner;
+        py.detach(|| -> OchreResult<()> {
+            let mut guard = inner
+                .write()
+                .map_err(|_| OchreError::General("CausalLM lock poisoned ( >_< )".into()))?;
+            guard.load_lora(path)
+        })?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (path, lora_only = false))]
+    pub fn save_safetensors(&self, py: Python<'_>, path: &str, lora_only: bool) -> PyResult<()> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| PyValueError::new_err("CausalLM lock poisoned ( >_< )"))?;
+        py.detach(|| guard.export_safetensors(path, lora_only))?;
+        Ok(())
+    }
+
+    #[getter]
+    pub fn has_lora(&self) -> PyResult<bool> {
+        Ok(self
+            .inner
+            .read()
+            .map_err(|_| PyValueError::new_err("CausalLM lock poisoned ( >_< )"))?
+            .has_lora())
+    }
+
+    #[getter]
+    pub fn lora_num_parameters(&self) -> PyResult<usize> {
+        Ok(self
+            .inner
+            .read()
+            .map_err(|_| PyValueError::new_err("CausalLM lock poisoned ( >_< )"))?
+            .lora_num_parameters())
     }
 
     #[pyo3(signature = (prompt_ids, max_new_tokens = 32, temperature = 1.0, top_k = 0, top_p = 1.0, stop_token_ids = None, kv_dtype = None, seed = 42))]
@@ -4097,6 +4355,115 @@ impl PyAdamW {
     }
 }
 
+#[pyclass(
+    name = "AdamW8bit",
+    module = "ochreml._ochreml.nn",
+    skip_from_py_object
+)]
+#[derive(Clone)]
+pub struct PyAdamW8bit {
+    inner: AdamW8bit,
+}
+
+#[pymethods]
+impl PyAdamW8bit {
+    #[new]
+    #[pyo3(signature = (lr = 1e-3, beta1 = 0.9, beta2 = 0.999, eps = 1e-8, weight_decay = 0.01))]
+    pub fn new(lr: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32) -> PyResult<Self> {
+        Ok(Self {
+            inner: AdamW8bit::new(lr, beta1, beta2, eps, weight_decay)?,
+        })
+    }
+
+    #[pyo3(signature = (params, grads = None))]
+    pub fn step(
+        &mut self,
+        params: Vec<PyRef<'_, PyTensor>>,
+        grads: Option<&PyGradStore>,
+    ) -> PyResult<()> {
+        optimizer_step_params(&params, grads, |p, g| self.inner.step(p, g))
+    }
+
+    pub fn zero_grad(&self, params: Vec<PyRef<'_, PyTensor>>) -> PyResult<()> {
+        zero_grad_params(&params)
+    }
+
+    pub fn state_bytes(&self) -> usize {
+        self.inner.state_bytes()
+    }
+
+    #[getter]
+    pub fn lr(&self) -> f32 {
+        self.inner.lr
+    }
+
+    #[setter]
+    pub fn set_lr(&mut self, lr: f32) {
+        self.inner.lr = lr;
+    }
+}
+
+#[pyclass(name = "Muon", module = "ochreml._ochreml.nn", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyMuon {
+    inner: Muon,
+}
+
+#[pymethods]
+impl PyMuon {
+    #[new]
+    #[pyo3(signature = (lr = 0.02, momentum = 0.95, nesterov = true, ns_steps = 5, weight_decay = 0.01, adamw_lr = 1e-3, beta1 = 0.9, beta2 = 0.999, eps = 1e-8))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        lr: f32,
+        momentum: f32,
+        nesterov: bool,
+        ns_steps: usize,
+        weight_decay: f32,
+        adamw_lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: Muon::new(
+                lr,
+                momentum,
+                nesterov,
+                ns_steps,
+                weight_decay,
+                adamw_lr,
+                beta1,
+                beta2,
+                eps,
+            )?,
+        })
+    }
+
+    #[pyo3(signature = (params, grads = None))]
+    pub fn step(
+        &mut self,
+        params: Vec<PyRef<'_, PyTensor>>,
+        grads: Option<&PyGradStore>,
+    ) -> PyResult<()> {
+        optimizer_step_params(&params, grads, |p, g| self.inner.step(p, g))
+    }
+
+    pub fn zero_grad(&self, params: Vec<PyRef<'_, PyTensor>>) -> PyResult<()> {
+        zero_grad_params(&params)
+    }
+
+    #[getter]
+    pub fn lr(&self) -> f32 {
+        self.inner.lr
+    }
+
+    #[setter]
+    pub fn set_lr(&mut self, lr: f32) {
+        self.inner.lr = lr;
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (params, max_norm, grads = None))]
 pub fn clip_grad_norm_(
@@ -4230,6 +4597,7 @@ pub fn register_nn_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBpeTokenizer>()?;
     m.add_class::<PyStreamDecoder>()?;
     m.add_class::<PyDecodeSession>()?;
+    m.add_class::<PyTokenDataset>()?;
     m.add_class::<PyCausalLM>()?;
     m.add_class::<PyLoRALinear>()?;
     m.add_class::<PyLoRAAdapterState>()?;
@@ -4248,6 +4616,8 @@ pub fn register_nn_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySGD>()?;
     m.add_class::<PyAdam>()?;
     m.add_class::<PyAdamW>()?;
+    m.add_class::<PyAdamW8bit>()?;
+    m.add_class::<PyMuon>()?;
     m.add_class::<PyStepLR>()?;
     m.add_class::<PyCosineAnnealingLR>()?;
     m.add_class::<PyWarmupCosineLR>()?;

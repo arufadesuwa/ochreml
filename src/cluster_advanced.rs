@@ -13,12 +13,16 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::Matrix;
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_pooled_matrix, f64_slice_to_pybytes, i64_slice_to_pybytes, matrix_to_pybytes,
     usize_slice_to_i64_pybytes,
 };
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::cmp::{Ordering, Reverse};
@@ -1768,12 +1772,14 @@ impl LocalOutlierFactor {
 // PyO3 Bindings (*≧ω≦*)
 // ============================================================================
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "DBSCAN")]
 #[derive(Clone)]
 pub struct PyDBSCAN {
     inner: DBSCAN,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyDBSCAN, DBSCAN, {
     #[new]
     #[pyo3(signature = (
@@ -1860,12 +1866,14 @@ crate::pymethods_with_dit!(PyDBSCAN, DBSCAN, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "OPTICS")]
 #[derive(Clone)]
 pub struct PyOPTICS {
     inner: OPTICS,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyOPTICS, OPTICS, {
     #[new]
     #[pyo3(signature = (
@@ -1974,12 +1982,14 @@ crate::pymethods_with_dit!(PyOPTICS, OPTICS, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "SpectralClustering")]
 #[derive(Clone)]
 pub struct PySpectralClustering {
     inner: SpectralClustering,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PySpectralClustering, SpectralClustering, {
     #[new]
     #[pyo3(signature = (
@@ -2084,12 +2094,14 @@ crate::pymethods_with_dit!(PySpectralClustering, SpectralClustering, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "AgglomerativeClustering")]
 #[derive(Clone)]
 pub struct PyAgglomerativeClustering {
     inner: AgglomerativeClustering,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyAgglomerativeClustering, AgglomerativeClustering, {
     #[new]
     #[pyo3(signature = (
@@ -2178,12 +2190,14 @@ crate::pymethods_with_dit!(PyAgglomerativeClustering, AgglomerativeClustering, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "LocalOutlierFactor")]
 #[derive(Clone)]
 pub struct PyLocalOutlierFactor {
     inner: LocalOutlierFactor,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyLocalOutlierFactor, LocalOutlierFactor, {
     #[new]
     #[pyo3(signature = (
@@ -2298,6 +2312,7 @@ crate::pymethods_with_dit!(PyLocalOutlierFactor, LocalOutlierFactor, {
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDBSCAN>()?;
     m.add_class::<PyOPTICS>()?;

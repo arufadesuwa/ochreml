@@ -39,6 +39,7 @@ pub struct SystemCapabilities {
     pub gpu_names: Vec<String>,
     pub tpu_detected: bool,
     pub tpu_type: Option<String>,
+    pub nccl_available: bool,
 }
 
 impl SystemCapabilities {
@@ -50,6 +51,7 @@ impl SystemCapabilities {
 
         let (gpu_count, gpu_names) = probe_gpus();
         let (tpu_detected, tpu_type) = probe_tpus();
+        let nccl_available = is_nccl_native_ready();
 
         Self {
             cpu_cores,
@@ -57,6 +59,7 @@ impl SystemCapabilities {
             gpu_names,
             tpu_detected,
             tpu_type,
+            nccl_available,
         }
     }
 }
@@ -67,27 +70,27 @@ fn probe_gpus() -> (usize, Vec<String>) {
 
     // 1. Check NVIDIA driver in /proc/driver/nvidia
     let nvidia_proc = Path::new("/proc/driver/nvidia/gpus");
-    if nvidia_proc.exists() {
-        if let Ok(entries) = fs::read_dir(nvidia_proc) {
-            for entry in entries.flatten() {
-                if let Ok(file_type) = entry.file_type() {
-                    if file_type.is_dir() {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        names.push(format!("NVIDIA GPU ({})", name));
-                    }
-                }
+    if nvidia_proc.exists()
+        && let Ok(entries) = fs::read_dir(nvidia_proc)
+    {
+        for entry in entries.flatten() {
+            if let Ok(file_type) = entry.file_type()
+                && file_type.is_dir()
+            {
+                let name = entry.file_name().to_string_lossy().to_string();
+                names.push(format!("NVIDIA GPU ({})", name));
             }
         }
     }
 
     // 2. Check CUDA environment variables or sysfs DRM
-    if names.is_empty() {
-        if let Ok(val) = env::var("CUDA_VISIBLE_DEVICES") {
-            let count = val.split(',').filter(|s| !s.trim().is_empty()).count();
-            if count > 0 {
-                for i in 0..count {
-                    names.push(format!("CUDA Device {}", i));
-                }
+    if names.is_empty()
+        && let Ok(val) = env::var("CUDA_VISIBLE_DEVICES")
+    {
+        let count = val.split(',').filter(|s| !s.trim().is_empty()).count();
+        if count > 0 {
+            for i in 0..count {
+                names.push(format!("CUDA Device {}", i));
             }
         }
     }
@@ -95,13 +98,13 @@ fn probe_gpus() -> (usize, Vec<String>) {
     // 3. Check Linux DRM PCI devices
     if names.is_empty() {
         let drm_path = Path::new("/sys/class/drm");
-        if drm_path.exists() {
-            if let Ok(entries) = fs::read_dir(drm_path) {
-                for entry in entries.flatten() {
-                    let fname = entry.file_name().to_string_lossy().to_string();
-                    if fname.starts_with("card") && !fname.contains('-') {
-                        names.push(format!("Graphics Accelerator ({})", fname));
-                    }
+        if drm_path.exists()
+            && let Ok(entries) = fs::read_dir(drm_path)
+        {
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with("card") && !fname.contains('-') {
+                    names.push(format!("Graphics Accelerator ({})", fname));
                 }
             }
         }
@@ -153,10 +156,10 @@ fn probe_tpus() -> (bool, Option<String>) {
     }
 
     // Check Google Cloud TPU device filesystem node
-    if Path::new("/dev/accel0").exists() || Path::new("/dev/vfio").exists() {
-        if let Ok(chips) = env::var("TPU_CHIPS_PER_HOST_BOUNDS") {
-            return (true, Some(format!("Google Cloud TPU (Chips: {})", chips)));
-        }
+    if (Path::new("/dev/accel0").exists() || Path::new("/dev/vfio").exists())
+        && let Ok(chips) = env::var("TPU_CHIPS_PER_HOST_BOUNDS")
+    {
+        return (true, Some(format!("Google Cloud TPU (Chips: {})", chips)));
     }
 
     (false, None)
@@ -166,6 +169,17 @@ fn is_cuda_native_ready() -> bool {
     #[cfg(feature = "cuda-dynamic")]
     {
         crate::backends::cuda::is_available()
+    }
+    #[cfg(not(feature = "cuda-dynamic"))]
+    {
+        false
+    }
+}
+
+fn is_nccl_native_ready() -> bool {
+    #[cfg(feature = "cuda-dynamic")]
+    {
+        crate::backends::nccl::is_nccl_available()
     }
     #[cfg(not(feature = "cuda-dynamic"))]
     {
@@ -368,12 +382,27 @@ pub fn get_device_info_map() -> HashMap<String, String> {
     map.insert("default_auto_device".to_string(), auto_dev.to_string());
 
     #[cfg(feature = "cuda-dynamic")]
-    map.insert(
-        "cuda_native_ready".to_string(),
-        crate::backends::cuda::is_available().to_string(),
-    );
+    {
+        map.insert(
+            "cuda_native_ready".to_string(),
+            crate::backends::cuda::is_available().to_string(),
+        );
+        map.insert(
+            "nccl_available".to_string(),
+            caps.nccl_available.to_string(),
+        );
+        map.insert(
+            "nccl_version".to_string(),
+            crate::backends::nccl::nccl_version()
+                .map_or_else(|| "None".to_string(), |v| v.to_string()),
+        );
+    }
     #[cfg(not(feature = "cuda-dynamic"))]
-    map.insert("cuda_native_ready".to_string(), "false".to_string());
+    {
+        map.insert("cuda_native_ready".to_string(), "false".to_string());
+        map.insert("nccl_available".to_string(), "false".to_string());
+        map.insert("nccl_version".to_string(), "None".to_string());
+    }
 
     #[cfg(feature = "wgpu-backend")]
     {
@@ -482,5 +511,6 @@ mod tests {
         let info = get_device_info_map();
         assert!(info.contains_key("cpu_cores"));
         assert!(info.contains_key("default_auto_device"));
+        assert!(info.contains_key("nccl_available"));
     }
 }

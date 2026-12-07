@@ -2,15 +2,15 @@
 // Supports single-file and sharded (.index.json) HuggingFace models (SmolLM2, Qwen2.5, Qwen3,
 // Llama-3, Mistral) with zero-expansion streaming copy and row-chunked quantization.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::device::DeviceType;
 use crate::error::{OchreError, OchreResult};
 use crate::nn::attention::{KVCacheDType, RoPE, RopeScaling};
-use crate::nn::dtype::{DType, bf16_to_f32, f16_to_f32};
+use crate::nn::dtype::{DType, bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 use crate::nn::json_lite::{JsonValue, parse_json};
 use crate::nn::quant::{QuantType, QuantizedMatrix, resolve_tensor_quant};
 use crate::nn::tokenizer::BpeTokenizer;
@@ -40,10 +40,30 @@ impl SafeTensorDType {
     }
 
     #[inline]
-    const fn size_bytes(self) -> usize {
+    pub const fn size_bytes(self) -> usize {
         match self {
             SafeTensorDType::F32 => 4,
             SafeTensorDType::BF16 | SafeTensorDType::F16 => 2,
+        }
+    }
+
+    /// Returns the HuggingFace SafeTensors dtype string (`"F32"`, `"BF16"`, or `"F16"`).
+    #[inline]
+    pub const fn as_hf_str(self) -> &'static str {
+        match self {
+            SafeTensorDType::F32 => "F32",
+            SafeTensorDType::BF16 => "BF16",
+            SafeTensorDType::F16 => "F16",
+        }
+    }
+
+    /// Converts an OchreML [`DType`] to the corresponding [`SafeTensorDType`].
+    #[inline]
+    pub const fn from_dtype(dtype: DType) -> Self {
+        match dtype {
+            DType::F32 => SafeTensorDType::F32,
+            DType::BF16 => SafeTensorDType::BF16,
+            DType::F16 => SafeTensorDType::F16,
         }
     }
 
@@ -930,6 +950,331 @@ pub fn write_safetensors(
     Ok(())
 }
 
+/// Tensor specification passed to [`SafeTensorsStreamWriter`] or [`write_safetensors_streaming`] (＾ω＾).
+#[derive(Clone, Debug)]
+pub struct SafeTensorWriteSpec<'a> {
+    pub name: &'a str,
+    pub dtype: SafeTensorDType,
+    pub shape: &'a [usize],
+}
+
+impl<'a> SafeTensorWriteSpec<'a> {
+    /// Creates a new tensor write descriptor.
+    #[inline]
+    pub const fn new(name: &'a str, dtype: SafeTensorDType, shape: &'a [usize]) -> Self {
+        Self { name, dtype, shape }
+    }
+}
+
+#[derive(Debug)]
+struct TensorWriteSlot {
+    name: String,
+    dtype: SafeTensorDType,
+    shape: Vec<usize>,
+    expected_bytes: usize,
+}
+
+/// Streaming `.safetensors` writer that writes the JSON header first and streams tensor chunks
+/// directly to a buffered `File` without holding an entire model in RAM (*≧ω≦*).
+#[derive(Debug)]
+pub struct SafeTensorsStreamWriter {
+    writer: BufWriter<File>,
+    slots: Vec<TensorWriteSlot>,
+    current_idx: usize,
+    current_written: usize,
+    scratch: Vec<u8>,
+}
+
+impl SafeTensorsStreamWriter {
+    /// Creates `path`, validates `specs`, writes the 8-byte header length + JSON header, and
+    /// prepares to stream tensor payloads in the exact order of `specs` (＾▽＾).
+    pub fn begin(path: &Path, specs: &[SafeTensorWriteSpec<'_>]) -> OchreResult<Self> {
+        let mut seen = HashSet::with_capacity(specs.len());
+        let mut slots = Vec::with_capacity(specs.len());
+        let mut header_entries = Vec::with_capacity(specs.len());
+        let mut offset = 0u64;
+
+        for spec in specs {
+            if !seen.insert(spec.name) {
+                return Err(OchreError::InvalidParameter(format!(
+                    "Duplicate tensor name '{}' in SafeTensorsStreamWriter ( >_< )",
+                    spec.name
+                )));
+            }
+            let elems = spec
+                .shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| {
+                    OchreError::InvalidParameter(format!(
+                        "Tensor '{}' shape overflows element count ( >_< )",
+                        spec.name
+                    ))
+                })?;
+            let expected_bytes = elems.checked_mul(spec.dtype.size_bytes()).ok_or_else(|| {
+                OchreError::InvalidParameter(format!(
+                    "Tensor '{}' byte size overflows usize ( >_< )",
+                    spec.name
+                ))
+            })?;
+            let start = offset;
+            let end = start.checked_add(expected_bytes as u64).ok_or_else(|| {
+                OchreError::InvalidParameter("SafeTensors data offset overflow ( >_< )".to_string())
+            })?;
+            offset = end;
+
+            let shape_json: Vec<String> = spec.shape.iter().map(|d| d.to_string()).collect();
+            header_entries.push(format!(
+                "\"{}\":{{\"dtype\":\"{}\",\"shape\":[{}],\"data_offsets\":[{},{}]}}",
+                escape_json_key(spec.name),
+                spec.dtype.as_hf_str(),
+                shape_json.join(","),
+                start,
+                end
+            ));
+            slots.push(TensorWriteSlot {
+                name: spec.name.to_string(),
+                dtype: spec.dtype,
+                shape: spec.shape.to_vec(),
+                expected_bytes,
+            });
+        }
+
+        let header_json = format!("{{{}}}", header_entries.join(","));
+        let header_bytes = header_json.as_bytes();
+        let header_len = header_bytes.len() as u64;
+        if header_len == 0 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+            return Err(OchreError::InvalidParameter(format!(
+                "SafeTensors header length {header_len} exceeds valid range 1..={MAX_SAFETENSORS_HEADER_BYTES} ( >_< )"
+            )));
+        }
+
+        let file = File::create(path).map_err(|err| {
+            OchreError::General(format!(
+                "Failed to create safetensors file '{}': {err} (´；ω；`)",
+                path.display()
+            ))
+        })?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        writer
+            .write_all(&header_len.to_le_bytes())
+            .and_then(|_| writer.write_all(header_bytes))
+            .map_err(|err| {
+                OchreError::General(format!(
+                    "Failed to write safetensors header: {err} (´；ω；`)"
+                ))
+            })?;
+
+        Ok(Self {
+            writer,
+            slots,
+            current_idx: 0,
+            current_written: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn advance_empty_slots(&mut self) {
+        while self.current_idx < self.slots.len()
+            && self.current_written == self.slots[self.current_idx].expected_bytes
+        {
+            self.current_idx += 1;
+            self.current_written = 0;
+        }
+    }
+
+    /// Streams raw pre-encoded bytes into the current tensor slot.
+    pub fn write_tensor_chunk(&mut self, bytes: &[u8]) -> OchreResult<()> {
+        self.advance_empty_slots();
+        let slot = self.slots.get(self.current_idx).ok_or_else(|| {
+            OchreError::InvalidParameter(
+                "SafeTensorsStreamWriter has no remaining tensor slots ( >_< )".to_string(),
+            )
+        })?;
+        let remaining = slot.expected_bytes - self.current_written;
+        if bytes.len() > remaining {
+            return Err(OchreError::InvalidParameter(format!(
+                "Chunk of {} bytes exceeds remaining {remaining} bytes for tensor '{}' ( >_< )",
+                bytes.len(),
+                slot.name
+            )));
+        }
+        self.writer.write_all(bytes).map_err(|err| {
+            OchreError::General(format!(
+                "Failed to stream chunk for '{}': {err} (´；ω；`)",
+                slot.name
+            ))
+        })?;
+        self.current_written += bytes.len();
+        if self.current_written == slot.expected_bytes {
+            self.current_idx += 1;
+            self.current_written = 0;
+            self.advance_empty_slots();
+        }
+        Ok(())
+    }
+
+    /// Encodes `vals` (`f32`) into the current tensor's target [`SafeTensorDType`] and streams
+    /// the resulting bytes in bounded chunks directly to the file.
+    pub fn write_f32_chunk(&mut self, vals: &[f32]) -> OchreResult<()> {
+        self.advance_empty_slots();
+        let slot = self.slots.get(self.current_idx).ok_or_else(|| {
+            OchreError::InvalidParameter(
+                "SafeTensorsStreamWriter has no remaining tensor slots ( >_< )".to_string(),
+            )
+        })?;
+        let elem_bytes = slot.dtype.size_bytes();
+        let chunk_bytes = vals.len().checked_mul(elem_bytes).ok_or_else(|| {
+            OchreError::InvalidParameter("write_f32_chunk byte length overflow ( >_< )".to_string())
+        })?;
+        let remaining = slot.expected_bytes - self.current_written;
+        if chunk_bytes > remaining {
+            return Err(OchreError::InvalidParameter(format!(
+                "f32 chunk ({chunk_bytes} bytes) exceeds remaining {remaining} bytes for tensor '{}' ( >_< )",
+                slot.name
+            )));
+        }
+
+        const MAX_ENCODE_ELEMS: usize = 4096;
+        let dtype = slot.dtype;
+        let slot_name = slot.name.clone();
+        for piece in vals.chunks(MAX_ENCODE_ELEMS) {
+            let need = piece.len() * elem_bytes;
+            self.scratch.resize(need, 0);
+            encode_f32_to_raw(dtype, piece, &mut self.scratch[..need]);
+            self.writer
+                .write_all(&self.scratch[..need])
+                .map_err(|err| {
+                    OchreError::General(format!(
+                        "Failed to stream encoded chunk for '{slot_name}': {err} (´；ω；`)"
+                    ))
+                })?;
+        }
+
+        self.current_written += chunk_bytes;
+        if self.current_written == self.slots[self.current_idx].expected_bytes {
+            self.current_idx += 1;
+            self.current_written = 0;
+            self.advance_empty_slots();
+        }
+        Ok(())
+    }
+
+    /// Writes a complete `f32` tensor matching the current tensor slot's exact expected element count.
+    pub fn write_f32_slice(&mut self, vals: &[f32]) -> OchreResult<()> {
+        self.advance_empty_slots();
+        let slot = self.slots.get(self.current_idx).ok_or_else(|| {
+            OchreError::InvalidParameter(
+                "SafeTensorsStreamWriter has no remaining tensor slots ( >_< )".to_string(),
+            )
+        })?;
+        if self.current_written != 0 {
+            return Err(OchreError::InvalidParameter(format!(
+                "Tensor '{}' already has {} partial bytes written ( >_< )",
+                slot.name, self.current_written
+            )));
+        }
+        let expected_elems = slot.expected_bytes / slot.dtype.size_bytes();
+        if vals.len() != expected_elems {
+            return Err(OchreError::InvalidParameter(format!(
+                "Tensor '{}' expected {expected_elems} f32 elements, got {} ( >_< )",
+                slot.name,
+                vals.len()
+            )));
+        }
+        self.write_f32_chunk(vals)
+    }
+
+    /// Streams a 2D [`QuantizedMatrix`] into the current tensor slot using bounded row chunks
+    /// (`STREAM_CHUNK_ROWS`), transferring raw bytes directly when `dtype` already matches (＾▽＾).
+    pub fn write_quantized_matrix(&mut self, qm: &QuantizedMatrix) -> OchreResult<()> {
+        self.advance_empty_slots();
+        let slot = self.slots.get(self.current_idx).ok_or_else(|| {
+            OchreError::InvalidParameter(
+                "SafeTensorsStreamWriter has no remaining tensor slots ( >_< )".to_string(),
+            )
+        })?;
+        if self.current_written != 0 {
+            return Err(OchreError::InvalidParameter(format!(
+                "Tensor '{}' already has {} partial bytes written ( >_< )",
+                slot.name, self.current_written
+            )));
+        }
+        if slot.shape != [qm.rows, qm.cols] {
+            return Err(OchreError::InvalidParameter(format!(
+                "Tensor '{}' expected shape {:?}, got [{}, {}] ( >_< )",
+                slot.name, slot.shape, qm.rows, qm.cols
+            )));
+        }
+
+        if slot.dtype.matches_quant(qm.qtype) {
+            return self.write_tensor_chunk(&qm.data);
+        }
+
+        let max_chunk = qm.rows.min(STREAM_CHUNK_ROWS);
+        let mut f32_buf = vec![0.0f32; max_chunk * qm.cols];
+        let mut row = 0usize;
+        while row < qm.rows {
+            let chunk_rows = (qm.rows - row).min(STREAM_CHUNK_ROWS);
+            let chunk_elems = chunk_rows * qm.cols;
+            qm.dequantize_row_slice(row, chunk_rows, &mut f32_buf[..chunk_elems])?;
+            self.write_f32_chunk(&f32_buf[..chunk_elems])?;
+            row += chunk_rows;
+        }
+        Ok(())
+    }
+
+    /// Verifies that every declared tensor has been completely streamed and flushes the file.
+    pub fn finish(mut self) -> OchreResult<()> {
+        self.advance_empty_slots();
+        if self.current_idx < self.slots.len() {
+            let slot = &self.slots[self.current_idx];
+            return Err(OchreError::InvalidParameter(format!(
+                "SafeTensorsStreamWriter finished early at tensor '{}' ({}/{} bytes written) ( >_< )",
+                slot.name, self.current_written, slot.expected_bytes
+            )));
+        }
+        self.writer.flush().map_err(|err| {
+            OchreError::General(format!("Failed to flush safetensors file: {err} (´；ω；`)"))
+        })
+    }
+}
+
+/// Writes a `.safetensors` file by streaming tensors via `stream_fn` without buffering an entire
+/// model in memory (＾▽＾).
+pub fn write_safetensors_streaming<F>(
+    path: &Path,
+    specs: &[SafeTensorWriteSpec<'_>],
+    stream_fn: F,
+) -> OchreResult<()>
+where
+    F: FnOnce(&mut SafeTensorsStreamWriter) -> OchreResult<()>,
+{
+    let mut writer = SafeTensorsStreamWriter::begin(path, specs)?;
+    stream_fn(&mut writer)?;
+    writer.finish()
+}
+
+fn encode_f32_to_raw(dtype: SafeTensorDType, src: &[f32], out: &mut [u8]) {
+    match dtype {
+        SafeTensorDType::F32 => {
+            for (dst, &val) in out.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                *dst = val.to_le_bytes();
+            }
+        }
+        SafeTensorDType::BF16 => {
+            for (dst, &val) in out.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
+                *dst = f32_to_bf16(val).to_le_bytes();
+            }
+        }
+        SafeTensorDType::F16 => {
+            for (dst, &val) in out.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
+                *dst = f32_to_f16(val).to_le_bytes();
+            }
+        }
+    }
+}
+
 fn escape_json_key(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1246,6 +1591,64 @@ mod tests {
         assert!(model.config.qkv_bias);
         assert!(model.config.qk_norm);
         assert!(model.embedded_tokenizer.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safetensors_streaming_writer_roundtrip() {
+        let dir = temp_dir("ochreml_st_stream");
+        let out_path = dir.join("streamed.safetensors");
+
+        let rows = 300; // > STREAM_CHUNK_ROWS (256) to exercise multi-chunk dequantize_row_slice streaming
+        let cols = 64;
+        let nf4_src: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.7)
+            .collect();
+        let qm_nf4 =
+            QuantizedMatrix::quantize_from_f32(&nf4_src, rows, cols, QuantType::NF4).unwrap();
+        let mut expected_nf4 = vec![0.0f32; rows * cols];
+        qm_nf4
+            .dequantize_row_slice(0, rows, &mut expected_nf4)
+            .unwrap();
+
+        let bf16_src: Vec<f32> = (0..4 * 16)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.5)
+            .collect();
+        let qm_bf16 =
+            QuantizedMatrix::quantize_from_f32(&bf16_src, 4, 16, QuantType::BF16).unwrap();
+
+        let norm_vec = vec![1.0f32, 0.5, -0.25, 2.0];
+
+        let nf4_shape = [rows, cols];
+        let specs = [
+            SafeTensorWriteSpec::new("layer.nf4_as_bf16", SafeTensorDType::BF16, &nf4_shape),
+            SafeTensorWriteSpec::new("layer.bf16_raw", SafeTensorDType::BF16, &[4, 16]),
+            SafeTensorWriteSpec::new("norm.weight", SafeTensorDType::F32, &[4]),
+        ];
+
+        write_safetensors_streaming(&out_path, &specs, |w| {
+            w.write_quantized_matrix(&qm_nf4)?;
+            w.write_quantized_matrix(&qm_bf16)?;
+            w.write_f32_slice(&norm_vec)
+        })
+        .unwrap();
+
+        let archive = SafeTensorsArchive::open(&out_path).unwrap();
+        let read_nf4 = archive.read_f32_vec("layer.nf4_as_bf16").unwrap();
+        assert_eq!(read_nf4.len(), expected_nf4.len());
+        for (i, (&got, &exp)) in read_nf4.iter().zip(expected_nf4.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() <= 0.01,
+                "streamed NF4->BF16 mismatch at {i}: got={got}, exp={exp}"
+            );
+        }
+
+        let read_bf16 = archive
+            .read_quantized_matrix("layer.bf16_raw", DType::BF16, None)
+            .unwrap();
+        assert_eq!(read_bf16.data, qm_bf16.data);
+        assert_eq!(archive.read_f32_vec("norm.weight").unwrap(), norm_vec);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

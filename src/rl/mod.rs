@@ -7,6 +7,7 @@ pub mod envs;
 pub mod networks;
 pub mod offpolicy_ac;
 pub mod policy_gradient;
+#[cfg(feature = "python")]
 pub mod py_bindings;
 pub mod tabular;
 pub mod value_based;

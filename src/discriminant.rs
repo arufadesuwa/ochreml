@@ -12,11 +12,15 @@ use crate::dit_io::{
 use crate::error::{OchreError, OchreResult};
 use crate::logistic_regression::{extract_sorted_classes, map_labels_to_indices};
 use crate::matrix::{Matrix, solve_cholesky_multi};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -2591,12 +2595,14 @@ impl QuadraticDiscriminantAnalysis {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "LinearDiscriminantAnalysis")]
 #[derive(Clone)]
 pub struct PyLinearDiscriminantAnalysis {
     inner: LinearDiscriminantAnalysis,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyLinearDiscriminantAnalysis, LinearDiscriminantAnalysis, {
     #[new]
     #[pyo3(signature = (
@@ -2806,12 +2812,14 @@ crate::pymethods_with_dit!(PyLinearDiscriminantAnalysis, LinearDiscriminantAnaly
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "QuadraticDiscriminantAnalysis")]
 #[derive(Clone)]
 pub struct PyQuadraticDiscriminantAnalysis {
     inner: QuadraticDiscriminantAnalysis,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(
     PyQuadraticDiscriminantAnalysis,
     QuadraticDiscriminantAnalysis,
@@ -2986,6 +2994,7 @@ crate::pymethods_with_dit!(
     }
 );
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLinearDiscriminantAnalysis>()?;
     m.add_class::<PyQuadraticDiscriminantAnalysis>()?;

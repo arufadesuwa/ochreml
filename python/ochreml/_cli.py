@@ -156,6 +156,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         quant=args.quant,
         max_seq_len=args.max_seq_len,
         kv_dtype=args.kv_dtype,
+        lora_path=getattr(args, "lora", None),
     )
     tok = model.tokenizer
     if tok is None:
@@ -283,6 +284,49 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 f"[{stats.get('tokens', 0)} tok | {stats.get('tok_per_s', 0)} tok/s | "
                 f"RSS {stats.get('peak_rss_mb', 0)} MB]"
             )
+    return 0
+
+
+def _cmd_finetune(args: argparse.Namespace) -> int:
+    """Fine-tune a CausalLM with QLoRA adapters and save `.dit` (and optional `.safetensors`) (＾▽＾)."""
+    target_modules: Optional[List[str]] = None
+    if args.target_modules:
+        target_modules = [m.strip() for m in str(args.target_modules).split(",") if m.strip()]
+
+    def _on_step(step: int, total: int, loss: float, peak_rss_mb: Optional[float]) -> None:
+        rss_str = f"{peak_rss_mb:.1f}" if peak_rss_mb is not None else "n/a"
+        sys.stderr.write(f"[step {step}/{total}] loss={loss:.4f} | Peak RSS={rss_str} MB\n")
+        sys.stderr.flush()
+
+    res = _ops.op_llm_finetune(
+        model_ref=args.model,
+        data_path=args.data,
+        out_path=args.out,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        target_modules=target_modules,
+        quant=args.quant,
+        dtype=args.dtype,
+        optimizer=args.optimizer,
+        lr=args.lr,
+        min_lr=args.min_lr,
+        warmup_steps=args.warmup_steps,
+        weight_decay=args.weight_decay,
+        grad_clip=args.grad_clip,
+        checkpoint=args.checkpoint,
+        grad_accum_steps=args.grad_accum,
+        seq_len=args.seq_len,
+        batch_size=args.batch_size,
+        steps=args.steps,
+        tokenizer_path=args.tokenizer,
+        device=args.device,
+        save_safetensors=args.save_safetensors,
+        bin_dtype=args.bin_dtype,
+        text_field=args.text_field,
+        seed=args.seed,
+        progress_cb=None if args.json else _on_step,
+    )
+    _emit(res, args.json, title="OchreML QLoRA Fine-Tuning Complete (*≧ω≦*)")
     return 0
 
 
@@ -694,10 +738,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chat = sub.add_parser("chat", help="Chat with a .dit, .gguf, or HuggingFace LLM")
     p_chat.add_argument("model", help="Path to .dit/.gguf/dir or HuggingFace repo ID")
+    p_chat.add_argument("--lora", default=None, help="Optional .dit LoRA adapter path to load")
     p_chat.add_argument("--tokenizer", default=None, help="Optional tokenizer.json path")
     p_chat.add_argument("--device", default="auto", help="Target device")
     p_chat.add_argument("--dtype", default="bf16", help="Load dtype for HF SafeTensors (bf16, f16, f32)")
-    p_chat.add_argument("--quant", default=None, help="Optional weight quantization (f16, bf16, q8_0, q4_0, q4_k, q6_k)")
+    p_chat.add_argument("--quant", default=None, help="Optional weight quantization (nf4, f16, bf16, q8_0, q4_0, q4_k, q6_k)")
     p_chat.add_argument("--kv-dtype", default="f16", choices=["f32", "f16", "q8_0"], help="KV cache storage dtype")
     p_chat.add_argument("--max-seq-len", type=int, default=None, help="Override maximum sequence length")
     p_chat.add_argument("--max-tokens", type=int, default=64, help="Maximum generated tokens per turn")
@@ -709,6 +754,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--seed", type=int, default=42, help="Sampling PRNG seed")
     _add_json_flag(p_chat)
     p_chat.set_defaults(func=_cmd_chat)
+
+    p_ft = sub.add_parser("finetune", help="Fine-tune a CausalLM with QLoRA and save a .dit adapter")
+    p_ft.add_argument("model", help="Path to .dit/.gguf/dir or HuggingFace repo ID")
+    p_ft.add_argument("--data", required=True, help="Path to training dataset (.jsonl, .txt, or .bin)")
+    p_ft.add_argument("--out", required=True, help="Output .dit LoRA adapter path")
+    p_ft.add_argument("--lora-rank", type=int, default=8, help="LoRA adapter rank (default: 8)")
+    p_ft.add_argument("--lora-alpha", type=float, default=16.0, help="LoRA scaling alpha (default: 16.0)")
+    p_ft.add_argument("--target-modules", default=None, help="Comma-separated LoRA target projections")
+    p_ft.add_argument("--quant", default="nf4", help="Base weight quantization (nf4, bf16, f16, f32, q8_0, q4_0, q4_k, q6_k, none)")
+    p_ft.add_argument("--dtype", default="bf16", help="Load dtype for HF SafeTensors (bf16, f16, f32)")
+    p_ft.add_argument("--optimizer", default="adamw8bit", choices=["adamw8bit", "adamw", "muon"], help="LoRA optimizer")
+    p_ft.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate (default: 2e-4)")
+    p_ft.add_argument("--min-lr", type=float, default=None, help="Optional minimum cosine decay LR")
+    p_ft.add_argument("--warmup-steps", type=int, default=0, help="Linear warmup steps")
+    p_ft.add_argument("--weight-decay", type=float, default=0.01, help="Weight decay (default: 0.01)")
+    p_ft.add_argument("--grad-clip", type=float, default=1.0, help="Global L2 grad norm clip (default: 1.0)")
+    p_ft.add_argument("--checkpoint", dest="checkpoint", action="store_true", default=True, help="Enable activation checkpointing")
+    p_ft.add_argument("--no-checkpoint", dest="checkpoint", action="store_false", help="Disable activation checkpointing")
+    p_ft.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps (default: 1)")
+    p_ft.add_argument("--seq-len", type=int, default=256, help="Training sequence length (default: 256)")
+    p_ft.add_argument("--batch-size", type=int, default=1, help="Batch size (default: 1)")
+    p_ft.add_argument("--steps", type=int, default=50, help="Total optimization steps (default: 50)")
+    p_ft.add_argument("--tokenizer", default=None, help="Optional tokenizer.json path")
+    p_ft.add_argument("--device", default="auto", help="Target device")
+    p_ft.add_argument("--save-safetensors", default=None, help="Optional .safetensors LoRA export path")
+    p_ft.add_argument("--bin-dtype", default="u16", choices=["u16", "u32"], help="Token width for .bin datasets")
+    p_ft.add_argument("--text-field", default=None, help="JSONL text field override")
+    p_ft.add_argument("--seed", type=int, default=42, help="Random seed")
+    _add_json_flag(p_ft)
+    p_ft.set_defaults(func=_cmd_finetune)
 
     p_srv = sub.add_parser("serve", help="Serve a .dit/.gguf/HF model over lightweight HTTP")
     p_srv.add_argument("model", help="Path to .dit/.gguf/dir or HuggingFace repo ID")

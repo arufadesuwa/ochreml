@@ -12,12 +12,16 @@ use crate::dit_io::{
 };
 use crate::error::{OchreError, OchreResult};
 use crate::matrix::{Matrix, r2_score, r2_score_multi};
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
     usize_slice_to_i64_pybytes,
 };
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 
@@ -1421,19 +1425,23 @@ impl RadiusNeighborsRegressor {
 // PyO3 Bindings
 // ============================================================================
 
+#[cfg(feature = "python")]
 type PyKNeighborsTuple<'py> = (usize, usize, Bound<'py, PyBytes>, Bound<'py, PyBytes>);
+#[cfg(feature = "python")]
 type PyRadiusNeighborsTuple<'py> = (
     Bound<'py, PyBytes>,
     Bound<'py, PyBytes>,
     Bound<'py, PyBytes>,
 );
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "KNeighborsClassifier")]
 #[derive(Clone)]
 pub struct PyKNeighborsClassifier {
     inner: KNeighborsClassifier,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyKNeighborsClassifier, KNeighborsClassifier, {
     #[new]
     #[pyo3(signature = (
@@ -1536,12 +1544,14 @@ crate::pymethods_with_dit!(PyKNeighborsClassifier, KNeighborsClassifier, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "KNeighborsRegressor")]
 #[derive(Clone)]
 pub struct PyKNeighborsRegressor {
     inner: KNeighborsRegressor,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyKNeighborsRegressor, KNeighborsRegressor, {
     #[new]
     #[pyo3(signature = (
@@ -1654,12 +1664,14 @@ crate::pymethods_with_dit!(PyKNeighborsRegressor, KNeighborsRegressor, {
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "RadiusNeighborsClassifier")]
 #[derive(Clone)]
 pub struct PyRadiusNeighborsClassifier {
     inner: RadiusNeighborsClassifier,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyRadiusNeighborsClassifier, RadiusNeighborsClassifier, {
     #[new]
     #[pyo3(signature = (
@@ -1782,12 +1794,14 @@ crate::pymethods_with_dit!(PyRadiusNeighborsClassifier, RadiusNeighborsClassifie
     }
 });
 
+#[cfg(feature = "python")]
 #[pyclass(from_py_object, name = "RadiusNeighborsRegressor")]
 #[derive(Clone)]
 pub struct PyRadiusNeighborsRegressor {
     inner: RadiusNeighborsRegressor,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyRadiusNeighborsRegressor, RadiusNeighborsRegressor, {
     #[new]
     #[pyo3(signature = (
@@ -1903,6 +1917,7 @@ crate::pymethods_with_dit!(PyRadiusNeighborsRegressor, RadiusNeighborsRegressor,
     }
 });
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyKNeighborsClassifier>()?;
     m.add_class::<PyKNeighborsRegressor>()?;

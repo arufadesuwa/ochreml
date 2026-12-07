@@ -1,9 +1,9 @@
 ---
 title: Losses
-description: MSELoss and fused N9 CrossEntropyLoss with label smoothing and ignore_index support.
+description: MSELoss, fused N9 CrossEntropyLoss, and memory-saving ChunkedLinearCrossEntropy for large-vocabulary LLMs.
 ---
 
-`ochreml.nn` provides two differentiable loss modules backed by Rust autograd: `MSELoss` for regression and fused `N9` `CrossEntropyLoss` for classification and language modeling.
+`ochreml.nn` provides differentiable loss modules backed by Rust autograd: `MSELoss` for regression, fused `N9` `CrossEntropyLoss` for classification and language modeling, and **`ChunkedLinearCrossEntropy`** in Rust for memory-bounded LLM training across large vocabularies `(*≧ω≦*)`.
 
 ## Import & Signatures
 
@@ -18,29 +18,15 @@ ce = nn.CrossEntropyLoss(label_smoothing=0.0, ignore_index=None)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::tensor::Tensor;
+use _ochreml::nn::losses::{ChunkedLinearCrossEntropy, CrossEntropyLoss, MSELoss, Reduction};
 
-// Constructor on `Tensor`:
-pub fn new(
-    data: Vec<f32>,
-    shape: Vec<usize>,
-    dtype: DType,
-    device: DeviceType,
-    requires_grad: bool,
-) -> OchreResult<Self>
+let mse = MSELoss::new(Reduction::Mean);
+let ce = CrossEntropyLoss::new(0.0, Some(0))?;
 
-// Key methods:
-pub fn backward(&self) -> OchreResult<GradStore>
-pub fn to_device(&self, device: DeviceType) -> Self
-pub fn to_dtype(&self, dtype: DType) -> Self
-pub fn zeros(shape: Vec<usize>, dtype: DType, device: DeviceType) -> Self
-pub fn ones(shape: Vec<usize>, dtype: DType, device: DeviceType) -> Self
-pub fn from_f64_slice(data: &[f64], shape: Vec<usize>, dtype: DType, device: DeviceType, requires_grad: bool) -> OchreResult<Self>
-pub fn randn(shape: Vec<usize>, dtype: DType, device: DeviceType, seed: u64) -> Self
-pub fn randn_with(shape: Vec<usize>, mean: f32, std: f32, dtype: DType, device: DeviceType, seed: u64, requires_grad: bool) -> Self
+// Streaming linear projection + cross-entropy across token chunks (`chunk_tokens=64`)
+// Never materializes a full `[batch * seq_len, vocab_size]` logits matrix in RAM/VRAM
+let chunked_ce = ChunkedLinearCrossEntropy::new(64, 0.0, None)?;
 ```
-
-**Key Rust Struct Fields:** `shape: Vec<usize>`, `strides: Vec<usize>`, `data: Vec<f32>`, `dtype: DType`, `device: DeviceType`, `requires_grad: bool`, `node_id: Option<usize>`
 </RustOnly>
 
 ## Parameters & Forward
@@ -49,6 +35,7 @@ pub fn randn_with(shape: Vec<usize>, mean: f32, std: f32, dtype: DType, device: 
 | :--- | :--- | :--- | :--- |
 | `MSELoss` | `reduction="mean"` (`"mean"` or `"sum"`) | `forward(pred: Tensor, target: Tensor) -> Tensor` | Mean (or sum) squared error between `pred` and `target`. |
 | `CrossEntropyLoss` | `label_smoothing=0.0`, `ignore_index=None` | `forward(logits: Tensor, targets) -> Tensor` | Fused `N9` log-softmax + NLL loss + `dLogits` backward pass. Accepts raw unnormalized `logits` and integer class indices `targets`. |
+| `ChunkedLinearCrossEntropy` (Rust / `CausalLM`) | `chunk_tokens`, `label_smoothing`, `ignore_index` | `forward(hidden, lm_head_weight, targets)` | Computes `hidden @ lm_head^T` and exact cross-entropy + gradients in token chunks (`chunk_tokens=64` default in `CausalLM.train_steps` and `train_lora_steps`) without allocating `[B * T, vocab_size]` logits. |
 
 ## Usage Example
 

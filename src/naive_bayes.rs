@@ -11,11 +11,15 @@ use crate::dit_io::{
 use crate::error::{OchreError, OchreResult};
 use crate::logistic_regression::{extract_sorted_classes, map_labels_to_indices};
 use crate::matrix::Matrix;
+#[cfg(feature = "python")]
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
+#[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -889,11 +893,13 @@ impl GaussianNB {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(name = "GaussianNB", module = "ochreml._ochreml")]
 pub struct PyGaussianNB {
     pub inner: GaussianNB,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyGaussianNB, GaussianNB, {
     #[new]
     #[pyo3(signature = (priors = None, var_smoothing = 1e-9, device = None))]
@@ -1312,11 +1318,13 @@ impl MultinomialNB {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(name = "MultinomialNB", module = "ochreml._ochreml")]
 pub struct PyMultinomialNB {
     pub inner: MultinomialNB,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyMultinomialNB, MultinomialNB, {
     #[new]
     #[pyo3(signature = (alpha = 1.0, fit_prior = true, class_prior = None, device = None))]
@@ -1811,11 +1819,13 @@ impl BernoulliNB {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(name = "BernoulliNB", module = "ochreml._ochreml")]
 pub struct PyBernoulliNB {
     pub inner: BernoulliNB,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyBernoulliNB, BernoulliNB, {
     #[new]
     #[pyo3(signature = (
@@ -2295,11 +2305,13 @@ impl ComplementNB {
     }
 }
 
+#[cfg(feature = "python")]
 #[pyclass(name = "ComplementNB", module = "ochreml._ochreml")]
 pub struct PyComplementNB {
     pub inner: ComplementNB,
 }
 
+#[cfg(feature = "python")]
 crate::pymethods_with_dit!(PyComplementNB, ComplementNB, {
     #[new]
     #[pyo3(signature = (
@@ -2485,6 +2497,7 @@ crate::pymethods_with_dit!(PyComplementNB, ComplementNB, {
 // PyO3 Module Registration
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "python")]
 pub fn register_py_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGaussianNB>()?;
     m.add_class::<PyMultinomialNB>()?;
