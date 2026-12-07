@@ -74,7 +74,7 @@ class DuckLegacyGymContinuousEnv:
 
 
 def test_version_and_lazy_import_rl():
-    assert ochreml.__version__ == "0.3.8b1"
+    assert ochreml.__version__ == "0.3.8b2"
 
     # Fresh `import ochreml` must NOT eagerly import ochreml.rl
     proc1 = subprocess.run(

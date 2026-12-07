@@ -17,9 +17,12 @@ fn transpose_matrix(m: &Matrix) -> OchreResult<Matrix> {
     Matrix::from_vec(m.cols, m.rows, data)
 }
 
+const PAR_ELEMS_THRESHOLD: usize = 65_536;
+const DIRECT_PAIRWISE_OPS_THRESHOLD: usize = 262_144;
+
 fn row_sq_norms(m: &Matrix) -> Vec<f64> {
     let cols = m.cols;
-    if m.rows * cols < 16_384 {
+    if m.rows.saturating_mul(cols) < PAR_ELEMS_THRESHOLD {
         m.data
             .chunks_exact(cols)
             .map(|row| row.iter().map(|&v| v * v).sum())
@@ -36,18 +39,25 @@ fn direct_pairwise_l2_sq(a: &Matrix, b: &Matrix) -> OchreResult<Matrix> {
     let cols = a.cols;
     let nb = b.rows;
     let mut out = vec![0.0; a.rows * nb];
-    out.par_chunks_mut(nb)
-        .zip(a.data.par_chunks(cols))
-        .for_each(|(dst_row, a_row)| {
-            for (j, b_row) in b.data.chunks_exact(cols).enumerate() {
-                let mut sum = 0.0;
-                for c in 0..cols {
-                    let d = a_row[c] - b_row[c];
-                    sum += d * d;
-                }
-                dst_row[j] = sum;
+    let compute_row = |(dst_row, a_row): (&mut [f64], &[f64])| {
+        for (j, b_row) in b.data.chunks_exact(cols).enumerate() {
+            let mut sum = 0.0;
+            for c in 0..cols {
+                let d = a_row[c] - b_row[c];
+                sum += d * d;
             }
-        });
+            dst_row[j] = sum;
+        }
+    };
+    if a.rows.saturating_mul(nb).saturating_mul(cols) < DIRECT_PAIRWISE_OPS_THRESHOLD {
+        out.chunks_exact_mut(nb)
+            .zip(a.data.chunks_exact(cols))
+            .for_each(compute_row);
+    } else {
+        out.par_chunks_mut(nb)
+            .zip(a.data.par_chunks(cols))
+            .for_each(compute_row);
+    }
     Matrix::from_vec(a.rows, nb, out)
 }
 
@@ -86,7 +96,7 @@ pub fn backend_pairwise_l2_sq(
         }
     };
 
-    if dist.rows * nb < 16_384 {
+    if dist.rows.saturating_mul(nb) < PAR_ELEMS_THRESHOLD {
         dist.data
             .chunks_exact_mut(nb)
             .enumerate()
@@ -117,7 +127,7 @@ pub fn cpu_row_argmin(dist: &Matrix) -> OchreResult<(Vec<usize>, Vec<f64>)> {
         return Err(OchreError::EmptyData);
     }
     let cols = dist.cols;
-    let pairs: Vec<(usize, f64)> = if dist.rows * cols < 16_384 {
+    let pairs: Vec<(usize, f64)> = if dist.rows.saturating_mul(cols) < PAR_ELEMS_THRESHOLD {
         dist.data.chunks_exact(cols).map(argmin_slice).collect()
     } else {
         dist.data.par_chunks(cols).map(argmin_slice).collect()
@@ -187,7 +197,7 @@ pub fn cpu_topk_argmin(dist: &Matrix, k: usize) -> OchreResult<(Vec<usize>, Matr
         }
     };
 
-    if dist.rows * cols < 16_384 {
+    if dist.rows.saturating_mul(cols) < PAR_ELEMS_THRESHOLD {
         out_idx
             .chunks_exact_mut(k)
             .zip(out_val.chunks_exact_mut(k))

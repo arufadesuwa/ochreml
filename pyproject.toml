@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ochreml"
-version = "0.3.8b1"
+version = "0.3.8b2"
 description = "Fast Rust Machine Learning & Deep Learning library for Python with zero-dependency CLI & MCP server (*^▽^*)"
 readme = "README.md"
 requires-python = ">=3.9"

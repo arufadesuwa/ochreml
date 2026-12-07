@@ -2,12 +2,10 @@
 // Emits power-of-two padded StableHLO MLIR programs executed via PJRT.
 // N6 (batched_histogram_split) intentionally routes to CPU Rayon per MODEL_ROADMAP.md.
 
-use crate::backends::tpu::{execute_tpu_unary_program, next_pow2_dim};
+use crate::backends::tpu::{execute_tpu_unary_program, next_pow2_dim, should_dispatch_tpu_unary};
 use crate::error::OchreResult;
 use crate::matrix::Matrix;
 use crate::primitives::stats_ops::ElementwiseOp;
-
-const MIN_TPU_ELEMENTS: usize = 65_536;
 
 fn emit_elementwise_mlir(rows: usize, cols: usize, op: ElementwiseOp) -> String {
     let ty = format!("tensor<{}x{}xf32>", rows, cols);
@@ -48,7 +46,7 @@ pub fn tpu_elementwise_op(
     a: &Matrix,
     op: ElementwiseOp,
 ) -> Option<OchreResult<Matrix>> {
-    if a.data.len() < MIN_TPU_ELEMENTS {
+    if !should_dispatch_tpu_unary(a.rows, a.cols) {
         return None;
     }
     let pad_rows = next_pow2_dim(a.rows, 16);

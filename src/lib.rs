@@ -3619,8 +3619,34 @@ impl PySGDRegressor {
     }
 }
 
+/// Caps the default Rayon global thread pool on mega-core hosts (>32 vCPUs, e.g., 224-vCPU
+/// Cloud TPU VMs) to avoid cross-NUMA barrier/futex oversubscription on small-to-medium matrices.
+/// Respects explicit `RAYON_NUM_THREADS` or `OCHREML_NUM_THREADS` environment overrides (＾▽＾).
+fn init_rayon_pool() {
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        return;
+    }
+    let desired = std::env::var("OCHREML_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            let avail = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            if avail > 32 { Some(32) } else { None }
+        });
+
+    if let Some(num_threads) = desired {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build_global();
+    }
+}
+
 #[pymodule]
 fn _ochreml(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    init_rayon_pool();
     m.add_function(wrap_pyfunction!(get_available_devices, m)?)?;
     m.add_function(wrap_pyfunction!(get_device_info, m)?)?;
     m.add_function(wrap_pyfunction!(_prim_n1_col_stats, m)?)?;

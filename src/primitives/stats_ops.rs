@@ -140,7 +140,7 @@ pub fn cpu_col_reduce_stats(x: &Matrix, sample_weight: Option<&[f64]>) -> OchreR
     let anchor = &x.data[..cols];
     let block_rows = 2048;
 
-    let merged = if x.rows <= block_rows {
+    let merged = if x.rows <= block_rows || x.rows.saturating_mul(cols) < 65_536 {
         accumulate_chunk_stats(&x.data, cols, sample_weight, anchor)
     } else {
         let row_chunks = x.data.par_chunks(block_rows * cols);
@@ -233,7 +233,7 @@ pub fn cpu_col_scale_shift_clipped(
         }
     };
 
-    if x.rows * cols < 16_384 {
+    if x.rows.saturating_mul(cols) < 65_536 {
         apply_block((&mut out, &x.data));
     } else {
         out.par_chunks_mut(cols * 512)
@@ -275,7 +275,7 @@ pub fn cpu_col_scale_shift_inplace(
         }
     };
 
-    if x.rows * cols < 16_384 {
+    if x.rows.saturating_mul(cols) < 65_536 {
         apply_block(&mut x.data);
     } else {
         x.data.par_chunks_mut(cols * 512).for_each(apply_block);
@@ -291,7 +291,7 @@ pub fn cpu_col_scale_shift(x: &Matrix, scale: &[f64], shift: &[f64]) -> OchreRes
 /// Apply an elementwise operation out-of-place on CPU.
 pub fn cpu_elementwise_op(a: &Matrix, op: ElementwiseOp) -> OchreResult<Matrix> {
     let mut out = a.data.clone();
-    if out.len() < 16_384 {
+    if out.len() < 65_536 {
         for v in &mut out {
             *v = apply_scalar_op(*v, op);
         }
@@ -307,7 +307,7 @@ pub fn cpu_elementwise_op(a: &Matrix, op: ElementwiseOp) -> OchreResult<Matrix> 
 
 /// Apply an elementwise operation in-place on CPU.
 pub fn cpu_elementwise_op_inplace(a: &mut Matrix, op: ElementwiseOp) {
-    if a.data.len() < 16_384 {
+    if a.data.len() < 65_536 {
         for v in &mut a.data {
             *v = apply_scalar_op(*v, op);
         }
