@@ -1,6 +1,6 @@
 [package]
 name = "ochreml"
-version = "0.3.8-beta.3"
+version = "0.3.8-beta.4"
 edition = "2024"
 description = "Fast Rust Machine Learning & Deep Learning library for Python with CLI & MCP Server (*^▽^*)"
 license = "MIT OR Apache-2.0"

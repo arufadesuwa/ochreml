@@ -1472,7 +1472,7 @@ impl CausalLM {
                 format!("trainable(dtype={}) {:.2} MiB", self.config.dtype, mb)
             }
             CausalLMWeights::Compact(c) => {
-                let mut counts = [0usize; 7];
+                let mut counts = [0usize; 9];
                 counts[c.tok_embeddings.qtype.to_tag() as usize] += 1;
                 if let Some(ref head) = c.lm_head {
                     counts[head.qtype.to_tag() as usize] += 1;

@@ -655,12 +655,14 @@ fn ggml_type_to_quant(ggml_type: u32, tensor_name: &str) -> OchreResult<QuantTyp
         0 => Ok(QuantType::F32),
         1 => Ok(QuantType::F16),
         2 => Ok(QuantType::Q4_0),
+        6 => Ok(QuantType::Q5_0),
         8 => Ok(QuantType::Q8_0),
         12 => Ok(QuantType::Q4_K),
+        13 => Ok(QuantType::Q5_K),
         14 => Ok(QuantType::Q6_K),
         30 => Ok(QuantType::BF16),
         other => Err(OchreError::InvalidParameter(format!(
-            "Unsupported GGML tensor type {other} for '{tensor_name}'; supported: F32(0), F16(1), Q4_0(2), Q8_0(8), Q4_K(12), Q6_K(14), BF16(30)"
+            "Unsupported GGML tensor type {other} for '{tensor_name}'; supported: F32(0), F16(1), Q4_0(2), Q5_0(6), Q8_0(8), Q4_K(12), Q5_K(13), Q6_K(14), BF16(30)"
         ))),
     }
 }
@@ -670,8 +672,10 @@ fn quant_to_ggml_type(qtype: QuantType) -> u32 {
         QuantType::F32 => 0,
         QuantType::F16 => 1,
         QuantType::Q4_0 => 2,
+        QuantType::Q5_0 => 6,
         QuantType::Q8_0 => 8,
         QuantType::Q4_K => 12,
+        QuantType::Q5_K => 13,
         QuantType::Q6_K => 14,
         QuantType::BF16 => 30,
     }
@@ -1131,7 +1135,9 @@ mod tests {
             QuantType::F16,
             QuantType::Q8_0,
             QuantType::Q4_0,
+            QuantType::Q5_0,
             QuantType::Q4_K,
+            QuantType::Q5_K,
             QuantType::Q6_K,
         ] {
             let p_q = temp_gguf_path(&format!("{qtype}"));
