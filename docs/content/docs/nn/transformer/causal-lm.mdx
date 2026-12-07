@@ -1,16 +1,17 @@
 ---
 title: CausalLM
-description: LLaMA-style causal language model with RMSNorm, GQA + RoPE, SwiGLU, zero-GIL train_steps() and generate(), and .dit Tag 101 persistence.
+description: LLaMA/Qwen/Mistral causal language model with RMSNorm, GQA + RoPE scaling, QK-Norm, SwiGLU, Hugging Face safetensors & GGUF loading, generate_stream(), and .dit Tag 101 / Tag 103 persistence.
 ---
 
-`ochreml.nn.CausalLM` is a complete LLaMA-style decoder-only language model implemented natively in Rust with `RMSNorm`, Grouped-Query Attention (`num_kv_heads`), `RoPE`, `SwiGLU`, pre-allocated `KVCache` inference, zero-GIL `train_steps()` / `generate()`, and **`.dit` Tag 101** binary persistence.
+`ochreml.nn.CausalLM` is a native Rust decoder-only language model supporting both **from-scratch training** (`train_steps()`) and **pretrained LLM inference** from Hugging Face `.safetensors` (`from_pretrained()`) or GGUF v2/v3 (`from_gguf()`), complete with `RMSNorm`, Grouped-Query Attention (`num_kv_heads`), `RoPE` (with Linear & Llama-3 scaling), `SwiGLU`, quantized `KVCache` (`"f32"`, `"f16"`, `"q8_0"`), `generate_stream()`, and **`.dit` Tag 101 / Tag 103** binary persistence `(＾▽＾)`.
 
-## Import & Signature
+## Import & Signatures
 
 <PythonOnly>
 ```python
 import ochreml.nn as nn
 
+# 1. Construct from scratch for training or custom architectures
 lm = nn.CausalLM(
     vocab_size,
     d_model,
@@ -24,6 +25,27 @@ lm = nn.CausalLM(
     dtype="float32",
     device=None,
     seed=42,
+)
+
+# 2. Load from Hugging Face Hub or local directory (single/sharded .safetensors + config.json + tokenizer.json)
+lm = nn.CausalLM.from_pretrained(
+    repo_id_or_dir,
+    device="auto",
+    dtype="bf16",
+    quant=None,
+    max_seq_len=2048,
+    kv_dtype="f16",
+    save_dit=None,
+    cache_dir=None,
+    token=None,
+)
+
+# 3. Load natively from a GGUF v2/v3 checkpoint
+lm = nn.CausalLM.from_gguf(
+    path,
+    device="auto",
+    max_seq_len=None,
+    kv_dtype="f16",
 )
 ```
 </PythonOnly>
@@ -49,18 +71,75 @@ pub fn to_dit_bytes(&self) -> Vec<u8>
 **Key Rust Struct Fields:** `config: CausalLMConfig`, `tok_embeddings: Embedding`, `layers: Vec<CausalLMBlock>`, `final_norm: RMSNorm`, `lm_head: Linear`, `device: DeviceType`
 </RustOnly>
 
+## Supported Pretrained Architectures & Formats
+
+### `CausalLM.from_pretrained(...)`
+
+Zero-dependency Rust/stdlib loader for Hugging Face repositories and local model directories containing `config.json`, `tokenizer.json`, and single or sharded `.safetensors` (`model.safetensors.index.json`):
+
+- **SmolLM2 / LLaMA**: Standard `RMSNorm` + GQA + SwiGLU + `tie_word_embeddings`.
+- **Qwen2.5**: Supports Q/K/V attention biases (`q_proj`, `k_proj`, `v_proj` bias) alongside `tie_word_embeddings`.
+- **Qwen3**: Supports per-head **QK-Norm** (`q_norm`, `k_norm`) and custom `head_dim` decoupled from `d_model / num_heads`.
+- **Llama-3**: Supports `rope_scaling` (`"llama3"` wavelength-interpolated RoPE and `"linear"` scaling).
+- **Mistral**: Supports Mistral GQA + sliding-window/standard causal attention layouts.
+- **Caching & Conversion**: Pass `save_dit="model.dit"` to persist a compact **Tag 103** `.dit` snapshot immediately after loading, or pass `cache_dir` / `token` for Hugging Face Hub downloads.
+
+### `CausalLM.from_gguf(...)`
+
+Native Rust **GGUF v2/v3** parser with embedded `BpeTokenizer` extraction and **fused SIMD/CUDA dequant-GEMV** kernels:
+
+- Supports `F32`, `BF16`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` tensor quantizations without inflating full-precision weight matrices.
+- Automatically handles non-256-aligned tensors via an alignment auto-fallback path.
+- Defaults `max_seq_len=None` to the checkpoint's metadata context length (or overrides it when specified) and `kv_dtype="f16"` for half-size KV cache allocation.
+
 ## Key Methods
 
 | Method | Signature | Description |
 | :--- | :--- | :--- |
+| `from_pretrained` | `(repo_id_or_dir, device="auto", dtype="bf16", quant=None, max_seq_len=2048, kv_dtype="f16", save_dit=None, cache_dir=None, token=None) -> CausalLM` | Zero-dep loader for single/sharded `.safetensors` + `config.json` + `tokenizer.json`. |
+| `from_gguf` | `(path, device="auto", max_seq_len=None, kv_dtype="f16") -> CausalLM` | Native GGUF v2/v3 loader with fused SIMD/CUDA dequant-GEMV and embedded tokenizer. |
 | `forward` | `(input_ids, batch=None, seq_len=None, kv_caches=None) -> Tensor` | Computes next-token logits `(batch, seq_len, vocab_size)`. |
 | `new_kv_caches` | `(batch=1) -> list[KVCache]` | Allocates one `KVCache` per transformer layer. |
 | `train_steps` | `(input_ids, targets, batch=None, seq_len=None, steps=1, lr=1e-3, weight_decay=0.0, grad_clip=None) -> list[float]` | Zero-GIL multi-step AdamW + CrossEntropy training in Rust. |
-| `generate` | `(prompt_ids, max_new_tokens=32, temperature=1.0, top_k=0, top_p=1.0, seed=42) -> list[int]` | Zero-GIL autoregressive sampling with pre-allocated `KVCache`. |
-| `save` / `load` | `save(path)` / `CausalLM.load(path, device=None)` | Binary `.dit` persistence (Tag 101); also works with `ochreml.save()` / `ochreml.load()`. |
+| `generate` | `(prompt_ids, max_new_tokens=32, temperature=1.0, top_k=0, top_p=1.0, seed=42, eos_token_id=None, stop_token_ids=None, kv_dtype=None) -> list[int]` | Zero-GIL autoregressive sampling with pre-allocated `KVCache`. |
+| `generate_stream` | `(prompt_ids, max_new_tokens=64, temperature=0.7, top_k=40, top_p=0.9, eos_token_id=None, stop_token_ids=None, kv_dtype="f16", seed=42) -> Iterator[int]` | Incrementally yields generated token IDs one step at a time for streaming output. |
+| `save` / `load` | `save(path)` / `CausalLM.load(path, device=None)` | Binary `.dit` persistence (**Tag 101** / compact streaming **Tag 103**); also works with `ochreml.save()` / `ochreml.load()`. |
 | `to_dit_bytes` / `from_dit_bytes` | `to_dit_bytes() -> bytes` / `CausalLM.from_dit_bytes(data, device=None)` | In-memory `.dit` serialization. |
 
-## Usage Example
+## Usage Examples
+
+### Pretrained Inference & Streaming
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+# Load from Hugging Face Hub with BF16 weights + F16 KV cache and save a TAG 103 .dit copy
+lm = nn.CausalLM.from_pretrained(
+    "HuggingFaceTB/SmolLM2-135M-Instruct",
+    device="auto",
+    dtype="bf16",
+    kv_dtype="f16",
+    save_dit="smollm2.dit",
+)
+tok = lm.tokenizer  # Automatically attached from tokenizer.json (or GGUF metadata)
+
+prompt = tok.apply_chat_template(
+    [{"role": "user", "content": "Hello! Who are you?"}],
+    add_generation_prompt=True,
+)
+prompt_ids = tok.encode(prompt, add_special_tokens=False)
+
+decoder = tok.stream_decoder()
+for token_id in lm.generate_stream(prompt_ids, max_new_tokens=64, temperature=0.7, top_p=0.9):
+    chunk = decoder.push(token_id)
+    if chunk:
+        print(chunk, end="", flush=True)
+print(decoder.flush())
+```
+</PythonOnly>
+
+### From-Scratch Training & `.dit` Persistence
 
 <PythonOnly>
 ```python
@@ -92,3 +171,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 </RustOnly>
+
+See [BpeTokenizer, Quantization & KVCache](/docs/nn/transformer/tokenizer-quant) for quantization and KV-cache memory details, or the [LLM Inference Guide](/docs/nn/guides/llm-inference) for end-to-end Hugging Face, GGUF, and CLI serving workflows.

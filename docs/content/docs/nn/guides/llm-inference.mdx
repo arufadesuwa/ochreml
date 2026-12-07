@@ -1,0 +1,179 @@
+---
+title: Pretrained LLM Inference & Serving
+description: Run SmolLM2, Qwen2.5, Qwen3, Llama-3, and Mistral from Hugging Face safetensors, GGUF v2/v3, or TAG 103 .dit with streaming generation, quantized KV-cache, and OpenAI-compatible serving.
+---
+
+`ochreml.nn` lets you load and run real pretrained decoder-only LLMs directly in Rust — from **Hugging Face `.safetensors`**, **GGUF v2/v3**, or **`.dit` Tag 103** snapshots — with zero PyTorch, `transformers`, `tokenizers`, or `llama.cpp` dependencies `(＾▽＾)`.
+
+---
+
+## Supported Architectures & Loaders
+
+| Model Family | Key Features Supported | `from_pretrained` | `from_gguf` |
+| :--- | :--- | :---: | :---: |
+| **SmolLM2 / LLaMA** | `RMSNorm`, GQA, `SwiGLU`, `tie_word_embeddings` | Yes | Yes |
+| **Qwen2.5** | Attention Q/K/V projection biases (`q_proj`, `k_proj`, `v_proj`) + `tie_word_embeddings` | Yes | Yes |
+| **Qwen3** | Per-head **QK-Norm** (`q_norm`, `k_norm`) + custom `head_dim` | Yes | Yes |
+| **Llama-3** | Wavelength-interpolated `rope_scaling` (`"llama3"` & `"linear"`) | Yes | Yes |
+| **Mistral** | GQA + RoPE + SwiGLU causal decoder blocks | Yes | Yes |
+
+---
+
+## Option 1: Load from Hugging Face (`CausalLM.from_pretrained`)
+
+`CausalLM.from_pretrained()` reads `config.json`, `tokenizer.json`, and single or sharded `.safetensors` files (`model.safetensors` or `model.safetensors.index.json`) from a local directory or Hugging Face Hub repository ID.
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+lm = nn.CausalLM.from_pretrained(
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    device="auto",
+    dtype="bf16",
+    quant="q8_0",       # Optional runtime quantization: None, "q8_0", or "q4_0"
+    max_seq_len=2048,
+    kv_dtype="f16",     # "f32", "f16", or "q8_0"
+    save_dit="qwen2.5-0.5b-q8.dit",  # Persist compact TAG 103 .dit for instant reload
+    cache_dir=None,     # Custom HF cache directory (optional)
+    token=None,         # Hugging Face access token for gated repos (optional)
+)
+```
+</PythonOnly>
+
+### Parameters
+
+| Parameter | Default | Description |
+| :--- | :--- | :--- |
+| `repo_id_or_dir` | required | Hugging Face Hub repo ID (e.g. `"HuggingFaceTB/SmolLM2-135M-Instruct"`) or local checkpoint directory. |
+| `device` | `"auto"` | Target device (`"auto"`, `"cpu"`, `"cuda:0"`, `"wgpu"`, `"tpu"`). |
+| `dtype` | `"bf16"` | Compute / base weight dtype (`"bf16"`, `"f16"`, `"f32"`). |
+| `quant` | `None` | Optional weight quantization applied on load (`None`, `"q8_0"`, `"q4_0"`). |
+| `max_seq_len` | `2048` | Maximum sequence / KV-cache context length. |
+| `kv_dtype` | `"f16"` | KV-cache storage precision (`"f32"`, `"f16"`, or `"q8_0"`). |
+| `save_dit` | `None` | Optional path to save a compact streaming **Tag 103** `.dit` file after loading. |
+| `cache_dir` | `None` | Override download cache location for Hugging Face artifacts. |
+| `token` | `None` | Optional Bearer token for private or gated Hugging Face repositories. |
+
+<Callout type="info">
+Once converted via `save_dit="model.dit"`, subsequent runs can call `nn.CausalLM.load("model.dit", device="auto")` to skip `.safetensors` parsing and quantization completely.
+</Callout>
+
+---
+
+## Option 2: Load Native GGUF (`CausalLM.from_gguf`)
+
+`CausalLM.from_gguf()` parses **GGUF v2/v3** files natively in Rust, extracts the embedded `BpeTokenizer`, and runs **fused SIMD (CPU) and CUDA dequant-GEMV kernels** directly over quantized weights (`F32`, `BF16`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`).
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+lm = nn.CausalLM.from_gguf(
+    "qwen3-0.6b-q4_k_m.gguf",
+    device="auto",
+    max_seq_len=None,   # None uses the model's GGUF context length metadata
+    kv_dtype="q8_0",    # Compact 8-bit KV cache for lower memory footprint
+)
+tok = nn.BpeTokenizer.from_gguf("qwen3-0.6b-q4_k_m.gguf")
+```
+</PythonOnly>
+
+Non-256-aligned tensors in K-quantized GGUF checkpoints are handled automatically by OchreML's alignment auto-fallback path, ensuring Qwen, SmolLM2, Llama-3, and Mistral GGUF files execute cleanly without padding errors `(*≧ω≦*)`.
+
+---
+
+## Streaming Chat Generation (`BpeTokenizer` + `generate_stream`)
+
+Use `BpeTokenizer.apply_chat_template()` to format conversation turns, stream token IDs via `lm.generate_stream()`, and turn them into valid UTF-8 chunks with `nn.StreamDecoder`:
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+gguf_path = "smollm2-360m-q4_k_m.gguf"
+lm = nn.CausalLM.from_gguf(gguf_path, device="auto", kv_dtype="f16")
+tok = nn.BpeTokenizer.from_gguf(gguf_path)
+
+messages = [
+    {"role": "system", "content": "You are a helpful systems engineer."},
+    {"role": "user", "content": "Give 3 tips for low-latency Rust inference."},
+]
+prompt = tok.apply_chat_template(messages, add_generation_prompt=True)
+prompt_ids = tok.encode(prompt, add_special_tokens=False)
+
+decoder = nn.StreamDecoder(tok, skip_special_tokens=True)
+for token_id in lm.generate_stream(
+    prompt_ids,
+    max_new_tokens=256,
+    temperature=0.7,
+    top_k=40,
+    top_p=0.9,
+    seed=42,
+):
+    text = decoder.push(token_id)
+    if text:
+        print(text, end="", flush=True)
+
+remaining = decoder.flush()
+if remaining:
+    print(remaining, end="", flush=True)
+print()
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::nn::attention::{KVCache, KVCacheDType};
+use _ochreml::nn::transformer::CausalLM;
+use _ochreml::device::DeviceType;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let lm = CausalLM::new(Default::default(), DeviceType::Cpu, 42)?;
+    let mut cache = KVCache::new_with_dtype(1, 2, 512, 32, KVCacheDType::F16)?;
+    let _out = lm.forward_ids(&[1, 2, 3], 1, 3, Some(std::slice::from_mut(&mut cache)))?;
+    Ok(())
+}
+```
+</RustOnly>
+
+---
+
+## Interactive CLI Chat & OpenAI-Compatible Server
+
+You can run any `.dit`, `.gguf`, or Hugging Face checkpoint directly from your terminal with zero Python boilerplate `(o´∀｀o)`:
+
+```bash
+# Interactive terminal chat with live tok/s & Peak RSS telemetry
+ochreml chat qwen3-0.6b-q4_k_m.gguf
+
+# Single-shot prompt mode
+ochreml chat HuggingFaceTB/SmolLM2-135M-Instruct --prompt "Summarize BPE tokenization."
+
+# OpenAI-compatible HTTP server (/health, /v1/models, /v1/chat/completions SSE & JSON)
+ochreml serve qwen3-0.6b-q4_k_m.gguf --openai --port 8000
+```
+
+Inside `ochreml chat`, use `/reset` to clear conversation history and KV caches, `/stats` to inspect throughput and Peak RSS memory, and `/quit` to exit.
+
+---
+
+## Next Steps
+
+<Cards>
+  <Card
+    title="CausalLM Reference"
+    description="Full API reference for CausalLM constructors, from_pretrained, from_gguf, generate_stream, and .dit Tags."
+    href="/docs/nn/transformer/causal-lm"
+  />
+  <Card
+    title="BpeTokenizer, Quantization & KVCache"
+    description="Deep dive into BpeTokenizer, StreamDecoder, fused dequant-GEMV kernels, quantized KVCache, and TAG 103."
+    href="/docs/nn/transformer/tokenizer-quant"
+  />
+  <Card
+    title="ochreml CLI"
+    description="Terminal chat, OpenAI-compatible HTTP serving, dataset profiling, and .dit verification."
+    href="/docs/cli"
+  />
+</Cards>

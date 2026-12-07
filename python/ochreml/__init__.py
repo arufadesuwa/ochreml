@@ -19,7 +19,7 @@ if "TPU_LIBRARY_PATH" not in _os.environ and "PJRT_PLUGIN_LIBRARY_PATH" not in _
     except Exception:
         pass
 
-__version__ = "0.3.8b2"
+__version__ = "0.3.8b3"
 
 _DEFAULT_DEVICE: str = "auto"
 _DIT_MAGIC = b"DIT\x01"
@@ -299,8 +299,9 @@ _DIT_TAG_REGISTRY: Dict[int, Tuple[str, str, str]] = {
     97: (".feature_selection", "SelectKBest", "SelectKBest"),
     98: (".feature_selection", "SelectPercentile", "SelectPercentile"),
     100: (".nn", "Sequential", "__nn__"),
-    101: (".nn", "CausalLM", "__nn__"),
+    101: (".nn", "CausalLM", "__load__"),
     102: (".nn", "LoRAAdapterState", "__nn__"),
+    103: (".nn", "CausalLM", "__load__"),
     110: (".rl", "EpsilonGreedy", "__rl__"),
     111: (".rl", "UCB1", "__rl__"),
     112: (".rl", "ThompsonSampling", "__rl__"),
@@ -549,10 +550,10 @@ def load(path: str, device: Optional[str] = None) -> Any:
     """
     path_str = _validate_dit_path(path)
     with open(path_str, "rb") as f:
-        data = f.read()
+        header = f.read(5)
 
-    if data.startswith(_DIT_MAGIC) and len(data) >= 5:
-        tag = data[4]
+    if len(header) >= 5 and header.startswith(_DIT_MAGIC):
+        tag = header[4]
         target_dev = device or get_default_device()
         entry = _DIT_TAG_REGISTRY.get(tag)
         if entry is None:
@@ -562,12 +563,17 @@ def load(path: str, device: Optional[str] = None) -> Any:
         py_cls = getattr(mod, py_cls_name)
         if mode == "__load__":
             return py_cls.load(path_str, target_dev)
+        with open(path_str, "rb") as f:
+            data = f.read()
         if mode in ("__nn__", "__rl__"):
             return py_cls.from_dit_bytes(data, device=target_dev)
         from . import _ochreml
 
         rust_cls = getattr(_ochreml, mode)
         return py_cls._from_rust(rust_cls.from_bytes(data, target_dev), target_dev)
+
+    with open(path_str, "rb") as f:
+        data = f.read()
 
     # Fallback if the .dit file was written via joblib.dump or pickle.dump
     try:

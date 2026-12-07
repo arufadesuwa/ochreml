@@ -1,0 +1,2113 @@
+// OchreML GGML-Compatible Quantized Tensor Storage & Fused Dequant-GEMV (*≧ω≦*)
+// Supports F32, BF16, F16, Q8_0, Q4_0, Q4_K, and Q6_K with exact GGML block layouts,
+// runtime-dispatched x86_64 AVX2+FMA / aarch64 NEON / portable scalar dot kernels,
+// and Rayon row-parallel matvec / matmul_nt execution.
+
+use crate::device::DeviceType;
+use crate::error::{OchreError, OchreResult};
+use crate::nn::dtype::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
+use rayon::prelude::*;
+
+/// Minimum matrix element count (`rows * cols`) before enabling Rayon row parallelism.
+const QUANT_RAYON_THRESHOLD: usize = 16_384;
+
+/// GGML-compatible weight quantization formats supported by OchreML (＾▽＾).
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantType {
+    F32,
+    BF16,
+    F16,
+    Q8_0,
+    Q4_0,
+    Q4_K,
+    Q6_K,
+}
+
+impl QuantType {
+    /// Returns the compact binary `.dit` tag for this quantization format.
+    #[inline]
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            QuantType::F32 => 0,
+            QuantType::BF16 => 1,
+            QuantType::F16 => 2,
+            QuantType::Q8_0 => 3,
+            QuantType::Q4_0 => 4,
+            QuantType::Q4_K => 5,
+            QuantType::Q6_K => 6,
+        }
+    }
+
+    /// Reconstructs a `QuantType` from its `.dit` binary tag.
+    pub fn from_tag(tag: u8) -> OchreResult<Self> {
+        match tag {
+            0 => Ok(QuantType::F32),
+            1 => Ok(QuantType::BF16),
+            2 => Ok(QuantType::F16),
+            3 => Ok(QuantType::Q8_0),
+            4 => Ok(QuantType::Q4_0),
+            5 => Ok(QuantType::Q4_K),
+            6 => Ok(QuantType::Q6_K),
+            _ => Err(OchreError::InvalidParameter(format!(
+                "Unknown QuantType tag {tag}; expected 0..=6"
+            ))),
+        }
+    }
+
+    /// Parses a user-facing quantization name (e.g., `"q4_k_m"`, `"q8_0"`, `"bf16"`).
+    pub fn from_str_name(s: &str) -> OchreResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f32" | "float32" => Ok(QuantType::F32),
+            "bf16" | "bfloat16" => Ok(QuantType::BF16),
+            "f16" | "float16" => Ok(QuantType::F16),
+            "q8_0" => Ok(QuantType::Q8_0),
+            "q4_0" => Ok(QuantType::Q4_0),
+            "q4_k" | "q4_k_m" => Ok(QuantType::Q4_K),
+            "q6_k" => Ok(QuantType::Q6_K),
+            other => Err(OchreError::InvalidParameter(format!(
+                "Unsupported quantization type '{other}'. Supported: f32, bf16, f16, q8_0, q4_0, q4_k, q4_k_m, q6_k"
+            ))),
+        }
+    }
+
+    /// Number of scalar elements per quantization block.
+    #[inline]
+    pub const fn block_size(self) -> usize {
+        match self {
+            QuantType::F32 | QuantType::BF16 | QuantType::F16 => 1,
+            QuantType::Q8_0 | QuantType::Q4_0 => 32,
+            QuantType::Q4_K | QuantType::Q6_K => 256,
+        }
+    }
+
+    /// Byte size of a single quantization block.
+    #[inline]
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            QuantType::F32 => 4,
+            QuantType::BF16 | QuantType::F16 => 2,
+            QuantType::Q8_0 => 34,
+            QuantType::Q4_0 => 18,
+            QuantType::Q4_K => 144,
+            QuantType::Q6_K => 210,
+        }
+    }
+
+    /// Validates `cols > 0` and block-size alignment, returning the byte stride per row.
+    pub fn row_bytes(self, cols: usize) -> OchreResult<usize> {
+        let bs = self.block_size();
+        if cols == 0 || !cols.is_multiple_of(bs) {
+            return Err(OchreError::InvalidParameter(format!(
+                "Column count {cols} must be > 0 and divisible by block size {bs} for QuantType::{self}"
+            )));
+        }
+        (cols / bs)
+            .checked_mul(self.block_bytes())
+            .ok_or_else(|| OchreError::InvalidParameter("Row byte size overflow".to_string()))
+    }
+}
+
+impl std::fmt::Display for QuantType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            QuantType::F32 => "f32",
+            QuantType::BF16 => "bf16",
+            QuantType::F16 => "f16",
+            QuantType::Q8_0 => "q8_0",
+            QuantType::Q4_0 => "q4_0",
+            QuantType::Q4_K => "q4_k",
+            QuantType::Q6_K => "q6_k",
+        };
+        write!(f, "{name}")
+    }
+}
+
+/// Resolves a compatible `QuantType` when `cols` does not align to the requested block size (＾ω＾).
+pub fn resolve_tensor_quant(requested: QuantType, cols: usize) -> QuantType {
+    match requested {
+        QuantType::Q4_K | QuantType::Q6_K => {
+            if cols.is_multiple_of(256) {
+                requested
+            } else if cols.is_multiple_of(32) {
+                QuantType::Q8_0
+            } else {
+                QuantType::F16
+            }
+        }
+        QuantType::Q8_0 | QuantType::Q4_0 => {
+            if cols.is_multiple_of(32) {
+                requested
+            } else {
+                QuantType::F16
+            }
+        }
+        QuantType::F32 | QuantType::BF16 | QuantType::F16 => requested,
+    }
+}
+
+/// Row-major quantized weight matrix `[rows, cols]` with GGML block layout (＾▽＾).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuantizedMatrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub qtype: QuantType,
+    pub data: Vec<u8>,
+}
+
+impl QuantizedMatrix {
+    /// Wraps pre-packed quantized bytes after validating alignment and exact byte length.
+    pub fn from_raw(
+        rows: usize,
+        cols: usize,
+        qtype: QuantType,
+        data: Vec<u8>,
+    ) -> OchreResult<Self> {
+        let row_bytes = qtype.row_bytes(cols)?;
+        let expected = rows.checked_mul(row_bytes).ok_or_else(|| {
+            OchreError::InvalidParameter("QuantizedMatrix byte length overflow".to_string())
+        })?;
+        if data.len() != expected {
+            return Err(OchreError::InvalidParameter(format!(
+                "QuantizedMatrix byte length mismatch for {rows}x{cols} ({qtype}): expected {expected} bytes, got {}",
+                data.len()
+            )));
+        }
+        Ok(Self {
+            rows,
+            cols,
+            qtype,
+            data,
+        })
+    }
+
+    /// Quantizes a contiguous row-major `[rows, cols]` `f32` matrix into `qtype`.
+    pub fn quantize_from_f32(
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        qtype: QuantType,
+    ) -> OchreResult<Self> {
+        let row_bytes = qtype.row_bytes(cols)?;
+        let expected_elems = rows.checked_mul(cols).ok_or_else(|| {
+            OchreError::InvalidParameter("QuantizedMatrix element count overflow".to_string())
+        })?;
+        if data.len() != expected_elems {
+            return Err(OchreError::InvalidParameter(format!(
+                "Source f32 length mismatch for {rows}x{cols}: expected {expected_elems}, got {}",
+                data.len()
+            )));
+        }
+        let total_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+            OchreError::InvalidParameter("QuantizedMatrix byte length overflow".to_string())
+        })?;
+        let mut packed = vec![0u8; total_bytes];
+
+        if rows > 0 {
+            if expected_elems >= QUANT_RAYON_THRESHOLD && rows > 1 {
+                packed
+                    .par_chunks_mut(row_bytes)
+                    .zip(data.par_chunks(cols))
+                    .for_each(|(dst_row, src_row)| {
+                        quantize_row(src_row, dst_row, qtype);
+                    });
+            } else {
+                for (dst_row, src_row) in packed.chunks_mut(row_bytes).zip(data.chunks_exact(cols))
+                {
+                    quantize_row(src_row, dst_row, qtype);
+                }
+            }
+        }
+
+        Ok(Self {
+            rows,
+            cols,
+            qtype,
+            data: packed,
+        })
+    }
+
+    /// Total byte size of the quantized payload.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Dequantizes a single row `row` into `out[..self.cols]` (useful for embedding lookups).
+    pub fn gather_row_f32(&self, row: usize, out: &mut [f32]) -> OchreResult<()> {
+        if row >= self.rows {
+            return Err(OchreError::InvalidParameter(format!(
+                "Row index {row} out of bounds for QuantizedMatrix with {} rows",
+                self.rows
+            )));
+        }
+        if out.len() != self.cols {
+            return Err(OchreError::InvalidParameter(format!(
+                "Output slice length {} must equal matrix cols {}",
+                out.len(),
+                self.cols
+            )));
+        }
+        let row_bytes = self.qtype.row_bytes(self.cols)?;
+        let start = row * row_bytes;
+        dequantize_row(&self.data[start..start + row_bytes], out, self.qtype);
+        Ok(())
+    }
+
+    /// Computes fused dequantized matrix-vector product `out = W * x`.
+    pub fn matvec_f32(&self, x: &[f32], out: &mut [f32], device: &DeviceType) -> OchreResult<()> {
+        if x.len() != self.cols {
+            return Err(OchreError::MatvecDimensionMismatch {
+                cols: self.cols,
+                len: x.len(),
+            });
+        }
+        if out.len() != self.rows {
+            return Err(OchreError::DimensionMismatch {
+                expected_rows: self.rows,
+                expected_cols: 1,
+                actual_rows: out.len(),
+                actual_cols: 1,
+            });
+        }
+        if self.rows == 0 {
+            return Ok(());
+        }
+
+        #[cfg(feature = "cuda-dynamic")]
+        if matches!(device, DeviceType::Gpu(_) | DeviceType::MultiGpu(_)) {
+            let gpu_id = match device {
+                DeviceType::Gpu(id) => *id,
+                DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
+                _ => 0,
+            };
+            if let Some(res) = crate::backends::cuda_nn::cuda_quant_matvec_f32(
+                gpu_id, &self.data, self.rows, self.cols, self.qtype, x, out,
+            ) {
+                return res;
+            }
+        }
+        let _ = device;
+
+        let row_bytes = self.qtype.row_bytes(self.cols)?;
+        let isa = detect_quant_isa();
+        let elems = self.rows.saturating_mul(self.cols);
+
+        if elems >= QUANT_RAYON_THRESHOLD && self.rows > 1 {
+            let chunk_rows = (self.rows / (rayon::current_num_threads() * 4)).clamp(1, 32);
+            out.par_chunks_mut(chunk_rows)
+                .zip(self.data.par_chunks(chunk_rows * row_bytes))
+                .for_each(|(out_chunk, data_chunk)| {
+                    for (dst, w_row) in out_chunk.iter_mut().zip(data_chunk.chunks_exact(row_bytes))
+                    {
+                        *dst = dot_row_dispatch(w_row, x, self.qtype, isa);
+                    }
+                });
+        } else {
+            for (dst, w_row) in out.iter_mut().zip(self.data.chunks_exact(row_bytes)) {
+                *dst = dot_row_dispatch(w_row, x, self.qtype, isa);
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes fused dequantized matrix-matrix product `out = x * W^T` for `x: [seq_len, cols]`.
+    pub fn matmul_nt_f32(
+        &self,
+        x: &[f32],
+        seq_len: usize,
+        out: &mut [f32],
+        device: &DeviceType,
+    ) -> OchreResult<()> {
+        let expected_x = seq_len.checked_mul(self.cols).ok_or_else(|| {
+            OchreError::InvalidParameter("Input activation size overflow".to_string())
+        })?;
+        let expected_out = seq_len.checked_mul(self.rows).ok_or_else(|| {
+            OchreError::InvalidParameter("Output activation size overflow".to_string())
+        })?;
+        if x.len() != expected_x {
+            return Err(OchreError::InvalidParameter(format!(
+                "Input x length {} must equal seq_len ({seq_len}) * cols ({})",
+                x.len(),
+                self.cols
+            )));
+        }
+        if out.len() != expected_out {
+            return Err(OchreError::InvalidParameter(format!(
+                "Output length {} must equal seq_len ({seq_len}) * rows ({})",
+                out.len(),
+                self.rows
+            )));
+        }
+        if seq_len == 0 || self.rows == 0 {
+            return Ok(());
+        }
+        if seq_len == 1 {
+            return self.matvec_f32(x, out, device);
+        }
+
+        let row_bytes = self.qtype.row_bytes(self.cols)?;
+        let isa = detect_quant_isa();
+        let total_work = seq_len.saturating_mul(self.rows).saturating_mul(self.cols);
+
+        if seq_len >= rayon::current_num_threads() && total_work >= QUANT_RAYON_THRESHOLD {
+            out.par_chunks_mut(self.rows)
+                .zip(x.par_chunks_exact(self.cols))
+                .for_each(|(out_tok, x_tok)| {
+                    for (dst, w_row) in out_tok.iter_mut().zip(self.data.chunks_exact(row_bytes)) {
+                        *dst = dot_row_dispatch(w_row, x_tok, self.qtype, isa);
+                    }
+                });
+        } else {
+            for (out_tok, x_tok) in out
+                .chunks_exact_mut(self.rows)
+                .zip(x.chunks_exact(self.cols))
+            {
+                if self.rows.saturating_mul(self.cols) >= QUANT_RAYON_THRESHOLD && self.rows > 1 {
+                    let chunk_rows = (self.rows / (rayon::current_num_threads() * 4)).clamp(1, 32);
+                    out_tok
+                        .par_chunks_mut(chunk_rows)
+                        .zip(self.data.par_chunks(chunk_rows * row_bytes))
+                        .for_each(|(out_chunk, data_chunk)| {
+                            for (dst, w_row) in
+                                out_chunk.iter_mut().zip(data_chunk.chunks_exact(row_bytes))
+                            {
+                                *dst = dot_row_dispatch(w_row, x_tok, self.qtype, isa);
+                            }
+                        });
+                } else {
+                    for (dst, w_row) in out_tok.iter_mut().zip(self.data.chunks_exact(row_bytes)) {
+                        *dst = dot_row_dispatch(w_row, x_tok, self.qtype, isa);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Runtime ISA Detection
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum QuantIsa {
+    Scalar,
+    Avx2Fma,
+    Avx2FmaF16c,
+    Neon,
+}
+
+#[inline]
+fn detect_quant_isa() -> QuantIsa {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            if std::arch::is_x86_feature_detected!("f16c") {
+                return QuantIsa::Avx2FmaF16c;
+            }
+            return QuantIsa::Avx2Fma;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return QuantIsa::Neon;
+        }
+    }
+    QuantIsa::Scalar
+}
+
+// ============================================================================
+// GGML Block Helpers (Q4_K scale/min unpacking, Quantize & Dequantize)
+// ============================================================================
+
+#[inline]
+fn get_scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 0x3F, scales[j + 4] & 0x3F)
+    } else {
+        let d = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (d, m)
+    }
+}
+
+#[inline]
+fn pack_scale_min_k4(sc: &[u8; 8], mn: &[u8; 8]) -> [u8; 12] {
+    let mut scales = [0u8; 12];
+    for j in 0..4 {
+        scales[j] = sc[j] & 0x3F;
+        scales[j + 4] = mn[j] & 0x3F;
+    }
+    for j in 4..8 {
+        scales[j + 4] = (sc[j] & 0x0F) | ((mn[j] & 0x0F) << 4);
+        scales[j - 4] |= ((sc[j] >> 4) & 0x03) << 6;
+        scales[j] |= ((mn[j] >> 4) & 0x03) << 6;
+    }
+    scales
+}
+
+#[inline]
+fn read_f16_le(bytes: &[u8]) -> f32 {
+    f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn quantize_row(src: &[f32], dst: &mut [u8], qtype: QuantType) {
+    match qtype {
+        QuantType::F32 => {
+            for (chunk, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        QuantType::BF16 => {
+            for (chunk, &val) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
+                chunk.copy_from_slice(&f32_to_bf16(val).to_le_bytes());
+            }
+        }
+        QuantType::F16 => {
+            for (chunk, &val) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
+                chunk.copy_from_slice(&f32_to_f16(val).to_le_bytes());
+            }
+        }
+        QuantType::Q8_0 => {
+            for (blk, x_blk) in dst
+                .as_chunks_mut::<34>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<32>().0.iter())
+            {
+                quantize_block_q8_0(x_blk, blk);
+            }
+        }
+        QuantType::Q4_0 => {
+            for (blk, x_blk) in dst
+                .as_chunks_mut::<18>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<32>().0.iter())
+            {
+                quantize_block_q4_0(x_blk, blk);
+            }
+        }
+        QuantType::Q4_K => {
+            for (blk, x_blk) in dst
+                .as_chunks_mut::<144>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<256>().0.iter())
+            {
+                quantize_block_q4_k(x_blk, blk);
+            }
+        }
+        QuantType::Q6_K => {
+            for (blk, x_blk) in dst
+                .as_chunks_mut::<210>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<256>().0.iter())
+            {
+                quantize_block_q6_k(x_blk, blk);
+            }
+        }
+    }
+}
+
+fn quantize_block_q8_0(src: &[f32], blk: &mut [u8]) {
+    let mut amax = 0.0f32;
+    for &v in src {
+        let av = v.abs();
+        if av > amax {
+            amax = av;
+        }
+    }
+    let d = amax / 127.0;
+    let d_u16 = f32_to_f16(d);
+    blk[0..2].copy_from_slice(&d_u16.to_le_bytes());
+    let d_eff = f16_to_f32(d_u16);
+    let inv_d = if d_eff != 0.0 { 1.0 / d_eff } else { 0.0 };
+    for (dst_byte, &v) in blk[2..34].iter_mut().zip(src.iter()) {
+        let q = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
+        *dst_byte = q as u8;
+    }
+}
+
+fn quantize_block_q4_0(src: &[f32], blk: &mut [u8]) {
+    let mut amax = 0.0f32;
+    let mut max_signed = 0.0f32;
+    for &v in src {
+        let av = v.abs();
+        if av > amax {
+            amax = av;
+            max_signed = v;
+        }
+    }
+    // GGML Q4_0 stores unsigned 4-bit nibbles offset by -8 (range -8..=+7).
+    let d = max_signed / -8.0;
+    let d_u16 = f32_to_f16(d);
+    blk[0..2].copy_from_slice(&d_u16.to_le_bytes());
+    let d_eff = f16_to_f32(d_u16);
+    let inv_d = if d_eff != 0.0 { 1.0 / d_eff } else { 0.0 };
+    for j in 0..16 {
+        let x0 = (src[j] * inv_d + 8.0).round().clamp(0.0, 15.0) as u8;
+        let x1 = (src[j + 16] * inv_d + 8.0).round().clamp(0.0, 15.0) as u8;
+        blk[2 + j] = x0 | (x1 << 4);
+    }
+}
+
+fn quantize_block_q4_k(src: &[f32], blk: &mut [u8]) {
+    let mut sub_scales = [0.0f32; 8];
+    let mut sub_mins = [0.0f32; 8];
+    let mut max_scale = 0.0f32;
+    let mut max_min = 0.0f32;
+
+    for (b, sub) in src.as_chunks::<32>().0.iter().enumerate() {
+        let mut min_v = 0.0f32;
+        let mut max_v = sub[0];
+        for &v in sub {
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let m = (-min_v).max(0.0);
+        let sc = ((max_v + m) / 15.0).max(0.0);
+        sub_scales[b] = sc;
+        sub_mins[b] = m;
+        if sc > max_scale {
+            max_scale = sc;
+        }
+        if m > max_min {
+            max_min = m;
+        }
+    }
+
+    let d_u16 = f32_to_f16(max_scale / 63.0);
+    let dmin_u16 = f32_to_f16(max_min / 63.0);
+    blk[0..2].copy_from_slice(&d_u16.to_le_bytes());
+    blk[2..4].copy_from_slice(&dmin_u16.to_le_bytes());
+
+    let d_eff = f16_to_f32(d_u16);
+    let dmin_eff = f16_to_f32(dmin_u16);
+    let inv_d = if d_eff > 0.0 { 1.0 / d_eff } else { 0.0 };
+    let inv_dmin = if dmin_eff > 0.0 { 1.0 / dmin_eff } else { 0.0 };
+
+    let mut sc_q = [0u8; 8];
+    let mut mn_q = [0u8; 8];
+    for b in 0..8 {
+        sc_q[b] = (sub_scales[b] * inv_d).round().clamp(0.0, 63.0) as u8;
+        mn_q[b] = (sub_mins[b] * inv_dmin).round().clamp(0.0, 63.0) as u8;
+    }
+
+    let packed_scales = pack_scale_min_k4(&sc_q, &mn_q);
+    blk[4..16].copy_from_slice(&packed_scales);
+
+    let qs = &mut blk[16..144];
+    for chunk in 0..4 {
+        let is0 = chunk * 2;
+        let is1 = is0 + 1;
+        let d1 = d_eff * (sc_q[is0] as f32);
+        let m1 = dmin_eff * (mn_q[is0] as f32);
+        let d2 = d_eff * (sc_q[is1] as f32);
+        let m2 = dmin_eff * (mn_q[is1] as f32);
+        let inv_d1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+        let inv_d2 = if d2 > 0.0 { 1.0 / d2 } else { 0.0 };
+
+        let x_lo = &src[chunk * 64..chunk * 64 + 32];
+        let x_hi = &src[chunk * 64 + 32..chunk * 64 + 64];
+        let q_dst = &mut qs[chunk * 32..chunk * 32 + 32];
+        for l in 0..32 {
+            let q0 = ((x_lo[l] + m1) * inv_d1).round().clamp(0.0, 15.0) as u8;
+            let q1 = ((x_hi[l] + m2) * inv_d2).round().clamp(0.0, 15.0) as u8;
+            q_dst[l] = q0 | (q1 << 4);
+        }
+    }
+}
+
+fn quantize_block_q6_k(src: &[f32], blk: &mut [u8]) {
+    let mut sub_scales = [0.0f32; 16];
+    let mut max_sub = 0.0f32;
+    for (ib, sub) in src.as_chunks::<16>().0.iter().enumerate() {
+        let mut amax = 0.0f32;
+        for &v in sub {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let sc = amax / 31.0;
+        sub_scales[ib] = sc;
+        if sc > max_sub {
+            max_sub = sc;
+        }
+    }
+
+    let d_u16 = f32_to_f16(max_sub / 127.0);
+    blk[208..210].copy_from_slice(&d_u16.to_le_bytes());
+    let d_eff = f16_to_f32(d_u16);
+    let inv_d = if d_eff != 0.0 { 1.0 / d_eff } else { 0.0 };
+
+    let mut q_u6 = [32u8; 256];
+    for (ib, sub) in src.as_chunks::<16>().0.iter().enumerate() {
+        let sc_i8 = (sub_scales[ib] * inv_d).round().clamp(-127.0, 127.0) as i8;
+        blk[192 + ib] = sc_i8 as u8;
+        let eff = d_eff * (sc_i8 as f32);
+        let inv_eff = if eff != 0.0 { 1.0 / eff } else { 0.0 };
+        for (j, &v) in sub.iter().enumerate() {
+            let q_signed = (v * inv_eff).round().clamp(-32.0, 31.0) as i32;
+            q_u6[ib * 16 + j] = (q_signed + 32) as u8;
+        }
+    }
+
+    let (ql_all, rest) = blk.split_at_mut(128);
+    let qh_all = &mut rest[..64];
+    for h in 0..2 {
+        let q_base = &q_u6[h * 128..(h + 1) * 128];
+        let ql = &mut ql_all[h * 64..(h + 1) * 64];
+        let qh = &mut qh_all[h * 32..(h + 1) * 32];
+        for l in 0..32 {
+            let u1 = q_base[l];
+            let u2 = q_base[l + 32];
+            let u3 = q_base[l + 64];
+            let u4 = q_base[l + 96];
+            ql[l] = (u1 & 0x0F) | ((u3 & 0x0F) << 4);
+            ql[l + 32] = (u2 & 0x0F) | ((u4 & 0x0F) << 4);
+            qh[l] = ((u1 >> 4) & 0x03)
+                | (((u2 >> 4) & 0x03) << 2)
+                | (((u3 >> 4) & 0x03) << 4)
+                | (((u4 >> 4) & 0x03) << 6);
+        }
+    }
+}
+
+fn dequantize_row(src: &[u8], out: &mut [f32], qtype: QuantType) {
+    match qtype {
+        QuantType::F32 => {
+            for (dst, chunk) in out.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+                *dst = f32::from_le_bytes(*chunk);
+            }
+        }
+        QuantType::BF16 => {
+            for (dst, chunk) in out.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
+                *dst = bf16_to_f32(u16::from_le_bytes(*chunk));
+            }
+        }
+        QuantType::F16 => {
+            for (dst, chunk) in out.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
+                *dst = read_f16_le(chunk);
+            }
+        }
+        QuantType::Q8_0 => {
+            for (blk, dst) in src
+                .as_chunks::<34>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0.iter_mut())
+            {
+                let d = read_f16_le(&blk[0..2]);
+                for (o, &qb) in dst.iter_mut().zip(blk[2..34].iter()) {
+                    *o = d * ((qb as i8) as f32);
+                }
+            }
+        }
+        QuantType::Q4_0 => {
+            for (blk, dst) in src
+                .as_chunks::<18>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0.iter_mut())
+            {
+                let d = read_f16_le(&blk[0..2]);
+                for (j, &packed) in blk[2..18].iter().enumerate() {
+                    let x0 = ((packed & 0x0F) as i32 - 8) as f32;
+                    let x1 = ((packed >> 4) as i32 - 8) as f32;
+                    dst[j] = d * x0;
+                    dst[j + 16] = d * x1;
+                }
+            }
+        }
+        QuantType::Q4_K => {
+            for (blk, dst) in src
+                .as_chunks::<144>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<256>().0.iter_mut())
+            {
+                let d = read_f16_le(&blk[0..2]);
+                let dmin = read_f16_le(&blk[2..4]);
+                let mut scales = [0u8; 12];
+                scales.copy_from_slice(&blk[4..16]);
+                let qs = &blk[16..144];
+                for chunk in 0..4 {
+                    let (sc0, mn0) = get_scale_min_k4(chunk * 2, &scales);
+                    let (sc1, mn1) = get_scale_min_k4(chunk * 2 + 1, &scales);
+                    let d1 = d * (sc0 as f32);
+                    let m1 = dmin * (mn0 as f32);
+                    let d2 = d * (sc1 as f32);
+                    let m2 = dmin * (mn1 as f32);
+                    let q_slice = &qs[chunk * 32..chunk * 32 + 32];
+                    let y_lo = &mut dst[chunk * 64..chunk * 64 + 32];
+                    for (o, &qb) in y_lo.iter_mut().zip(q_slice.iter()) {
+                        *o = d1 * ((qb & 0x0F) as f32) - m1;
+                    }
+                    let y_hi = &mut dst[chunk * 64 + 32..chunk * 64 + 64];
+                    for (o, &qb) in y_hi.iter_mut().zip(q_slice.iter()) {
+                        *o = d2 * ((qb >> 4) as f32) - m2;
+                    }
+                }
+            }
+        }
+        QuantType::Q6_K => {
+            for (blk, dst) in src
+                .as_chunks::<210>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<256>().0.iter_mut())
+            {
+                let ql_all = &blk[0..128];
+                let qh_all = &blk[128..192];
+                let sc_all = &blk[192..208];
+                let d = read_f16_le(&blk[208..210]);
+                for h in 0..2 {
+                    let ql = &ql_all[h * 64..(h + 1) * 64];
+                    let qh = &qh_all[h * 32..(h + 1) * 32];
+                    let sc = &sc_all[h * 8..(h + 1) * 8];
+                    let y = &mut dst[h * 128..(h + 1) * 128];
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32;
+                        let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                        let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                        let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                        y[l] = d * ((sc[is] as i8) as f32) * (q1 as f32);
+                        y[l + 32] = d * ((sc[is + 2] as i8) as f32) * (q2 as f32);
+                        y[l + 64] = d * ((sc[is + 4] as i8) as f32) * (q3 as f32);
+                        y[l + 96] = d * ((sc[is + 6] as i8) as f32) * (q4 as f32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Portable Scalar Fused Dot Kernels
+// ============================================================================
+
+#[inline]
+fn dot_row_dispatch(w_row: &[u8], x: &[f32], qtype: QuantType, isa: QuantIsa) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    match isa {
+        QuantIsa::Avx2FmaF16c => {
+            // SAFETY: `detect_quant_isa()` verified runtime AVX2, FMA, and F16C support.
+            return unsafe { avx2::dot_row(w_row, x, qtype, true) };
+        }
+        QuantIsa::Avx2Fma => {
+            // SAFETY: `detect_quant_isa()` verified runtime AVX2 and FMA support.
+            return unsafe { avx2::dot_row(w_row, x, qtype, false) };
+        }
+        QuantIsa::Neon | QuantIsa::Scalar => {}
+    }
+    #[cfg(target_arch = "aarch64")]
+    if isa == QuantIsa::Neon {
+        // SAFETY: `detect_quant_isa()` verified runtime NEON support.
+        return unsafe { neon::dot_row(w_row, x, qtype) };
+    }
+    let _ = isa;
+    dot_row_scalar(w_row, x, qtype)
+}
+
+fn dot_row_scalar(w_row: &[u8], x: &[f32], qtype: QuantType) -> f32 {
+    match qtype {
+        QuantType::F32 => dot_f32_scalar(w_row, x),
+        QuantType::BF16 => dot_bf16_scalar(w_row, x),
+        QuantType::F16 => dot_f16_scalar(w_row, x),
+        QuantType::Q8_0 => dot_q8_0_scalar(w_row, x),
+        QuantType::Q4_0 => dot_q4_0_scalar(w_row, x),
+        QuantType::Q4_K => dot_q4_k_scalar(w_row, x),
+        QuantType::Q6_K => dot_q6_k_scalar(w_row, x),
+    }
+}
+
+#[inline]
+fn dot_f32_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut i = 0;
+    let n = x.len();
+    while i + 4 <= n {
+        let off = i * 4;
+        let w0 = f32::from_le_bytes([w_row[off], w_row[off + 1], w_row[off + 2], w_row[off + 3]]);
+        let w1 = f32::from_le_bytes([
+            w_row[off + 4],
+            w_row[off + 5],
+            w_row[off + 6],
+            w_row[off + 7],
+        ]);
+        let w2 = f32::from_le_bytes([
+            w_row[off + 8],
+            w_row[off + 9],
+            w_row[off + 10],
+            w_row[off + 11],
+        ]);
+        let w3 = f32::from_le_bytes([
+            w_row[off + 12],
+            w_row[off + 13],
+            w_row[off + 14],
+            w_row[off + 15],
+        ]);
+        s0 += w0 * x[i];
+        s1 += w1 * x[i + 1];
+        s2 += w2 * x[i + 2];
+        s3 += w3 * x[i + 3];
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        let off = i * 4;
+        let w = f32::from_le_bytes([w_row[off], w_row[off + 1], w_row[off + 2], w_row[off + 3]]);
+        sum += w * x[i];
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn dot_bf16_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (chunk, &xv) in w_row.as_chunks::<2>().0.iter().zip(x.iter()) {
+        sum += bf16_to_f32(u16::from_le_bytes(*chunk)) * xv;
+    }
+    sum
+}
+
+#[inline]
+fn dot_f16_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (chunk, &xv) in w_row.as_chunks::<2>().0.iter().zip(x.iter()) {
+        sum += read_f16_le(chunk) * xv;
+    }
+    sum
+}
+
+#[inline]
+fn dot_q8_0_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (blk, x_blk) in w_row
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
+        let d = read_f16_le(&blk[0..2]);
+        let mut sum = 0.0f32;
+        for (&qb, &xv) in blk[2..34].iter().zip(x_blk.iter()) {
+            sum += ((qb as i8) as f32) * xv;
+        }
+        total += d * sum;
+    }
+    total
+}
+
+#[inline]
+fn dot_q4_0_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (blk, x_blk) in w_row
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<32>().0.iter())
+    {
+        let d = read_f16_le(&blk[0..2]);
+        let mut sum = 0.0f32;
+        for (j, &packed) in blk[2..18].iter().enumerate() {
+            let x0 = ((packed & 0x0F) as i32 - 8) as f32;
+            let x1 = ((packed >> 4) as i32 - 8) as f32;
+            sum += x0 * x_blk[j] + x1 * x_blk[j + 16];
+        }
+        total += d * sum;
+    }
+    total
+}
+
+#[inline]
+fn dot_q4_k_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (blk, x_blk) in w_row
+        .as_chunks::<144>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<256>().0.iter())
+    {
+        let d = read_f16_le(&blk[0..2]);
+        let dmin = read_f16_le(&blk[2..4]);
+        let mut scales = [0u8; 12];
+        scales.copy_from_slice(&blk[4..16]);
+        let qs = &blk[16..144];
+        for chunk in 0..4 {
+            let (sc0, mn0) = get_scale_min_k4(chunk * 2, &scales);
+            let (sc1, mn1) = get_scale_min_k4(chunk * 2 + 1, &scales);
+            let d1 = d * (sc0 as f32);
+            let m1 = dmin * (mn0 as f32);
+            let d2 = d * (sc1 as f32);
+            let m2 = dmin * (mn1 as f32);
+            let q_slice = &qs[chunk * 32..chunk * 32 + 32];
+            let xp0 = &x_blk[chunk * 64..chunk * 64 + 32];
+            let xp1 = &x_blk[chunk * 64 + 32..chunk * 64 + 64];
+            let mut sum_lo = 0.0f32;
+            let mut sum_hi = 0.0f32;
+            for l in 0..32 {
+                let qb = q_slice[l];
+                sum_lo += (d1 * ((qb & 0x0F) as f32) - m1) * xp0[l];
+                sum_hi += (d2 * ((qb >> 4) as f32) - m2) * xp1[l];
+            }
+            total += sum_lo + sum_hi;
+        }
+    }
+    total
+}
+
+#[inline]
+fn dot_q6_k_scalar(w_row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (blk, x_blk) in w_row
+        .as_chunks::<210>()
+        .0
+        .iter()
+        .zip(x.as_chunks::<256>().0.iter())
+    {
+        let ql_all = &blk[0..128];
+        let qh_all = &blk[128..192];
+        let sc_all = &blk[192..208];
+        let d = read_f16_le(&blk[208..210]);
+        let mut blk_sum = 0.0f32;
+        for h in 0..2 {
+            let ql = &ql_all[h * 64..(h + 1) * 64];
+            let qh = &qh_all[h * 32..(h + 1) * 32];
+            let sc = &sc_all[h * 8..(h + 1) * 8];
+            let xp = &x_blk[h * 128..(h + 1) * 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i32 - 32;
+                let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                blk_sum += ((sc[is] as i8) as f32) * (q1 as f32) * xp[l]
+                    + ((sc[is + 2] as i8) as f32) * (q2 as f32) * xp[l + 32]
+                    + ((sc[is + 4] as i8) as f32) * (q3 as f32) * xp[l + 64]
+                    + ((sc[is + 6] as i8) as f32) * (q4 as f32) * xp[l + 96];
+            }
+        }
+        total += d * blk_sum;
+    }
+    total
+}
+
+// ============================================================================
+// x86_64 AVX2 + FMA (+ optional F16C) Kernels
+// ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// Horizontal sum of 8 `f32` lanes.
+    ///
+    /// # Safety
+    /// Caller must ensure CPU supports `avx2`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s128 = _mm_add_ps(lo, hi);
+        let shuf = _mm_movehl_ps(s128, s128);
+        let s64 = _mm_add_ps(s128, shuf);
+        let shuf2 = _mm_shuffle_ps::<0x55>(s64, s64);
+        let s32 = _mm_add_ss(s64, shuf2);
+        _mm_cvtss_f32(s32)
+    }
+
+    /// Multiply-accumulate 16 signed 8-bit weights against 16 `f32` inputs.
+    ///
+    /// # Safety
+    /// Caller must ensure `xp` is valid for 16 `f32` reads and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    #[inline]
+    unsafe fn fma_i8x16(q16: __m128i, xp: *const f32, acc: __m256) -> __m256 {
+        // SAFETY: Caller guarantees `xp` is valid for 16 `f32` reads and AVX2+FMA are active.
+        unsafe {
+            let q_lo8 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q16));
+            let q_hi8 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(q16)));
+            let x_lo8 = _mm256_loadu_ps(xp);
+            let x_hi8 = _mm256_loadu_ps(xp.add(8));
+            let acc = _mm256_fmadd_ps(q_lo8, x_lo8, acc);
+            _mm256_fmadd_ps(q_hi8, x_hi8, acc)
+        }
+    }
+
+    /// Dispatches AVX2+FMA fused dequant-dot across all supported `QuantType`s.
+    ///
+    /// # Safety
+    /// Caller must ensure CPU supports `avx2` and `fma` (and `f16c` if `has_f16c` is true).
+    #[target_feature(enable = "avx2", enable = "fma")]
+    pub(super) unsafe fn dot_row(w_row: &[u8], x: &[f32], qtype: QuantType, has_f16c: bool) -> f32 {
+        // SAFETY: CPU feature flags checked by `detect_quant_isa()`; slice lengths are verified by callers.
+        unsafe {
+            match qtype {
+                QuantType::F32 => dot_f32(w_row, x),
+                QuantType::BF16 => dot_bf16(w_row, x),
+                QuantType::F16 => {
+                    if has_f16c {
+                        dot_f16_f16c(w_row, x)
+                    } else {
+                        dot_f16_scalar(w_row, x)
+                    }
+                }
+                QuantType::Q8_0 => dot_q8_0(w_row, x),
+                QuantType::Q4_0 => dot_q4_0(w_row, x),
+                QuantType::Q4_K => dot_q4_k(w_row, x),
+                QuantType::Q6_K => dot_q6_k(w_row, x),
+            }
+        }
+    }
+
+    /// AVX2+FMA `F32` dot product kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row.len() == x.len() * 4` and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_f32(w_row: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        let wp = w_row.as_ptr();
+        let xp = x.as_ptr();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0;
+        // SAFETY: `i + 16 <= n` ensures `wp` has 64 bytes and `xp` has 16 floats available.
+        unsafe {
+            while i + 16 <= n {
+                let w0 = _mm256_castsi256_ps(_mm256_loadu_si256(wp.add(i * 4) as *const __m256i));
+                let w1 =
+                    _mm256_castsi256_ps(_mm256_loadu_si256(wp.add((i + 8) * 4) as *const __m256i));
+                acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), acc0);
+                acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(i + 8)), acc1);
+                i += 16;
+            }
+            while i + 8 <= n {
+                let w0 = _mm256_castsi256_ps(_mm256_loadu_si256(wp.add(i * 4) as *const __m256i));
+                acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), acc0);
+                i += 8;
+            }
+        }
+        // SAFETY: AVX2 is active, verified by caller.
+        let mut sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
+        while i < n {
+            let off = i * 4;
+            let w =
+                f32::from_le_bytes([w_row[off], w_row[off + 1], w_row[off + 2], w_row[off + 3]]);
+            sum += w * x[i];
+            i += 1;
+        }
+        sum
+    }
+
+    /// AVX2+FMA `BF16` dot product kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row.len() == x.len() * 2` and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_bf16(w_row: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        let wp = w_row.as_ptr();
+        let xp = x.as_ptr();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0;
+        // SAFETY: `i + 16 <= n` guarantees 32 bytes in `w_row` and 16 floats in `x`.
+        unsafe {
+            while i + 16 <= n {
+                let b0 = _mm_loadu_si128(wp.add(i * 2) as *const __m128i);
+                let b1 = _mm_loadu_si128(wp.add((i + 8) * 2) as *const __m128i);
+                let w0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b0)));
+                let w1 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b1)));
+                acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), acc0);
+                acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(i + 8)), acc1);
+                i += 16;
+            }
+            while i + 8 <= n {
+                let b0 = _mm_loadu_si128(wp.add(i * 2) as *const __m128i);
+                let w0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b0)));
+                acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), acc0);
+                i += 8;
+            }
+        }
+        // SAFETY: AVX2 is active, verified by caller.
+        let mut sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
+        while i < n {
+            let off = i * 2;
+            sum += bf16_to_f32(u16::from_le_bytes([w_row[off], w_row[off + 1]])) * x[i];
+            i += 1;
+        }
+        sum
+    }
+
+    /// AVX2+FMA+F16C `F16` dot product kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row.len() == x.len() * 2` and CPU supports `avx2` + `fma` + `f16c`.
+    #[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
+    unsafe fn dot_f16_f16c(w_row: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        let wp = w_row.as_ptr();
+        let xp = x.as_ptr();
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0;
+        // SAFETY: `i + 16 <= n` guarantees 32 bytes in `w_row` and 16 floats in `x`, and `f16c` is checked.
+        unsafe {
+            while i + 16 <= n {
+                let h0 = _mm_loadu_si128(wp.add(i * 2) as *const __m128i);
+                let h1 = _mm_loadu_si128(wp.add((i + 8) * 2) as *const __m128i);
+                let w0 = _mm256_cvtph_ps(h0);
+                let w1 = _mm256_cvtph_ps(h1);
+                acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), acc0);
+                acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp.add(i + 8)), acc1);
+                i += 16;
+            }
+            while i + 8 <= n {
+                let h0 = _mm_loadu_si128(wp.add(i * 2) as *const __m128i);
+                let w0 = _mm256_cvtph_ps(h0);
+                acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp.add(i)), acc0);
+                i += 8;
+            }
+        }
+        // SAFETY: AVX2 is active, verified by caller.
+        let mut sum = unsafe { hsum_ps(_mm256_add_ps(acc0, acc1)) };
+        while i < n {
+            sum += read_f16_le(&w_row[i * 2..i * 2 + 2]) * x[i];
+            i += 1;
+        }
+        sum
+    }
+
+    /// AVX2+FMA `Q8_0` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 32-element `Q8_0` blocks and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_q8_0(w_row: &[u8], x: &[f32]) -> f32 {
+        let mut total = _mm256_setzero_ps();
+        for (blk, x_blk) in w_row
+            .as_chunks::<34>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<32>().0.iter())
+        {
+            let d = _mm256_set1_ps(read_f16_le(&blk[0..2]));
+            let qp = blk[2..34].as_ptr();
+            let xp = x_blk.as_ptr();
+            // SAFETY: `blk[2..34]` has 32 bytes and `x_blk` has 32 floats.
+            unsafe {
+                let q0 = _mm_loadu_si128(qp as *const __m128i);
+                let q1 = _mm_loadu_si128(qp.add(16) as *const __m128i);
+                let mut blk_acc = fma_i8x16(q0, xp, _mm256_setzero_ps());
+                blk_acc = fma_i8x16(q1, xp.add(16), blk_acc);
+                total = _mm256_fmadd_ps(blk_acc, d, total);
+            }
+        }
+        // SAFETY: AVX2 is active.
+        unsafe { hsum_ps(total) }
+    }
+
+    /// AVX2+FMA `Q4_0` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 32-element `Q4_0` blocks and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_q4_0(w_row: &[u8], x: &[f32]) -> f32 {
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let bias_8 = _mm_set1_epi8(8);
+        let mut total = _mm256_setzero_ps();
+
+        for (blk, x_blk) in w_row
+            .as_chunks::<18>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<32>().0.iter())
+        {
+            let d = _mm256_set1_ps(read_f16_le(&blk[0..2]));
+            let qp = blk[2..18].as_ptr();
+            let xp = x_blk.as_ptr();
+            // SAFETY: `blk[2..18]` has 16 bytes and `x_blk` has 32 floats.
+            unsafe {
+                let raw = _mm_loadu_si128(qp as *const __m128i);
+                let lo = _mm_sub_epi8(_mm_and_si128(raw, mask_0f), bias_8);
+                let hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16::<4>(raw), mask_0f), bias_8);
+                let mut blk_acc = fma_i8x16(lo, xp, _mm256_setzero_ps());
+                blk_acc = fma_i8x16(hi, xp.add(16), blk_acc);
+                total = _mm256_fmadd_ps(blk_acc, d, total);
+            }
+        }
+        // SAFETY: AVX2 is active.
+        unsafe { hsum_ps(total) }
+    }
+
+    /// AVX2+FMA `Q4_K` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 256-element `Q4_K` blocks and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_q4_k(w_row: &[u8], x: &[f32]) -> f32 {
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut total = _mm256_setzero_ps();
+
+        for (blk, x_blk) in w_row
+            .as_chunks::<144>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<256>().0.iter())
+        {
+            let d = read_f16_le(&blk[0..2]);
+            let dmin = read_f16_le(&blk[2..4]);
+            let mut scales = [0u8; 12];
+            scales.copy_from_slice(&blk[4..16]);
+            let qs = &blk[16..144];
+
+            for chunk in 0..4 {
+                let (sc0, mn0) = get_scale_min_k4(chunk * 2, &scales);
+                let (sc1, mn1) = get_scale_min_k4(chunk * 2 + 1, &scales);
+                let d1 = _mm256_set1_ps(d * (sc0 as f32));
+                let m1 = _mm256_set1_ps(dmin * (mn0 as f32));
+                let d2 = _mm256_set1_ps(d * (sc1 as f32));
+                let m2 = _mm256_set1_ps(dmin * (mn1 as f32));
+
+                let qp = qs[chunk * 32..chunk * 32 + 32].as_ptr();
+                let xp_lo = x_blk[chunk * 64..chunk * 64 + 32].as_ptr();
+                let xp_hi = x_blk[chunk * 64 + 32..chunk * 64 + 64].as_ptr();
+
+                // SAFETY: `qp` has 32 bytes; `xp_lo` and `xp_hi` each have 32 floats.
+                unsafe {
+                    let mut dot_lo = _mm256_setzero_ps();
+                    let mut sum_lo = _mm256_setzero_ps();
+                    let mut dot_hi = _mm256_setzero_ps();
+                    let mut sum_hi = _mm256_setzero_ps();
+
+                    for half_q in 0..2 {
+                        let raw = _mm_loadu_si128(qp.add(half_q * 16) as *const __m128i);
+                        let q_lo_u8 = _mm_and_si128(raw, mask_0f);
+                        let q_hi_u8 = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_0f);
+
+                        let x_off = half_q * 16;
+                        let xl0 = _mm256_loadu_ps(xp_lo.add(x_off));
+                        let xl1 = _mm256_loadu_ps(xp_lo.add(x_off + 8));
+                        let ql0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q_lo_u8));
+                        let ql1 =
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(q_lo_u8)));
+                        dot_lo = _mm256_fmadd_ps(ql0, xl0, dot_lo);
+                        dot_lo = _mm256_fmadd_ps(ql1, xl1, dot_lo);
+                        sum_lo = _mm256_add_ps(sum_lo, xl0);
+                        sum_lo = _mm256_add_ps(sum_lo, xl1);
+
+                        let xh0 = _mm256_loadu_ps(xp_hi.add(x_off));
+                        let xh1 = _mm256_loadu_ps(xp_hi.add(x_off + 8));
+                        let qh0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(q_hi_u8));
+                        let qh1 =
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(q_hi_u8)));
+                        dot_hi = _mm256_fmadd_ps(qh0, xh0, dot_hi);
+                        dot_hi = _mm256_fmadd_ps(qh1, xh1, dot_hi);
+                        sum_hi = _mm256_add_ps(sum_hi, xh0);
+                        sum_hi = _mm256_add_ps(sum_hi, xh1);
+                    }
+
+                    total = _mm256_fmadd_ps(dot_lo, d1, total);
+                    total = _mm256_fnmadd_ps(sum_lo, m1, total);
+                    total = _mm256_fmadd_ps(dot_hi, d2, total);
+                    total = _mm256_fnmadd_ps(sum_hi, m2, total);
+                }
+            }
+        }
+        // SAFETY: AVX2 is active.
+        unsafe { hsum_ps(total) }
+    }
+
+    /// AVX2+FMA `Q6_K` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 256-element `Q6_K` blocks and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_q6_k(w_row: &[u8], x: &[f32]) -> f32 {
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mask_03 = _mm_set1_epi8(0x03);
+        let mask_0c = _mm_set1_epi8(0x0C);
+        let mask_30 = _mm_set1_epi8(0x30);
+        let bias_32 = _mm_set1_epi8(32);
+        let mut total = _mm256_setzero_ps();
+
+        for (blk, x_blk) in w_row
+            .as_chunks::<210>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<256>().0.iter())
+        {
+            let ql_all = &blk[0..128];
+            let qh_all = &blk[128..192];
+            let sc_all = &blk[192..208];
+            let d = _mm256_set1_ps(read_f16_le(&blk[208..210]));
+            let mut blk_acc = _mm256_setzero_ps();
+
+            for h in 0..2 {
+                let ql = ql_all[h * 64..(h + 1) * 64].as_ptr();
+                let qh = qh_all[h * 32..(h + 1) * 32].as_ptr();
+                let sc = &sc_all[h * 8..(h + 1) * 8];
+                let xp = x_blk[h * 128..(h + 1) * 128].as_ptr();
+
+                for is in 0..2 {
+                    let off = is * 16;
+                    // SAFETY: `ql` has 64 bytes (`off + 32 + 16 <= 64`), `qh` has 32 bytes, `xp` has 128 floats.
+                    unsafe {
+                        let ql0 = _mm_loadu_si128(ql.add(off) as *const __m128i);
+                        let ql1 = _mm_loadu_si128(ql.add(32 + off) as *const __m128i);
+                        let qhv = _mm_loadu_si128(qh.add(off) as *const __m128i);
+
+                        let q1 = _mm_sub_epi8(
+                            _mm_or_si128(
+                                _mm_and_si128(ql0, mask_0f),
+                                _mm_slli_epi16::<4>(_mm_and_si128(qhv, mask_03)),
+                            ),
+                            bias_32,
+                        );
+                        let q2 = _mm_sub_epi8(
+                            _mm_or_si128(
+                                _mm_and_si128(ql1, mask_0f),
+                                _mm_slli_epi16::<2>(_mm_and_si128(qhv, mask_0c)),
+                            ),
+                            bias_32,
+                        );
+                        let q3 = _mm_sub_epi8(
+                            _mm_or_si128(
+                                _mm_and_si128(_mm_srli_epi16::<4>(ql0), mask_0f),
+                                _mm_and_si128(qhv, mask_30),
+                            ),
+                            bias_32,
+                        );
+                        let q4 = _mm_sub_epi8(
+                            _mm_or_si128(
+                                _mm_and_si128(_mm_srli_epi16::<4>(ql1), mask_0f),
+                                _mm_and_si128(_mm_srli_epi16::<2>(qhv), mask_30),
+                            ),
+                            bias_32,
+                        );
+
+                        let s1 = _mm256_set1_ps((sc[is] as i8) as f32);
+                        let s2 = _mm256_set1_ps((sc[is + 2] as i8) as f32);
+                        let s3 = _mm256_set1_ps((sc[is + 4] as i8) as f32);
+                        let s4 = _mm256_set1_ps((sc[is + 6] as i8) as f32);
+
+                        let p1 = fma_i8x16(q1, xp.add(off), _mm256_setzero_ps());
+                        let p2 = fma_i8x16(q2, xp.add(32 + off), _mm256_setzero_ps());
+                        let p3 = fma_i8x16(q3, xp.add(64 + off), _mm256_setzero_ps());
+                        let p4 = fma_i8x16(q4, xp.add(96 + off), _mm256_setzero_ps());
+
+                        blk_acc = _mm256_fmadd_ps(p1, s1, blk_acc);
+                        blk_acc = _mm256_fmadd_ps(p2, s2, blk_acc);
+                        blk_acc = _mm256_fmadd_ps(p3, s3, blk_acc);
+                        blk_acc = _mm256_fmadd_ps(p4, s4, blk_acc);
+                    }
+                }
+            }
+            total = _mm256_fmadd_ps(blk_acc, d, total);
+        }
+        // SAFETY: AVX2 is active.
+        unsafe { hsum_ps(total) }
+    }
+}
+
+// ============================================================================
+// aarch64 NEON Kernels
+// ============================================================================
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::*;
+    use std::arch::aarch64::*;
+
+    /// Multiply-accumulate 16 signed 8-bit weights against 16 `f32` inputs on NEON.
+    ///
+    /// # Safety
+    /// Caller must ensure `xp` is valid for 16 `f32` reads and CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn fma_i8x16(q: int8x16_t, xp: *const f32, acc: float32x4_t) -> float32x4_t {
+        // SAFETY: Caller guarantees `xp` is valid for 16 `f32` reads and NEON is active.
+        unsafe {
+            let lo16 = vmovl_s8(vget_low_s8(q));
+            let hi16 = vmovl_s8(vget_high_s8(q));
+            let q0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16)));
+            let q1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16)));
+            let q2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16)));
+            let q3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16)));
+            let acc = vfmaq_f32(acc, q0, vld1q_f32(xp));
+            let acc = vfmaq_f32(acc, q1, vld1q_f32(xp.add(4)));
+            let acc = vfmaq_f32(acc, q2, vld1q_f32(xp.add(8)));
+            vfmaq_f32(acc, q3, vld1q_f32(xp.add(12)))
+        }
+    }
+
+    /// Dispatches aarch64 NEON fused dequant-dot across supported `QuantType`s.
+    ///
+    /// # Safety
+    /// Caller must ensure CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn dot_row(w_row: &[u8], x: &[f32], qtype: QuantType) -> f32 {
+        // SAFETY: NEON support verified by `detect_quant_isa()`; slice lengths are verified by callers.
+        unsafe {
+            match qtype {
+                QuantType::F32 => dot_f32(w_row, x),
+                QuantType::BF16 => dot_bf16(w_row, x),
+                QuantType::F16 => dot_f16_scalar(w_row, x),
+                QuantType::Q8_0 => dot_q8_0(w_row, x),
+                QuantType::Q4_0 => dot_q4_0(w_row, x),
+                QuantType::Q4_K => dot_q4_k(w_row, x),
+                QuantType::Q6_K => dot_q6_k(w_row, x),
+            }
+        }
+    }
+
+    /// NEON `F32` dot product kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row.len() == x.len() * 4` and CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    unsafe fn dot_f32(w_row: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        let wp = w_row.as_ptr();
+        let xp = x.as_ptr();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0;
+        // SAFETY: `i + 8 <= n` ensures 32 bytes in `w_row` and 8 floats in `x`.
+        unsafe {
+            while i + 8 <= n {
+                let w0 = vreinterpretq_f32_u8(vld1q_u8(wp.add(i * 4)));
+                let w1 = vreinterpretq_f32_u8(vld1q_u8(wp.add((i + 4) * 4)));
+                acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xp.add(i)));
+                acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xp.add(i + 4)));
+                i += 8;
+            }
+            while i + 4 <= n {
+                let w0 = vreinterpretq_f32_u8(vld1q_u8(wp.add(i * 4)));
+                acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xp.add(i)));
+                i += 4;
+            }
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            let off = i * 4;
+            let w =
+                f32::from_le_bytes([w_row[off], w_row[off + 1], w_row[off + 2], w_row[off + 3]]);
+            sum += w * x[i];
+            i += 1;
+        }
+        sum
+    }
+
+    /// NEON `BF16` dot product kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row.len() == x.len() * 2` and CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    unsafe fn dot_bf16(w_row: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        let wp = w_row.as_ptr();
+        let xp = x.as_ptr();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0;
+        // SAFETY: `i + 8 <= n` ensures 16 bytes in `w_row` and 8 floats in `x`.
+        unsafe {
+            while i + 8 <= n {
+                let raw = vreinterpretq_u16_u8(vld1q_u8(wp.add(i * 2)));
+                let w0 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(raw))));
+                let w1 = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_high_u16(raw))));
+                acc0 = vfmaq_f32(acc0, w0, vld1q_f32(xp.add(i)));
+                acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xp.add(i + 4)));
+                i += 8;
+            }
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            let off = i * 2;
+            sum += bf16_to_f32(u16::from_le_bytes([w_row[off], w_row[off + 1]])) * x[i];
+            i += 1;
+        }
+        sum
+    }
+
+    /// NEON `Q8_0` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 32-element `Q8_0` blocks and CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    unsafe fn dot_q8_0(w_row: &[u8], x: &[f32]) -> f32 {
+        let mut total = vdupq_n_f32(0.0);
+        for (blk, x_blk) in w_row
+            .as_chunks::<34>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<32>().0.iter())
+        {
+            let d = vdupq_n_f32(read_f16_le(&blk[0..2]));
+            let qp = blk[2..34].as_ptr();
+            let xp = x_blk.as_ptr();
+            // SAFETY: `blk[2..34]` has 32 bytes and `x_blk` has 32 floats.
+            unsafe {
+                let q0 = vreinterpretq_s8_u8(vld1q_u8(qp));
+                let q1 = vreinterpretq_s8_u8(vld1q_u8(qp.add(16)));
+                let mut blk_acc = fma_i8x16(q0, xp, vdupq_n_f32(0.0));
+                blk_acc = fma_i8x16(q1, xp.add(16), blk_acc);
+                total = vfmaq_f32(total, blk_acc, d);
+            }
+        }
+        vaddvq_f32(total)
+    }
+
+    /// NEON `Q4_0` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 32-element `Q4_0` blocks and CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    unsafe fn dot_q4_0(w_row: &[u8], x: &[f32]) -> f32 {
+        let mask_0f = vdupq_n_u8(0x0F);
+        let bias_8 = vdupq_n_s8(8);
+        let mut total = vdupq_n_f32(0.0);
+        for (blk, x_blk) in w_row
+            .as_chunks::<18>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<32>().0.iter())
+        {
+            let d = vdupq_n_f32(read_f16_le(&blk[0..2]));
+            let qp = blk[2..18].as_ptr();
+            let xp = x_blk.as_ptr();
+            // SAFETY: `blk[2..18]` has 16 bytes and `x_blk` has 32 floats.
+            unsafe {
+                let raw = vld1q_u8(qp);
+                let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), bias_8);
+                let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), bias_8);
+                let mut blk_acc = fma_i8x16(lo, xp, vdupq_n_f32(0.0));
+                blk_acc = fma_i8x16(hi, xp.add(16), blk_acc);
+                total = vfmaq_f32(total, blk_acc, d);
+            }
+        }
+        vaddvq_f32(total)
+    }
+
+    /// NEON `Q4_K` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 256-element `Q4_K` blocks and CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    unsafe fn dot_q4_k(w_row: &[u8], x: &[f32]) -> f32 {
+        let mask_0f = vdupq_n_u8(0x0F);
+        let mut total = vdupq_n_f32(0.0);
+
+        for (blk, x_blk) in w_row
+            .as_chunks::<144>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<256>().0.iter())
+        {
+            let d = read_f16_le(&blk[0..2]);
+            let dmin = read_f16_le(&blk[2..4]);
+            let mut scales = [0u8; 12];
+            scales.copy_from_slice(&blk[4..16]);
+            let qs = &blk[16..144];
+
+            for chunk in 0..4 {
+                let (sc0, mn0) = get_scale_min_k4(chunk * 2, &scales);
+                let (sc1, mn1) = get_scale_min_k4(chunk * 2 + 1, &scales);
+                let d1 = vdupq_n_f32(d * (sc0 as f32));
+                let m1 = vdupq_n_f32(dmin * (mn0 as f32));
+                let d2 = vdupq_n_f32(d * (sc1 as f32));
+                let m2 = vdupq_n_f32(dmin * (mn1 as f32));
+
+                let qp = qs[chunk * 32..chunk * 32 + 32].as_ptr();
+                let xp_lo = x_blk[chunk * 64..chunk * 64 + 32].as_ptr();
+                let xp_hi = x_blk[chunk * 64 + 32..chunk * 64 + 64].as_ptr();
+
+                // SAFETY: `qp` has 32 bytes; `xp_lo` and `xp_hi` each have 32 floats.
+                unsafe {
+                    let mut dot_lo = vdupq_n_f32(0.0);
+                    let mut sum_lo = vdupq_n_f32(0.0);
+                    let mut dot_hi = vdupq_n_f32(0.0);
+                    let mut sum_hi = vdupq_n_f32(0.0);
+
+                    for half_q in 0..2 {
+                        let raw = vld1q_u8(qp.add(half_q * 16));
+                        let q_lo = vandq_u8(raw, mask_0f);
+                        let q_hi = vshrq_n_u8::<4>(raw);
+                        let x_off = half_q * 16;
+
+                        let lo16_a = vmovl_u8(vget_low_u8(q_lo));
+                        let lo16_b = vmovl_u8(vget_high_u8(q_lo));
+                        let xl0 = vld1q_f32(xp_lo.add(x_off));
+                        let xl1 = vld1q_f32(xp_lo.add(x_off + 4));
+                        let xl2 = vld1q_f32(xp_lo.add(x_off + 8));
+                        let xl3 = vld1q_f32(xp_lo.add(x_off + 12));
+                        dot_lo =
+                            vfmaq_f32(dot_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16_a))), xl0);
+                        dot_lo =
+                            vfmaq_f32(dot_lo, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16_a))), xl1);
+                        dot_lo =
+                            vfmaq_f32(dot_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16_b))), xl2);
+                        dot_lo =
+                            vfmaq_f32(dot_lo, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16_b))), xl3);
+                        sum_lo =
+                            vaddq_f32(sum_lo, vaddq_f32(vaddq_f32(xl0, xl1), vaddq_f32(xl2, xl3)));
+
+                        let hi16_a = vmovl_u8(vget_low_u8(q_hi));
+                        let hi16_b = vmovl_u8(vget_high_u8(q_hi));
+                        let xh0 = vld1q_f32(xp_hi.add(x_off));
+                        let xh1 = vld1q_f32(xp_hi.add(x_off + 4));
+                        let xh2 = vld1q_f32(xp_hi.add(x_off + 8));
+                        let xh3 = vld1q_f32(xp_hi.add(x_off + 12));
+                        dot_hi =
+                            vfmaq_f32(dot_hi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16_a))), xh0);
+                        dot_hi =
+                            vfmaq_f32(dot_hi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16_a))), xh1);
+                        dot_hi =
+                            vfmaq_f32(dot_hi, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16_b))), xh2);
+                        dot_hi =
+                            vfmaq_f32(dot_hi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16_b))), xh3);
+                        sum_hi =
+                            vaddq_f32(sum_hi, vaddq_f32(vaddq_f32(xh0, xh1), vaddq_f32(xh2, xh3)));
+                    }
+
+                    total = vaddq_f32(
+                        total,
+                        vsubq_f32(vmulq_f32(dot_lo, d1), vmulq_f32(sum_lo, m1)),
+                    );
+                    total = vaddq_f32(
+                        total,
+                        vsubq_f32(vmulq_f32(dot_hi, d2), vmulq_f32(sum_hi, m2)),
+                    );
+                }
+            }
+        }
+        vaddvq_f32(total)
+    }
+
+    /// NEON `Q6_K` fused dequant-dot kernel.
+    ///
+    /// # Safety
+    /// Caller must ensure `w_row` and `x` are aligned to 256-element `Q6_K` blocks and CPU supports `neon`.
+    #[target_feature(enable = "neon")]
+    unsafe fn dot_q6_k(w_row: &[u8], x: &[f32]) -> f32 {
+        let mask_0f = vdupq_n_u8(0x0F);
+        let mask_03 = vdupq_n_u8(0x03);
+        let mask_0c = vdupq_n_u8(0x0C);
+        let mask_30 = vdupq_n_u8(0x30);
+        let bias_32 = vdupq_n_s8(32);
+        let mut total = vdupq_n_f32(0.0);
+
+        for (blk, x_blk) in w_row
+            .as_chunks::<210>()
+            .0
+            .iter()
+            .zip(x.as_chunks::<256>().0.iter())
+        {
+            let ql_all = &blk[0..128];
+            let qh_all = &blk[128..192];
+            let sc_all = &blk[192..208];
+            let d = vdupq_n_f32(read_f16_le(&blk[208..210]));
+            let mut blk_acc = vdupq_n_f32(0.0);
+
+            for h in 0..2 {
+                let ql = ql_all[h * 64..(h + 1) * 64].as_ptr();
+                let qh = qh_all[h * 32..(h + 1) * 32].as_ptr();
+                let sc = &sc_all[h * 8..(h + 1) * 8];
+                let xp = x_blk[h * 128..(h + 1) * 128].as_ptr();
+
+                for is in 0..2 {
+                    let off = is * 16;
+                    // SAFETY: `ql` has 64 bytes, `qh` has 32 bytes, `xp` has 128 floats.
+                    unsafe {
+                        let ql0 = vld1q_u8(ql.add(off));
+                        let ql1 = vld1q_u8(ql.add(32 + off));
+                        let qhv = vld1q_u8(qh.add(off));
+
+                        let q1 = vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vandq_u8(ql0, mask_0f),
+                                vshlq_n_u8::<4>(vandq_u8(qhv, mask_03)),
+                            )),
+                            bias_32,
+                        );
+                        let q2 = vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vandq_u8(ql1, mask_0f),
+                                vshlq_n_u8::<2>(vandq_u8(qhv, mask_0c)),
+                            )),
+                            bias_32,
+                        );
+                        let q3 = vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vshrq_n_u8::<4>(ql0),
+                                vandq_u8(qhv, mask_30),
+                            )),
+                            bias_32,
+                        );
+                        let q4 = vsubq_s8(
+                            vreinterpretq_s8_u8(vorrq_u8(
+                                vshrq_n_u8::<4>(ql1),
+                                vandq_u8(vshrq_n_u8::<2>(qhv), mask_30),
+                            )),
+                            bias_32,
+                        );
+
+                        let s1 = vdupq_n_f32((sc[is] as i8) as f32);
+                        let s2 = vdupq_n_f32((sc[is + 2] as i8) as f32);
+                        let s3 = vdupq_n_f32((sc[is + 4] as i8) as f32);
+                        let s4 = vdupq_n_f32((sc[is + 6] as i8) as f32);
+
+                        let p1 = fma_i8x16(q1, xp.add(off), vdupq_n_f32(0.0));
+                        let p2 = fma_i8x16(q2, xp.add(32 + off), vdupq_n_f32(0.0));
+                        let p3 = fma_i8x16(q3, xp.add(64 + off), vdupq_n_f32(0.0));
+                        let p4 = fma_i8x16(q4, xp.add(96 + off), vdupq_n_f32(0.0));
+
+                        blk_acc = vfmaq_f32(blk_acc, p1, s1);
+                        blk_acc = vfmaq_f32(blk_acc, p2, s2);
+                        blk_acc = vfmaq_f32(blk_acc, p3, s3);
+                        blk_acc = vfmaq_f32(blk_acc, p4, s4);
+                    }
+                }
+            }
+            total = vfmaq_f32(total, blk_acc, d);
+        }
+        vaddvq_f32(total)
+    }
+}
+
+// ============================================================================
+// Unit Tests (＾ω＾)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deterministic_data(len: usize, scale: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| ((i as f32) * 0.37).sin() * scale + ((i as f32) * 0.13).cos() * (scale * 0.5))
+            .collect()
+    }
+
+    #[test]
+    fn test_quant_type_tags_names_and_alignment() {
+        let all = [
+            QuantType::F32,
+            QuantType::BF16,
+            QuantType::F16,
+            QuantType::Q8_0,
+            QuantType::Q4_0,
+            QuantType::Q4_K,
+            QuantType::Q6_K,
+        ];
+        for (idx, &qt) in all.iter().enumerate() {
+            assert_eq!(qt.to_tag(), idx as u8);
+            assert_eq!(QuantType::from_tag(idx as u8).unwrap(), qt);
+        }
+        assert!(QuantType::from_tag(7).is_err());
+
+        assert_eq!(QuantType::from_str_name("f32").unwrap(), QuantType::F32);
+        assert_eq!(QuantType::from_str_name("FLOAT32").unwrap(), QuantType::F32);
+        assert_eq!(QuantType::from_str_name("bf16").unwrap(), QuantType::BF16);
+        assert_eq!(
+            QuantType::from_str_name("bfloat16").unwrap(),
+            QuantType::BF16
+        );
+        assert_eq!(QuantType::from_str_name("f16").unwrap(), QuantType::F16);
+        assert_eq!(QuantType::from_str_name("float16").unwrap(), QuantType::F16);
+        assert_eq!(QuantType::from_str_name("q8_0").unwrap(), QuantType::Q8_0);
+        assert_eq!(QuantType::from_str_name("q4_0").unwrap(), QuantType::Q4_0);
+        assert_eq!(QuantType::from_str_name("q4_k").unwrap(), QuantType::Q4_K);
+        assert_eq!(QuantType::from_str_name("q4_k_m").unwrap(), QuantType::Q4_K);
+        assert_eq!(QuantType::from_str_name("q6_k").unwrap(), QuantType::Q6_K);
+        assert!(QuantType::from_str_name("q2_k").is_err());
+
+        assert_eq!(QuantType::F32.row_bytes(3).unwrap(), 12);
+        assert_eq!(QuantType::BF16.row_bytes(3).unwrap(), 6);
+        assert_eq!(QuantType::F16.row_bytes(3).unwrap(), 6);
+        assert_eq!(QuantType::Q8_0.row_bytes(64).unwrap(), 68);
+        assert_eq!(QuantType::Q4_0.row_bytes(64).unwrap(), 36);
+        assert_eq!(QuantType::Q4_K.row_bytes(512).unwrap(), 288);
+        assert_eq!(QuantType::Q6_K.row_bytes(512).unwrap(), 420);
+
+        for &qt in &all {
+            assert!(matches!(
+                qt.row_bytes(0),
+                Err(OchreError::InvalidParameter(_))
+            ));
+        }
+        assert!(matches!(
+            QuantType::Q8_0.row_bytes(48),
+            Err(OchreError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            QuantType::Q4_0.row_bytes(31),
+            Err(OchreError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            QuantType::Q4_K.row_bytes(128),
+            Err(OchreError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            QuantType::Q6_K.row_bytes(320),
+            Err(OchreError::InvalidParameter(_))
+        ));
+
+        assert!(matches!(
+            QuantizedMatrix::from_raw(2, 32, QuantType::Q8_0, vec![0u8; 34]),
+            Err(OchreError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            QuantizedMatrix::from_raw(1, 30, QuantType::Q8_0, vec![0u8; 34]),
+            Err(OchreError::InvalidParameter(_))
+        ));
+    }
+
+    #[test]
+    fn test_resolve_tensor_quant() {
+        assert_eq!(resolve_tensor_quant(QuantType::Q4_K, 256), QuantType::Q4_K);
+        assert_eq!(resolve_tensor_quant(QuantType::Q6_K, 512), QuantType::Q6_K);
+        assert_eq!(resolve_tensor_quant(QuantType::Q4_K, 320), QuantType::Q8_0);
+        assert_eq!(resolve_tensor_quant(QuantType::Q6_K, 64), QuantType::Q8_0);
+        assert_eq!(resolve_tensor_quant(QuantType::Q4_K, 100), QuantType::F16);
+        assert_eq!(resolve_tensor_quant(QuantType::Q6_K, 100), QuantType::F16);
+        assert_eq!(resolve_tensor_quant(QuantType::Q8_0, 64), QuantType::Q8_0);
+        assert_eq!(resolve_tensor_quant(QuantType::Q8_0, 50), QuantType::F16);
+        assert_eq!(resolve_tensor_quant(QuantType::Q4_0, 50), QuantType::F16);
+        assert_eq!(resolve_tensor_quant(QuantType::BF16, 17), QuantType::BF16);
+    }
+
+    #[test]
+    fn test_ggml_hand_constructed_q4_0_and_q8_0_layouts() {
+        // Q8_0: d = 0.5, qs = [0, 1, -2, ...]
+        let mut q8_bytes = vec![0u8; 34];
+        q8_bytes[0..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        for j in 0..32 {
+            q8_bytes[2 + j] = ((j as i8) - 16) as u8;
+        }
+        let q8 = QuantizedMatrix::from_raw(1, 32, QuantType::Q8_0, q8_bytes).unwrap();
+        let mut out8 = vec![0.0f32; 32];
+        q8.gather_row_f32(0, &mut out8).unwrap();
+        for (j, &val) in out8.iter().enumerate() {
+            assert!((val - 0.5 * ((j as f32) - 16.0)).abs() < 1e-6);
+        }
+
+        // Q4_0: d = 2.0, byte j = lo | (hi << 4); lo maps to elem j, hi maps to elem j + 16
+        let mut q4_bytes = vec![0u8; 18];
+        q4_bytes[0..2].copy_from_slice(&f32_to_f16(2.0).to_le_bytes());
+        for j in 0..16 {
+            let lo = (j as u8) & 0x0F;
+            let hi = (15 - j as u8) & 0x0F;
+            q4_bytes[2 + j] = lo | (hi << 4);
+        }
+        let q4 = QuantizedMatrix::from_raw(1, 32, QuantType::Q4_0, q4_bytes).unwrap();
+        let mut out4 = vec![0.0f32; 32];
+        q4.gather_row_f32(0, &mut out4).unwrap();
+        for j in 0..16 {
+            assert!((out4[j] - 2.0 * ((j as f32) - 8.0)).abs() < 1e-6);
+            assert!((out4[j + 16] - 2.0 * (((15 - j) as f32) - 8.0)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_ggml_hand_constructed_q4_k_and_q6_k_layouts() {
+        // Q4_K: 8 sub-blocks with arbitrary 6-bit scales/mins (testing both j < 4 and j >= 4 bit packing)
+        let mut q4k_bytes = vec![0u8; 144];
+        q4k_bytes[0..2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+        q4k_bytes[2..4].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        let sc: [u8; 8] = [3, 19, 42, 61, 7, 35, 51, 63];
+        let mn: [u8; 8] = [1, 14, 29, 55, 11, 22, 47, 60];
+        let packed_sc = pack_scale_min_k4(&sc, &mn);
+        for j in 0..8 {
+            assert_eq!(get_scale_min_k4(j, &packed_sc), (sc[j], mn[j]));
+        }
+        q4k_bytes[4..16].copy_from_slice(&packed_sc);
+        for chunk in 0..4 {
+            for l in 0..32 {
+                let lo = ((chunk + l) % 16) as u8;
+                let hi = ((chunk * 3 + l) % 16) as u8;
+                q4k_bytes[16 + chunk * 32 + l] = lo | (hi << 4);
+            }
+        }
+        let q4k = QuantizedMatrix::from_raw(1, 256, QuantType::Q4_K, q4k_bytes).unwrap();
+        let mut out_q4k = vec![0.0f32; 256];
+        q4k.gather_row_f32(0, &mut out_q4k).unwrap();
+        for chunk in 0..4 {
+            let d1 = 0.25 * (sc[chunk * 2] as f32);
+            let m1 = 0.5 * (mn[chunk * 2] as f32);
+            let d2 = 0.25 * (sc[chunk * 2 + 1] as f32);
+            let m2 = 0.5 * (mn[chunk * 2 + 1] as f32);
+            for l in 0..32 {
+                let lo = ((chunk + l) % 16) as f32;
+                let hi = ((chunk * 3 + l) % 16) as f32;
+                assert!((out_q4k[chunk * 64 + l] - (d1 * lo - m1)).abs() < 1e-5);
+                assert!((out_q4k[chunk * 64 + 32 + l] - (d2 * hi - m2)).abs() < 1e-5);
+            }
+        }
+
+        // Q6_K: verify negative & positive i8 sub-block scales + 6-bit ql/qh reconstruction
+        let mut q6k_bytes = vec![0u8; 210];
+        let mut expected_vals = vec![0.0f32; 256];
+        let d_val = 0.125f32;
+        q6k_bytes[208..210].copy_from_slice(&f32_to_f16(d_val).to_le_bytes());
+        let sc_i8: [i8; 16] = [-12, 5, -3, 17, 8, -9, 1, -15, 4, -6, 11, -2, 7, -8, 13, -1];
+        for (ib, &s) in sc_i8.iter().enumerate() {
+            q6k_bytes[192 + ib] = s as u8;
+        }
+        let mut u6 = [0u8; 256];
+        for i in 0..256 {
+            u6[i] = ((i * 7 + 3) % 64) as u8;
+            let q_signed = (u6[i] as i32) - 32;
+            expected_vals[i] = d_val * (sc_i8[i / 16] as f32) * (q_signed as f32);
+        }
+        for h in 0..2 {
+            for l in 0..32 {
+                let u1 = u6[h * 128 + l];
+                let u2 = u6[h * 128 + l + 32];
+                let u3 = u6[h * 128 + l + 64];
+                let u4 = u6[h * 128 + l + 96];
+                q6k_bytes[h * 64 + l] = (u1 & 0x0F) | ((u3 & 0x0F) << 4);
+                q6k_bytes[h * 64 + l + 32] = (u2 & 0x0F) | ((u4 & 0x0F) << 4);
+                q6k_bytes[128 + h * 32 + l] = ((u1 >> 4) & 0x03)
+                    | (((u2 >> 4) & 0x03) << 2)
+                    | (((u3 >> 4) & 0x03) << 4)
+                    | (((u4 >> 4) & 0x03) << 6);
+            }
+        }
+        let q6k = QuantizedMatrix::from_raw(1, 256, QuantType::Q6_K, q6k_bytes).unwrap();
+        let mut out_q6k = vec![0.0f32; 256];
+        q6k.gather_row_f32(0, &mut out_q6k).unwrap();
+        for i in 0..256 {
+            assert!((out_q6k[i] - expected_vals[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_quantize_dequantize_roundtrip_all_types() {
+        let rows = 4;
+        let cols = 256;
+        let weights = deterministic_data(rows * cols, 2.5);
+
+        let tolerances = [
+            (QuantType::F32, 1e-6),
+            (QuantType::BF16, 0.03),
+            (QuantType::F16, 0.005),
+            (QuantType::Q8_0, 0.04),
+            (QuantType::Q6_K, 0.12),
+            (QuantType::Q4_K, 0.35),
+            (QuantType::Q4_0, 0.45),
+        ];
+
+        for &(qtype, tol) in &tolerances {
+            let qm = QuantizedMatrix::quantize_from_f32(&weights, rows, cols, qtype).unwrap();
+            assert_eq!(qm.byte_len(), rows * qtype.row_bytes(cols).unwrap());
+            let mut row_buf = vec![0.0f32; cols];
+            for r in 0..rows {
+                qm.gather_row_f32(r, &mut row_buf).unwrap();
+                for c in 0..cols {
+                    let err = (row_buf[c] - weights[r * cols + c]).abs();
+                    assert!(
+                        err <= tol,
+                        "Roundtrip error {err} exceeded tol {tol} for {qtype} at ({r}, {c})"
+                    );
+                }
+            }
+        }
+    }
+
+    fn deterministic_x(len: usize, scale: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                ((i as f32) * 0.53 + 0.7).cos() * scale
+                    - ((i as f32) * 0.19 + 0.3).sin() * (scale * 0.4)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_simd_vs_scalar_parity_and_matvec_matmul_nt() {
+        let cases = [
+            (QuantType::F32, 72, 275), // exercises scalar tail after AVX2 16/8-wide loop
+            (QuantType::BF16, 72, 275),
+            (QuantType::F16, 72, 275),
+            (QuantType::Q8_0, 64, 288), // > 16_384 elems to exercise Rayon par_chunks_mut
+            (QuantType::Q4_0, 64, 288),
+            (QuantType::Q4_K, 64, 512),
+            (QuantType::Q6_K, 64, 512),
+        ];
+        let isa = detect_quant_isa();
+
+        for &(qtype, rows, cols) in &cases {
+            let weights = deterministic_data(rows * cols, 1.5);
+            let qm = QuantizedMatrix::quantize_from_f32(&weights, rows, cols, qtype).unwrap();
+            let row_bytes = qtype.row_bytes(cols).unwrap();
+
+            // Single-vector matvec parity: SIMD dispatch vs scalar reference
+            let x = deterministic_x(cols, 1.2);
+            let mut out_simd = vec![0.0f32; rows];
+            qm.matvec_f32(&x, &mut out_simd, &DeviceType::Cpu).unwrap();
+
+            // Also test fallback device paths (Wgpu/Gpu) route cleanly to CPU SIMD+Rayon
+            let mut out_gpu_fallback = vec![0.0f32; rows];
+            qm.matvec_f32(&x, &mut out_gpu_fallback, &DeviceType::Wgpu)
+                .unwrap();
+            assert_eq!(out_simd, out_gpu_fallback);
+
+            for (r, w_row) in qm.data.chunks_exact(row_bytes).enumerate() {
+                let ref_scalar = dot_row_scalar(w_row, &x, qtype);
+                let direct_simd = dot_row_dispatch(w_row, &x, qtype, isa);
+                assert!(
+                    (out_simd[r] - ref_scalar).abs() < 1e-4,
+                    "SIMD vs scalar mismatch for {qtype} row {r}: simd={}, scalar={}",
+                    out_simd[r],
+                    ref_scalar
+                );
+                assert!((out_simd[r] - direct_simd).abs() < 1e-6);
+            }
+
+            // Batched matmul_nt_f32 parity against dequantized f32 matmul
+            let seq_len = 5;
+            let x_batch = deterministic_x(seq_len * cols, 1.0);
+            let mut out_batch = vec![0.0f32; seq_len * rows];
+            qm.matmul_nt_f32(&x_batch, seq_len, &mut out_batch, &DeviceType::Cpu)
+                .unwrap();
+
+            let mut deq_row = vec![0.0f32; cols];
+            for r in 0..rows {
+                qm.gather_row_f32(r, &mut deq_row).unwrap();
+                for t in 0..seq_len {
+                    let mut ref_dot = 0.0f32;
+                    for c in 0..cols {
+                        ref_dot += deq_row[c] * x_batch[t * cols + c];
+                    }
+                    let got = out_batch[t * rows + r];
+                    assert!(
+                        (got - ref_dot).abs() < 5e-4,
+                        "matmul_nt mismatch for {qtype} at (t={t}, r={r}): got={got}, ref={ref_dot}"
+                    );
+                }
+            }
+        }
+    }
+}

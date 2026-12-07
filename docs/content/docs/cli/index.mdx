@@ -156,3 +156,49 @@ When `--json` is enabled and an error occurs, the CLI exits with status `1` and 
 ```json
 {"error": "Dataset file not found: 'missing.csv' (´；ω；`)"}
 ```
+
+## 8. Interactive LLM Chat (`ochreml chat`)
+
+Run streaming terminal chat directly against a `.dit` (`CausalLM` Tag 101 / Tag 103), `.gguf` (v2/v3), or Hugging Face repository/directory with live `tok/s` throughput and `Peak RSS` memory telemetry `(＾▽＾)`:
+
+```bash
+# Interactive streaming chat from GGUF, .dit, or Hugging Face repo
+ochreml chat models/qwen3-0.6b-q4_k_m.gguf
+ochreml chat HuggingFaceTB/SmolLM2-135M-Instruct
+
+# Single-shot non-interactive prompt
+ochreml chat models/smollm2.dit --prompt "Explain GQA in two sentences."
+```
+
+Interactive slash commands inside `ochreml chat`:
+- `/reset`: Clear conversation history and reset all layer `KVCache` buffers.
+- `/stats`: Print token counts, decode speed (`tok/s`), and process `Peak RSS`.
+- `/quit`: Exit the chat session cleanly.
+
+## 9. OpenAI-Compatible LLM Server (`ochreml serve --openai`)
+
+Expose any `.dit`, `.gguf`, or Hugging Face `CausalLM` over an OpenAI-compatible HTTP API powered by Python's zero-dependency standard library server `(*≧ω≦*)`:
+
+```bash
+ochreml serve models/qwen3-0.6b-q4_k_m.gguf --openai --port 8000
+```
+
+Available OpenAI-mode endpoints:
+
+| Method & Path | Behavior |
+| --- | --- |
+| `GET /health` | Returns server liveness and loaded model status. |
+| `GET /v1/models` | Lists the loaded model ID in OpenAI `/v1/models` format. |
+| `POST /v1/chat/completions` | Runs chat completion; supports both streaming Server-Sent Events (`"stream": true`) and non-streaming JSON responses (`"stream": false`). |
+
+Example streaming `curl` request:
+
+```bash
+curl -N -X POST http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen3-0.6b-q4_k_m.gguf",
+    "messages": [{"role": "user", "content": "Hello from OchreML!"}],
+    "stream": true
+  }'
+```

@@ -4,6 +4,7 @@
   "pages": [
     "cnn-resnet",
     "sequence-models",
-    "transformer-lora"
+    "transformer-lora",
+    "llm-inference"
   ]
 }

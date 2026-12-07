@@ -49,6 +49,7 @@ from .optim import (
     clip_grad_norm_,
 )
 from .llm import (
+    BpeTokenizer,
     CausalLM,
     FeedForward,
     KVCache,
@@ -58,6 +59,7 @@ from .llm import (
     PositionalEncoding,
     RoPE,
     ScaledDotProductAttention,
+    StreamDecoder,
     SwiGLU,
     TransformerDecoder,
     TransformerDecoderLayer,
@@ -119,6 +121,8 @@ __all__ = [
     "TransformerDecoderLayer",
     "TransformerDecoder",
     "CausalLM",
+    "BpeTokenizer",
+    "StreamDecoder",
     "LoRALinear",
     "LoRAAdapterState",
 ]

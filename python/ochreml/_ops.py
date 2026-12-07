@@ -498,11 +498,30 @@ def _extract_model_metadata(model: Any) -> Dict[str, Any]:
         "is_discrete",
         "normalize_obs",
         "total_steps",
+        "vocab_size",
+        "d_model",
+        "num_layers",
+        "num_heads",
+        "num_kv_heads",
+        "head_dim",
+        "ffn_hidden_dim",
+        "max_seq_len",
+        "tie_word_embeddings",
+        "dtype",
     ):
         if hasattr(model, attr):
             val = getattr(model, attr)
             if isinstance(val, (int, float, str, bool)) or val is None:
                 meta[attr] = val
+    for method_name, meta_key in (
+        ("weight_bytes", "weight_bytes"),
+        ("quant_summary", "quant_summary"),
+    ):
+        if hasattr(model, method_name):
+            try:
+                meta[meta_key] = getattr(model, method_name)()
+            except Exception:
+                pass
     if hasattr(model, "classes_"):
         try:
             cls_val = getattr(model, "classes_")
@@ -530,8 +549,9 @@ def op_inspect_dit(path: str) -> Dict[str, Any]:
     if not p.exists():
         raise FileNotFoundError(f"Model file not found: '{path_str}' (´；ω；`)")
 
-    data = p.read_bytes()
-    size_bytes = len(data)
+    size_bytes = p.stat().st_size
+    with open(p, "rb") as f:
+        header = f.read(5)
     info: Dict[str, Any] = {
         "path": str(p),
         "size_bytes": size_bytes,
@@ -541,8 +561,8 @@ def op_inspect_dit(path: str) -> Dict[str, Any]:
         "category": None,
     }
 
-    if data.startswith(ochreml._DIT_MAGIC) and size_bytes >= 5:
-        tag = int(data[4])
+    if len(header) >= 5 and header.startswith(ochreml._DIT_MAGIC) and size_bytes >= 5:
+        tag = int(header[4])
         info["format"] = "DIT\\x01"
         info["tag"] = tag
         entry = ochreml._DIT_TAG_REGISTRY.get(tag)
@@ -1114,6 +1134,182 @@ def op_compare(
     }
 
 
+def op_load_llm(
+    model_ref: str,
+    tokenizer_path: Optional[str] = None,
+    device: str = "auto",
+    dtype: str = "bf16",
+    quant: Optional[str] = None,
+    max_seq_len: Optional[int] = None,
+    kv_dtype: str = "f16",
+    cache_dir: Optional[str] = None,
+    token: Optional[str] = None,
+) -> Any:
+    """Load a `CausalLM` from `.dit`, `.gguf`, local HF SafeTensors dir, or HF repo ID (zero stdout) (＾▽＾)."""
+    nn = ochreml.nn
+    ref_str = str(model_ref)
+    low = ref_str.strip().lower()
+
+    if low.endswith(".dit"):
+        model = ochreml.load(ref_str, device=device)
+        if not isinstance(model, nn.CausalLM):
+            raise TypeError(
+                f"Expected CausalLM in '{ref_str}', got {type(model).__name__} ( >_< )"
+            )
+    elif low.endswith(".gguf"):
+        model = nn.CausalLM.from_gguf(
+            ref_str,
+            device=device,
+            max_seq_len=max_seq_len,
+            kv_dtype=kv_dtype,
+        )
+    else:
+        model = nn.CausalLM.from_pretrained(
+            ref_str,
+            device=device,
+            dtype=dtype,
+            quant=quant,
+            max_seq_len=max_seq_len if max_seq_len is not None else 2048,
+            kv_dtype=kv_dtype,
+            cache_dir=cache_dir,
+            token=token,
+        )
+
+    if tokenizer_path is not None:
+        tok_str = str(tokenizer_path)
+        if tok_str.strip().lower().endswith(".gguf"):
+            model.tokenizer = nn.BpeTokenizer.from_gguf(tok_str)
+        else:
+            model.tokenizer = nn.BpeTokenizer.from_file(tok_str)
+    elif model.tokenizer is None:
+        ref_path = Path(ref_str).expanduser()
+        cand_dir = ref_path if ref_path.is_dir() else ref_path.parent
+        tok_file = cand_dir / "tokenizer.json"
+        if tok_file.is_file():
+            model.tokenizer = nn.BpeTokenizer.from_file(str(tok_file))
+
+    return model
+
+
+def _prepare_llm_prompt_ids(
+    tokenizer: Any,
+    prompt: Optional[str] = None,
+    messages: Optional[Sequence[Dict[str, str]]] = None,
+    system: Optional[str] = None,
+    use_chat_template: bool = True,
+) -> Tuple[List[int], str]:
+    """Encode prompt or chat messages into `(prompt_ids, rendered_prompt)` cleanly (＾▽＾)."""
+    if messages is not None and len(messages) > 0:
+        msg_list = [
+            {"role": str(m["role"]), "content": str(m["content"])}
+            for m in messages
+        ]
+        if system and msg_list[0]["role"] != "system":
+            msg_list.insert(0, {"role": "system", "content": str(system)})
+        rendered = tokenizer.apply_chat_template(msg_list, add_generation_prompt=True)
+        ids = tokenizer.encode(rendered, add_special_tokens=False)
+    elif prompt is not None:
+        if use_chat_template or system is not None:
+            msg_list = []
+            if system:
+                msg_list.append({"role": "system", "content": str(system)})
+            msg_list.append({"role": "user", "content": str(prompt)})
+            rendered = tokenizer.apply_chat_template(msg_list, add_generation_prompt=True)
+            ids = tokenizer.encode(rendered, add_special_tokens=False)
+        else:
+            rendered = str(prompt)
+            ids = tokenizer.encode(rendered, add_special_tokens=True)
+    else:
+        raise ValueError("Provide either 'prompt' or non-empty 'messages' for LLM generation ( >_< )")
+
+    if not ids:
+        raise ValueError("Encoded prompt produced zero tokens ( >_< )")
+    return ids, rendered
+
+
+def op_llm_generate(
+    model_ref: str,
+    prompt: Optional[str] = None,
+    messages: Optional[Sequence[Dict[str, str]]] = None,
+    tokenizer_path: Optional[str] = None,
+    device: str = "auto",
+    dtype: str = "bf16",
+    quant: Optional[str] = None,
+    max_seq_len: Optional[int] = None,
+    max_tokens: int = 64,
+    temperature: float = 0.7,
+    top_k: int = 40,
+    top_p: float = 0.9,
+    kv_dtype: str = "f16",
+    seed: int = 42,
+    system: Optional[str] = None,
+    use_chat_template: bool = True,
+    model: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Run zero-stdout LLM generation over a `.dit`, `.gguf`, or HF model (*≧ω≦*)."""
+    loaded = (
+        model
+        if model is not None
+        else op_load_llm(
+            model_ref=model_ref,
+            tokenizer_path=tokenizer_path,
+            device=device,
+            dtype=dtype,
+            quant=quant,
+            max_seq_len=max_seq_len,
+            kv_dtype=kv_dtype,
+        )
+    )
+    tok = loaded.tokenizer
+    if tok is None:
+        raise ValueError(
+            "Model has no embedded tokenizer; provide 'tokenizer_path' pointing to tokenizer.json ( >_< )"
+        )
+
+    prompt_ids, _ = _prepare_llm_prompt_ids(
+        tok,
+        prompt=prompt,
+        messages=messages,
+        system=system,
+        use_chat_template=use_chat_template,
+    )
+    decoder = tok.stream_decoder(skip_special_tokens=True)
+    gen_ids: List[int] = []
+    chunks: List[str] = []
+    for tok_id in loaded.generate_stream(
+        prompt_ids,
+        max_new_tokens=int(max_tokens),
+        temperature=float(temperature),
+        top_k=int(top_k),
+        top_p=float(top_p),
+        kv_dtype=kv_dtype,
+        seed=int(seed),
+    ):
+        gen_ids.append(tok_id)
+        piece = decoder.push(tok_id)
+        if piece:
+            chunks.append(piece)
+    tail = decoder.flush()
+    if tail:
+        chunks.append(tail)
+
+    stats = loaded.last_generation_stats or {}
+    stop_set = set(tok.stop_token_ids)
+    finish_reason = "stop" if (gen_ids and gen_ids[-1] in stop_set) else "length"
+
+    return {
+        "model": model_ref,
+        "text": "".join(chunks),
+        "finish_reason": finish_reason,
+        "prompt_tokens": len(prompt_ids),
+        "completion_tokens": len(gen_ids),
+        "token_ids": gen_ids,
+        "quant_summary": loaded.quant_summary(),
+        "weight_bytes": loaded.weight_bytes(),
+        "stats": stats,
+    }
+
+
 def op_bench(device: str = "auto") -> Dict[str, Any]:
     """Run a quick (~1-3s) synthetic benchmark across core OchreML workloads (＾▽＾)."""
     rng = random.Random(42)
@@ -1336,14 +1532,17 @@ def op_catalog() -> Dict[str, Any]:
         ],
         "transformer_and_lora": [
             {"name": "PositionalEncoding", "params": ["d_model", "max_len=5000"]},
-            {"name": "RoPE", "params": ["head_dim", "max_seq_len=2048", "base=10000.0"]},
+            {"name": "RoPE", "params": ["head_dim", "max_seq_len=2048", "theta=10000.0"]},
             {"name": "ScaledDotProductAttention", "params": ["is_causal=False"]},
+            {"name": "KVCache", "params": ["batch", "num_kv_heads", "max_seq_len", "head_dim", "dtype='f32'"], "methods": ["reset", "cur_len", "byte_len"]},
             {"name": "MultiHeadAttention", "params": ["d_model", "num_heads", "num_kv_heads=None"]},
             {"name": "SwiGLU", "params": ["d_model", "hidden_dim"]},
             {"name": "FeedForward", "params": ["d_model", "d_ff"]},
             {"name": "TransformerEncoder", "params": ["num_layers", "d_model", "num_heads", "d_ff"]},
             {"name": "TransformerDecoder", "params": ["num_layers", "d_model", "num_heads", "d_ff"]},
-            {"name": "CausalLM", "params": ["vocab_size", "d_model", "num_layers", "num_heads", "max_seq_len=512"]},
+            {"name": "BpeTokenizer", "methods": ["from_file", "from_json", "from_gguf", "encode", "decode", "apply_chat_template"]},
+            {"name": "StreamDecoder", "params": ["tokenizer", "skip_special_tokens=True"], "methods": ["push", "flush", "reset"]},
+            {"name": "CausalLM", "tag": [101, 103], "params": ["vocab_size", "d_model", "num_layers", "num_heads", "max_seq_len=2048"], "methods": ["from_pretrained", "from_gguf", "generate", "generate_stream", "save", "load", "weight_bytes", "quant_summary"]},
             {"name": "LoRALinear", "params": ["base_linear", "rank=4", "alpha=1.0"]},
             {"name": "LoRAAdapterState", "methods": ["save", "from_dit_bytes"]},
         ],

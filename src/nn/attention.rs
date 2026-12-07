@@ -5,7 +5,7 @@
 use crate::device::DeviceType;
 use crate::error::{OchreError, OchreResult};
 use crate::nn::autograd::{AutogradTape, CustomBackward, Op};
-use crate::nn::dtype::{DType, TensorStorage};
+use crate::nn::dtype::{DType, TensorStorage, f16_to_f32, f32_to_f16};
 use crate::nn::gemm_f32::{PackedB, sgemm, sgemm_prepacked_b, sgemm_serial};
 use crate::nn::layers::Linear;
 use crate::nn::simd_math::simd_exp_sub_scalar_into;
@@ -28,6 +28,8 @@ struct FlashScratch {
     dp_tile: Vec<f32>,
     ds_tile: Vec<f32>,
     d_row: Vec<f32>,
+    k_tile: Vec<f32>,
+    v_tile: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -229,12 +231,30 @@ impl PositionalEncoding {
     }
 }
 
-/// Rotary Positional Embeddings (RoPE) with cached cosine/sine tables.
+/// RoPE frequency scaling strategy (＾ω＾)
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum RopeScaling {
+    #[default]
+    None,
+    Linear {
+        factor: f32,
+    },
+    Llama3 {
+        factor: f32,
+        low_freq_factor: f32,
+        high_freq_factor: f32,
+        original_max_position_embeddings: usize,
+    },
+}
+
+/// Rotary Positional Embeddings (RoPE) with cached cosine/sine tables (＾ω＾)
 #[derive(Clone, Debug)]
 pub struct RoPE {
     pub head_dim: usize,
     pub max_seq_len: usize,
     pub theta: f32,
+    pub scaling: RopeScaling,
+    pub interleaved: bool,
     pub cos_table: Arc<Vec<f32>>,
     pub sin_table: Arc<Vec<f32>>,
 }
@@ -242,6 +262,18 @@ pub struct RoPE {
 impl RoPE {
     /// Precomputes RoPE cos/sin tables `[max_seq_len, head_dim / 2]` for `theta` (default `10000.0`).
     pub fn new(head_dim: usize, max_seq_len: usize, theta: f32) -> OchreResult<Self> {
+        Self::new_with_options(head_dim, max_seq_len, theta, RopeScaling::None, false)
+    }
+
+    /// Precomputes RoPE cos/sin tables `[max_seq_len, head_dim / 2]` with configurable
+    /// frequency scaling (`RopeScaling`) and pair layout (`interleaved`) (＾ω＾)
+    pub fn new_with_options(
+        head_dim: usize,
+        max_seq_len: usize,
+        theta: f32,
+        scaling: RopeScaling,
+        interleaved: bool,
+    ) -> OchreResult<Self> {
         if head_dim == 0 || !head_dim.is_multiple_of(2) {
             return Err(OchreError::InvalidParameter(format!(
                 "RoPE head_dim={head_dim} must be a positive even integer ( >_< )"
@@ -257,14 +289,82 @@ impl RoPE {
                 "RoPE theta={theta} must be finite and > 0 ( >_< )"
             )));
         }
+        match scaling {
+            RopeScaling::None => {}
+            RopeScaling::Linear { factor } => {
+                if !factor.is_finite() || factor <= 0.0 {
+                    return Err(OchreError::InvalidParameter(format!(
+                        "RoPE Linear scaling factor={factor} must be finite and > 0 ( >_< )"
+                    )));
+                }
+            }
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => {
+                if !factor.is_finite() || factor <= 0.0 {
+                    return Err(OchreError::InvalidParameter(format!(
+                        "RoPE Llama3 scaling factor={factor} must be finite and > 0 ( >_< )"
+                    )));
+                }
+                if !low_freq_factor.is_finite() || low_freq_factor <= 0.0 {
+                    return Err(OchreError::InvalidParameter(format!(
+                        "RoPE Llama3 low_freq_factor={low_freq_factor} must be finite and > 0 ( >_< )"
+                    )));
+                }
+                if !high_freq_factor.is_finite() || high_freq_factor <= low_freq_factor {
+                    return Err(OchreError::InvalidParameter(format!(
+                        "RoPE Llama3 high_freq_factor={high_freq_factor} must be finite and > low_freq_factor={low_freq_factor} ( >_< )"
+                    )));
+                }
+                if original_max_position_embeddings == 0 {
+                    return Err(OchreError::InvalidParameter(
+                        "RoPE Llama3 original_max_position_embeddings must be > 0 ( >_< )"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
         let half = head_dim / 2;
-        let mut cos_table = vec![0.0f32; max_seq_len * half];
-        let mut sin_table = vec![0.0f32; max_seq_len * half];
+        let table_len = max_seq_len.checked_mul(half).ok_or_else(|| {
+            OchreError::InvalidParameter("RoPE table size overflow ( >_< )".to_string())
+        })?;
+        let mut cos_table = vec![0.0f32; table_len];
+        let mut sin_table = vec![0.0f32; table_len];
         let theta_d = theta as f64;
         let dim_d = head_dim as f64;
 
         let inv_freq: Vec<f64> = (0..half)
-            .map(|i| 1.0 / theta_d.powf((2 * i) as f64 / dim_d))
+            .map(|i| {
+                let base = 1.0 / theta_d.powf((2 * i) as f64 / dim_d);
+                match scaling {
+                    RopeScaling::None => base,
+                    RopeScaling::Linear { factor } => base / (factor as f64),
+                    RopeScaling::Llama3 {
+                        factor,
+                        low_freq_factor,
+                        high_freq_factor,
+                        original_max_position_embeddings,
+                    } => {
+                        let old_ctx = original_max_position_embeddings as f64;
+                        let low_wavelen = old_ctx / (low_freq_factor as f64);
+                        let high_wavelen = old_ctx / (high_freq_factor as f64);
+                        let wavelen = (2.0 * std::f64::consts::PI) / base;
+                        if wavelen < high_wavelen {
+                            base
+                        } else if wavelen > low_wavelen {
+                            base / (factor as f64)
+                        } else {
+                            let smooth = (old_ctx / wavelen - (low_freq_factor as f64))
+                                / ((high_freq_factor as f64) - (low_freq_factor as f64));
+                            (1.0 - smooth) * (base / (factor as f64)) + smooth * base
+                        }
+                    }
+                }
+            })
             .collect();
 
         for pos in 0..max_seq_len {
@@ -281,6 +381,8 @@ impl RoPE {
             head_dim,
             max_seq_len,
             theta,
+            scaling,
+            interleaved,
             cos_table: Arc::new(cos_table),
             sin_table: Arc::new(sin_table),
         })
@@ -305,6 +407,7 @@ impl RoPE {
             num_heads,
             seq_len,
             offset,
+            self.interleaved,
             false,
         )
     }
@@ -342,6 +445,7 @@ impl RoPE {
             num_heads,
             seq_len,
             offset,
+            self.interleaved,
             true,
         )
     }
@@ -373,6 +477,7 @@ impl RoPE {
             let cos_tbl = Arc::clone(&self.cos_table);
             let sin_tbl = Arc::clone(&self.sin_table);
             let max_seq_len = self.max_seq_len;
+            let interleaved = self.interleaved;
             let bwd = CustomBackward(Arc::new(move |d_out: &[f32]| {
                 if let Some(id) = in_id {
                     let mut dx = d_out.to_vec();
@@ -386,6 +491,7 @@ impl RoPE {
                         num_heads,
                         seq_len,
                         offset,
+                        interleaved,
                         true,
                     )?;
                     Ok(vec![(id, dx)])
@@ -424,6 +530,7 @@ fn apply_rope_slice(
     num_heads: usize,
     seq_len: usize,
     offset: usize,
+    interleaved: bool,
     inverse: bool,
 ) -> OchreResult<()> {
     let expected = batch
@@ -456,22 +563,24 @@ fn apply_rope_slice(
         let pos = offset + s;
         let cos_row = &cos_table[pos * half..(pos + 1) * half];
         let sin_row = &sin_table[pos * half..(pos + 1) * half];
-        let (first_half, second_half) = token_row.split_at_mut(half);
-        if inverse {
+        if interleaved {
+            let sign = if inverse { -1.0f32 } else { 1.0f32 };
             for d in 0..half {
-                let x0 = first_half[d];
-                let x1 = second_half[d];
+                let x0 = token_row[2 * d];
+                let x1 = token_row[2 * d + 1];
                 let c = cos_row[d];
-                let sn = sin_row[d];
-                first_half[d] = x0 * c + x1 * sn;
-                second_half[d] = -x0 * sn + x1 * c;
+                let sn = sin_row[d] * sign;
+                token_row[2 * d] = x0 * c - x1 * sn;
+                token_row[2 * d + 1] = x0 * sn + x1 * c;
             }
         } else {
+            let (first_half, second_half) = token_row.split_at_mut(half);
+            let sign = if inverse { -1.0f32 } else { 1.0f32 };
             for d in 0..half {
                 let x0 = first_half[d];
                 let x1 = second_half[d];
                 let c = cos_row[d];
-                let sn = sin_row[d];
+                let sn = sin_row[d] * sign;
                 first_half[d] = x0 * c - x1 * sn;
                 second_half[d] = x0 * sn + x1 * c;
             }
@@ -1617,11 +1726,28 @@ impl ScaledDotProductAttention {
     }
 }
 
-/// Pre-allocated Key-Value Cache `[batch, num_kv_heads, max_seq_len, head_dim]` for O(1)-alloc decoding.
+/// Storage precision for `KVCache` entries (`F32`, IEEE `F16`, or group-wise `Q8_0`) (＾ω＾)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum KVCacheDType {
+    #[default]
+    F32,
+    F16,
+    Q8_0,
+}
+
+/// Pre-allocated Key-Value Cache `[batch, num_kv_heads, max_seq_len, head_dim]` for O(1)-alloc decoding (＾ω＾)
 #[derive(Clone, Debug)]
 pub struct KVCache {
     pub k: Vec<f32>,
     pub v: Vec<f32>,
+    pub k_f16: Vec<u16>,
+    pub v_f16: Vec<u16>,
+    pub k_q8_quants: Vec<i8>,
+    pub v_q8_quants: Vec<i8>,
+    pub k_q8_scales: Vec<u16>,
+    pub v_q8_scales: Vec<u16>,
+    pub q8_group_size: usize,
+    pub kv_dtype: KVCacheDType,
     pub batch: usize,
     pub num_kv_heads: usize,
     pub max_seq_len: usize,
@@ -1629,13 +1755,268 @@ pub struct KVCache {
     pub cur_len: usize,
 }
 
+#[inline]
+fn quantize_row_q8(src: &[f32], group_size: usize, quants: &mut [i8], scales: &mut [u16]) {
+    for ((src_g, q_g), scale_slot) in src
+        .chunks_exact(group_size)
+        .zip(quants.chunks_exact_mut(group_size))
+        .zip(scales.iter_mut())
+    {
+        let amax = src_g.iter().fold(
+            0.0f32,
+            |m, &x| if x.is_finite() { m.max(x.abs()) } else { m },
+        );
+        if amax == 0.0 {
+            *scale_slot = 0;
+            q_g.fill(0);
+            continue;
+        }
+        let scale_u16 = f32_to_f16(amax / 127.0f32);
+        let scale_deq = f16_to_f32(scale_u16);
+        if scale_deq == 0.0 || !scale_deq.is_finite() {
+            *scale_slot = 0;
+            q_g.fill(0);
+            continue;
+        }
+        *scale_slot = scale_u16;
+        let inv_scale = 1.0f32 / scale_deq;
+        for (dst_q, &val) in q_g.iter_mut().zip(src_g.iter()) {
+            *dst_q = (val * inv_scale).round().clamp(-127.0, 127.0) as i8;
+        }
+    }
+}
+
+#[inline]
+fn dequantize_row_q8(quants: &[i8], scales: &[u16], group_size: usize, dst: &mut [f32]) {
+    for ((q_g, &scale_u16), dst_g) in quants
+        .chunks_exact(group_size)
+        .zip(scales.iter())
+        .zip(dst.chunks_exact_mut(group_size))
+    {
+        let scale = f16_to_f32(scale_u16);
+        for (d, &q) in dst_g.iter_mut().zip(q_g.iter()) {
+            *d = (q as f32) * scale;
+        }
+    }
+}
+
+#[inline]
+fn dot_row_f16(q: &[f32], k_f16: &[u16]) -> f32 {
+    let n = q.len().min(k_f16.len());
+    let q = &q[..n];
+    let k = &k_f16[..n];
+    let chunks = n / 4;
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    for i in 0..chunks {
+        let off = i * 4;
+        s0 += q[off] * f16_to_f32(k[off]);
+        s1 += q[off + 1] * f16_to_f32(k[off + 1]);
+        s2 += q[off + 2] * f16_to_f32(k[off + 2]);
+        s3 += q[off + 3] * f16_to_f32(k[off + 3]);
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for i in (chunks * 4)..n {
+        sum += q[i] * f16_to_f32(k[i]);
+    }
+    sum
+}
+
+#[inline]
+fn dot_row_q8(q: &[f32], k_q: &[i8], k_scales: &[u16], group_size: usize) -> f32 {
+    let mut sum = 0.0f32;
+    for ((q_g, k_g), &scale_u16) in q
+        .chunks_exact(group_size)
+        .zip(k_q.chunks_exact(group_size))
+        .zip(k_scales.iter())
+    {
+        let scale = f16_to_f32(scale_u16);
+        if scale == 0.0 {
+            continue;
+        }
+        let chunks = group_size / 4;
+        let mut s0 = 0.0f32;
+        let mut s1 = 0.0f32;
+        let mut s2 = 0.0f32;
+        let mut s3 = 0.0f32;
+        for i in 0..chunks {
+            let off = i * 4;
+            s0 += q_g[off] * (k_g[off] as f32);
+            s1 += q_g[off + 1] * (k_g[off + 1] as f32);
+            s2 += q_g[off + 2] * (k_g[off + 2] as f32);
+            s3 += q_g[off + 3] * (k_g[off + 3] as f32);
+        }
+        let mut grp_dot = (s0 + s1) + (s2 + s3);
+        for i in (chunks * 4)..group_size {
+            grp_dot += q_g[i] * (k_g[i] as f32);
+        }
+        sum += grp_dot * scale;
+    }
+    sum
+}
+
+#[inline]
+fn axpy_row_f16(out: &mut [f32], v_f16: &[u16], alpha: f32) {
+    let n = out.len().min(v_f16.len());
+    for (ov, &vh) in out[..n].iter_mut().zip(v_f16[..n].iter()) {
+        *ov += alpha * f16_to_f32(vh);
+    }
+}
+
+#[inline]
+fn axpy_row_q8(out: &mut [f32], v_q: &[i8], v_scales: &[u16], group_size: usize, alpha: f32) {
+    for ((out_g, v_g), &scale_u16) in out
+        .chunks_exact_mut(group_size)
+        .zip(v_q.chunks_exact(group_size))
+        .zip(v_scales.iter())
+    {
+        let a = alpha * f16_to_f32(scale_u16);
+        if a == 0.0 {
+            continue;
+        }
+        for (ov, &vq) in out_g.iter_mut().zip(v_g.iter()) {
+            *ov += a * (vq as f32);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_kv_buffer(
+    kv_dtype: KVCacheDType,
+    f32_buf: &mut [f32],
+    f16_buf: &mut [u16],
+    q8_quants: &mut [i8],
+    q8_scales: &mut [u16],
+    q8_group_size: usize,
+    batch_kv: usize,
+    max_seq_len: usize,
+    head_dim: usize,
+    cur_len: usize,
+    src: &[f32],
+    seq_len: usize,
+) {
+    let src_head_stride = seq_len * head_dim;
+    let dst_head_stride = max_seq_len * head_dim;
+    let dst_pos_offset = cur_len * head_dim;
+
+    match kv_dtype {
+        KVCacheDType::F32 => {
+            for bh in 0..batch_kv {
+                let src_off = bh * src_head_stride;
+                let dst_off = bh * dst_head_stride + dst_pos_offset;
+                f32_buf[dst_off..dst_off + src_head_stride]
+                    .copy_from_slice(&src[src_off..src_off + src_head_stride]);
+            }
+        }
+        KVCacheDType::F16 => {
+            for bh in 0..batch_kv {
+                let src_off = bh * src_head_stride;
+                let dst_off = bh * dst_head_stride + dst_pos_offset;
+                for (dst, &val) in f16_buf[dst_off..dst_off + src_head_stride]
+                    .iter_mut()
+                    .zip(src[src_off..src_off + src_head_stride].iter())
+                {
+                    *dst = f32_to_f16(val);
+                }
+            }
+        }
+        KVCacheDType::Q8_0 => {
+            let groups_per_row = head_dim / q8_group_size;
+            for bh in 0..batch_kv {
+                for s in 0..seq_len {
+                    let src_row = (bh * seq_len + s) * head_dim;
+                    let dst_pos = bh * max_seq_len + cur_len + s;
+                    let dst_q = dst_pos * head_dim;
+                    let dst_s = dst_pos * groups_per_row;
+                    quantize_row_q8(
+                        &src[src_row..src_row + head_dim],
+                        q8_group_size,
+                        &mut q8_quants[dst_q..dst_q + head_dim],
+                        &mut q8_scales[dst_s..dst_s + groups_per_row],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dequantize_kv_rows(
+    kv_dtype: KVCacheDType,
+    f32_buf: &[f32],
+    f16_buf: &[u16],
+    q8_quants: &[i8],
+    q8_scales: &[u16],
+    q8_group_size: usize,
+    max_seq_len: usize,
+    head_dim: usize,
+    bkv: usize,
+    start_pos: usize,
+    count: usize,
+    dst: &mut [f32],
+) {
+    let elem_count = count * head_dim;
+    let src_row_start = bkv * max_seq_len + start_pos;
+    let src_elem_start = src_row_start * head_dim;
+
+    match kv_dtype {
+        KVCacheDType::F32 => {
+            dst[..elem_count]
+                .copy_from_slice(&f32_buf[src_elem_start..src_elem_start + elem_count]);
+        }
+        KVCacheDType::F16 => {
+            for (d, &h) in dst[..elem_count]
+                .iter_mut()
+                .zip(f16_buf[src_elem_start..src_elem_start + elem_count].iter())
+            {
+                *d = f16_to_f32(h);
+            }
+        }
+        KVCacheDType::Q8_0 => {
+            let groups_per_row = head_dim / q8_group_size;
+            for r in 0..count {
+                let row_idx = src_row_start + r;
+                let q_off = row_idx * head_dim;
+                let s_off = row_idx * groups_per_row;
+                let d_off = r * head_dim;
+                dequantize_row_q8(
+                    &q8_quants[q_off..q_off + head_dim],
+                    &q8_scales[s_off..s_off + groups_per_row],
+                    q8_group_size,
+                    &mut dst[d_off..d_off + head_dim],
+                );
+            }
+        }
+    }
+}
+
 impl KVCache {
-    /// Allocates a zeroed `KVCache` of capacity `[batch, num_kv_heads, max_seq_len, head_dim]`.
+    /// Allocates a zeroed `F32` `KVCache` of capacity `[batch, num_kv_heads, max_seq_len, head_dim]`.
     pub fn new(
         batch: usize,
         num_kv_heads: usize,
         max_seq_len: usize,
         head_dim: usize,
+    ) -> OchreResult<Self> {
+        Self::new_with_dtype(
+            batch,
+            num_kv_heads,
+            max_seq_len,
+            head_dim,
+            KVCacheDType::F32,
+        )
+    }
+
+    /// Allocates a zeroed `KVCache` of capacity `[batch, num_kv_heads, max_seq_len, head_dim]`
+    /// using the requested storage `kv_dtype` (`F32`, `F16`, or `Q8_0`) (＾ω＾)
+    pub fn new_with_dtype(
+        batch: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+        kv_dtype: KVCacheDType,
     ) -> OchreResult<Self> {
         if batch == 0 || num_kv_heads == 0 || max_seq_len == 0 || head_dim == 0 {
             return Err(OchreError::InvalidParameter(
@@ -1649,9 +2030,70 @@ impl KVCache {
             .ok_or_else(|| {
                 OchreError::InvalidParameter("KVCache capacity overflow ( >_< )".to_string())
             })?;
+
+        let q8_group_size = if head_dim.is_multiple_of(32) {
+            32
+        } else {
+            head_dim
+        };
+
+        let (k, v, k_f16, v_f16, k_q8_quants, v_q8_quants, k_q8_scales, v_q8_scales) =
+            match kv_dtype {
+                KVCacheDType::F32 => (
+                    vec![0.0f32; total],
+                    vec![0.0f32; total],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                KVCacheDType::F16 => (
+                    Vec::new(),
+                    Vec::new(),
+                    vec![0u16; total],
+                    vec![0u16; total],
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                KVCacheDType::Q8_0 => {
+                    let groups_per_row = head_dim / q8_group_size;
+                    let total_groups = batch
+                        .checked_mul(num_kv_heads)
+                        .and_then(|v| v.checked_mul(max_seq_len))
+                        .and_then(|v| v.checked_mul(groups_per_row))
+                        .ok_or_else(|| {
+                            OchreError::InvalidParameter(
+                                "KVCache Q8_0 group capacity overflow ( >_< )".to_string(),
+                            )
+                        })?;
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        vec![0i8; total],
+                        vec![0i8; total],
+                        vec![0u16; total_groups],
+                        vec![0u16; total_groups],
+                    )
+                }
+            };
+
         Ok(Self {
-            k: vec![0.0f32; total],
-            v: vec![0.0f32; total],
+            k,
+            v,
+            k_f16,
+            v_f16,
+            k_q8_quants,
+            v_q8_quants,
+            k_q8_scales,
+            v_q8_scales,
+            q8_group_size,
+            kv_dtype,
             batch,
             num_kv_heads,
             max_seq_len,
@@ -1660,9 +2102,28 @@ impl KVCache {
         })
     }
 
+    /// Returns the total byte footprint of the backing K and V storage buffers (＾ω＾)
+    pub fn byte_len(&self) -> usize {
+        self.k.len() * std::mem::size_of::<f32>()
+            + self.v.len() * std::mem::size_of::<f32>()
+            + self.k_f16.len() * std::mem::size_of::<u16>()
+            + self.v_f16.len() * std::mem::size_of::<u16>()
+            + self.k_q8_quants.len() * std::mem::size_of::<i8>()
+            + self.v_q8_quants.len() * std::mem::size_of::<i8>()
+            + self.k_q8_scales.len() * std::mem::size_of::<u16>()
+            + self.v_q8_scales.len() * std::mem::size_of::<u16>()
+    }
+
     /// Appends `k_new` and `v_new` of shape `[batch, num_kv_heads, seq_len, head_dim]` into the cache.
     pub fn append(&mut self, k_new: &[f32], v_new: &[f32], seq_len: usize) -> OchreResult<()> {
-        let expected = self.batch * self.num_kv_heads * seq_len * self.head_dim;
+        let expected = self
+            .batch
+            .checked_mul(self.num_kv_heads)
+            .and_then(|v| v.checked_mul(seq_len))
+            .and_then(|v| v.checked_mul(self.head_dim))
+            .ok_or_else(|| {
+                OchreError::InvalidParameter("KVCache::append size overflow ( >_< )".to_string())
+            })?;
         if k_new.len() != expected || v_new.len() != expected {
             return Err(OchreError::InvalidParameter(format!(
                 "KVCache::append expected {expected} elements, got k={} v={} ( >_< )",
@@ -1670,7 +2131,11 @@ impl KVCache {
                 v_new.len()
             )));
         }
-        if self.cur_len.saturating_add(seq_len) > self.max_seq_len {
+        if self
+            .cur_len
+            .checked_add(seq_len)
+            .is_none_or(|new_len| new_len > self.max_seq_len)
+        {
             return Err(OchreError::InvalidParameter(format!(
                 "KVCache overflow: cur_len={} + seq_len={} > max_seq_len={} ( >_< )",
                 self.cur_len, seq_len, self.max_seq_len
@@ -1680,18 +2145,35 @@ impl KVCache {
             return Ok(());
         }
 
-        let src_head_stride = seq_len * self.head_dim;
-        let dst_head_stride = self.max_seq_len * self.head_dim;
-        let dst_pos_offset = self.cur_len * self.head_dim;
-
-        for bh in 0..(self.batch * self.num_kv_heads) {
-            let src_off = bh * src_head_stride;
-            let dst_off = bh * dst_head_stride + dst_pos_offset;
-            self.k[dst_off..dst_off + src_head_stride]
-                .copy_from_slice(&k_new[src_off..src_off + src_head_stride]);
-            self.v[dst_off..dst_off + src_head_stride]
-                .copy_from_slice(&v_new[src_off..src_off + src_head_stride]);
-        }
+        let batch_kv = self.batch * self.num_kv_heads;
+        append_kv_buffer(
+            self.kv_dtype,
+            &mut self.k,
+            &mut self.k_f16,
+            &mut self.k_q8_quants,
+            &mut self.k_q8_scales,
+            self.q8_group_size,
+            batch_kv,
+            self.max_seq_len,
+            self.head_dim,
+            self.cur_len,
+            k_new,
+            seq_len,
+        );
+        append_kv_buffer(
+            self.kv_dtype,
+            &mut self.v,
+            &mut self.v_f16,
+            &mut self.v_q8_quants,
+            &mut self.v_q8_scales,
+            self.q8_group_size,
+            batch_kv,
+            self.max_seq_len,
+            self.head_dim,
+            self.cur_len,
+            v_new,
+            seq_len,
+        );
 
         self.cur_len += seq_len;
         Ok(())
@@ -1702,7 +2184,7 @@ impl KVCache {
         self.cur_len = 0;
     }
 
-    /// Returns contiguous `[batch, num_kv_heads, cur_len, head_dim]` copies of cached `k` and `v`.
+    /// Returns contiguous `[batch, num_kv_heads, cur_len, head_dim]` `f32` copies of cached `k` and `v`.
     pub fn slice_kv(&self) -> (Vec<f32>, Vec<f32>) {
         if self.cur_len == 0 {
             return (Vec::new(), Vec::new());
@@ -1710,18 +2192,418 @@ impl KVCache {
         let total = self.batch * self.num_kv_heads * self.cur_len * self.head_dim;
         let mut k_out = vec![0.0f32; total];
         let mut v_out = vec![0.0f32; total];
-        let src_head_stride = self.max_seq_len * self.head_dim;
         let dst_head_stride = self.cur_len * self.head_dim;
-        for bh in 0..(self.batch * self.num_kv_heads) {
-            let src_off = bh * src_head_stride;
-            let dst_off = bh * dst_head_stride;
-            k_out[dst_off..dst_off + dst_head_stride]
-                .copy_from_slice(&self.k[src_off..src_off + dst_head_stride]);
-            v_out[dst_off..dst_off + dst_head_stride]
-                .copy_from_slice(&self.v[src_off..src_off + dst_head_stride]);
+        for bkv in 0..(self.batch * self.num_kv_heads) {
+            let dst_off = bkv * dst_head_stride;
+            dequantize_kv_rows(
+                self.kv_dtype,
+                &self.k,
+                &self.k_f16,
+                &self.k_q8_quants,
+                &self.k_q8_scales,
+                self.q8_group_size,
+                self.max_seq_len,
+                self.head_dim,
+                bkv,
+                0,
+                self.cur_len,
+                &mut k_out[dst_off..dst_off + dst_head_stride],
+            );
+            dequantize_kv_rows(
+                self.kv_dtype,
+                &self.v,
+                &self.v_f16,
+                &self.v_q8_quants,
+                &self.v_q8_scales,
+                self.q8_group_size,
+                self.max_seq_len,
+                self.head_dim,
+                bkv,
+                0,
+                self.cur_len,
+                &mut v_out[dst_off..dst_off + dst_head_stride],
+            );
         }
         (k_out, v_out)
     }
+
+    #[inline]
+    fn dot_k_row(&self, bkv: usize, pos: usize, q_row: &[f32]) -> f32 {
+        let row_idx = bkv * self.max_seq_len + pos;
+        match self.kv_dtype {
+            KVCacheDType::F32 => {
+                let off = row_idx * self.head_dim;
+                dot_f32(q_row, &self.k[off..off + self.head_dim])
+            }
+            KVCacheDType::F16 => {
+                let off = row_idx * self.head_dim;
+                dot_row_f16(q_row, &self.k_f16[off..off + self.head_dim])
+            }
+            KVCacheDType::Q8_0 => {
+                let groups_per_row = self.head_dim / self.q8_group_size;
+                let q_off = row_idx * self.head_dim;
+                let s_off = row_idx * groups_per_row;
+                dot_row_q8(
+                    q_row,
+                    &self.k_q8_quants[q_off..q_off + self.head_dim],
+                    &self.k_q8_scales[s_off..s_off + groups_per_row],
+                    self.q8_group_size,
+                )
+            }
+        }
+    }
+
+    #[inline]
+    fn axpy_v_row(&self, bkv: usize, pos: usize, out_row: &mut [f32], alpha: f32) {
+        let row_idx = bkv * self.max_seq_len + pos;
+        match self.kv_dtype {
+            KVCacheDType::F32 => {
+                let off = row_idx * self.head_dim;
+                axpy_f32(out_row, &self.v[off..off + self.head_dim], alpha);
+            }
+            KVCacheDType::F16 => {
+                let off = row_idx * self.head_dim;
+                axpy_row_f16(out_row, &self.v_f16[off..off + self.head_dim], alpha);
+            }
+            KVCacheDType::Q8_0 => {
+                let groups_per_row = self.head_dim / self.q8_group_size;
+                let q_off = row_idx * self.head_dim;
+                let s_off = row_idx * groups_per_row;
+                axpy_row_q8(
+                    out_row,
+                    &self.v_q8_quants[q_off..q_off + self.head_dim],
+                    &self.v_q8_scales[s_off..s_off + groups_per_row],
+                    self.q8_group_size,
+                    alpha,
+                );
+            }
+        }
+    }
+}
+
+/// Computes FlashAttention directly against a `KVCache` (`F32`, `F16`, or `Q8_0`) without
+/// materializing the full dequantized KV history into `Vec<f32>` (＾ω＾)
+///
+/// `q` and `out` have shape `[cache.batch, num_heads, q_len, cache.head_dim]`.
+pub fn flash_attention_with_kv_cache(
+    q: &[f32],
+    cache: &KVCache,
+    num_heads: usize,
+    q_len: usize,
+    causal: bool,
+    out: &mut [f32],
+) -> OchreResult<()> {
+    let batch = cache.batch;
+    let num_kv_heads = cache.num_kv_heads;
+    let head_dim = cache.head_dim;
+    let kv_len = cache.cur_len;
+
+    if num_heads == 0 || !num_heads.is_multiple_of(num_kv_heads) {
+        return Err(OchreError::InvalidParameter(format!(
+            "flash_attention_with_kv_cache num_heads ({num_heads}) must be > 0 and divisible by num_kv_heads ({num_kv_heads}) ( >_< )"
+        )));
+    }
+    let expected_q = batch
+        .checked_mul(num_heads)
+        .and_then(|v| v.checked_mul(q_len))
+        .and_then(|v| v.checked_mul(head_dim))
+        .ok_or_else(|| {
+            OchreError::InvalidParameter(
+                "flash_attention_with_kv_cache dimensions overflow ( >_< )".to_string(),
+            )
+        })?;
+    if q.len() != expected_q || out.len() != expected_q {
+        return Err(OchreError::InvalidParameter(format!(
+            "flash_attention_with_kv_cache q/out len ({}/{}) != expected {expected_q} ( >_< )",
+            q.len(),
+            out.len()
+        )));
+    }
+    if q_len == 0 || kv_len == 0 {
+        out.fill(0.0);
+        return Ok(());
+    }
+
+    let kv_offset = kv_len.saturating_sub(q_len);
+    if cache.kv_dtype == KVCacheDType::F32 {
+        return flash_attention_forward_strided_into(
+            q,
+            &cache.k,
+            &cache.v,
+            batch,
+            num_heads,
+            num_kv_heads,
+            q_len,
+            kv_len,
+            cache.max_seq_len,
+            head_dim,
+            causal,
+            kv_offset,
+            out,
+            None,
+        );
+    }
+
+    let total_heads = batch * num_heads;
+    let q_head_stride = q_len * head_dim;
+    let group_size = num_heads / num_kv_heads;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let tile_gemm = if total_heads >= 2 {
+        sgemm_serial
+    } else {
+        sgemm
+    };
+
+    let run_head = |bh: usize, out_head: &mut [f32]| -> OchreResult<()> {
+        let b = bh / num_heads;
+        let h = bh % num_heads;
+        let kv_h = h / group_size;
+        let bkv = b * num_kv_heads + kv_h;
+        let q_head = &q[bh * q_head_stride..(bh + 1) * q_head_stride];
+
+        if q_len == 1 {
+            let valid_kv = if causal {
+                (kv_offset + 1).min(kv_len)
+            } else {
+                kv_len
+            };
+            if valid_kv == 0 {
+                out_head.fill(0.0);
+                return Ok(());
+            }
+            out_head.fill(0.0);
+            let mut m_i = f32::NEG_INFINITY;
+            let mut l_i = 0.0f32;
+            let mut scores = [0.0f32; DECODE_BC];
+            let mut probs = [0.0f32; DECODE_BC];
+
+            let mut j_start = 0usize;
+            while j_start < valid_kv {
+                let bc = (valid_kv - j_start).min(DECODE_BC);
+                let mut row_max = f32::NEG_INFINITY;
+                for (c, score_slot) in scores[..bc].iter_mut().enumerate() {
+                    let s = cache.dot_k_row(bkv, j_start + c, q_head) * scale;
+                    *score_slot = s;
+                    if s > row_max {
+                        row_max = s;
+                    }
+                }
+                let m_new = m_i.max(row_max);
+                let alpha = if m_i.is_finite() {
+                    (m_i - m_new).exp()
+                } else {
+                    0.0
+                };
+                if alpha == 0.0 {
+                    out_head.fill(0.0);
+                } else if alpha != 1.0 {
+                    for ov in out_head.iter_mut() {
+                        *ov *= alpha;
+                    }
+                }
+                simd_exp_sub_scalar_into(&scores[..bc], m_new, &mut probs[..bc]);
+                let row_sum: f32 = probs[..bc].iter().copied().sum();
+                for (c, &p) in probs[..bc].iter().enumerate() {
+                    if p != 0.0 {
+                        cache.axpy_v_row(bkv, j_start + c, out_head, p);
+                    }
+                }
+                l_i = l_i * alpha + row_sum;
+                m_i = m_new;
+                j_start += DECODE_BC;
+            }
+
+            if l_i > 0.0 {
+                let inv_l = 1.0f32 / l_i;
+                for ov in out_head.iter_mut() {
+                    *ov *= inv_l;
+                }
+            } else {
+                out_head.fill(0.0);
+            }
+            return Ok(());
+        }
+
+        // Tiled FlashAttention over quantized cache: only one FLASH_BC tile is dequantized
+        // at a time into thread-local scratchpad memory (O(FLASH_BC * head_dim) memory).
+        FLASH_SCRATCH.with(|cell| -> OchreResult<()> {
+            let mut scratch = cell.borrow_mut();
+            ensure_len(&mut scratch.o_tile, FLASH_BR * head_dim);
+            ensure_len(&mut scratch.scores, FLASH_BR * FLASH_BC);
+            ensure_len(&mut scratch.probs, FLASH_BR * FLASH_BC);
+            ensure_len(&mut scratch.k_tile, FLASH_BC * head_dim);
+            ensure_len(&mut scratch.v_tile, FLASH_BC * head_dim);
+
+            let FlashScratch {
+                o_tile,
+                scores,
+                probs,
+                k_tile,
+                v_tile,
+                ..
+            } = &mut *scratch;
+
+            let mut m_i = [f32::NEG_INFINITY; FLASH_BR];
+            let mut l_i = [0.0f32; FLASH_BR];
+
+            let mut i_start = 0usize;
+            while i_start < q_len {
+                let br = (q_len - i_start).min(FLASH_BR);
+                m_i[..br].fill(f32::NEG_INFINITY);
+                l_i[..br].fill(0.0);
+                o_tile[..br * head_dim].fill(0.0);
+
+                let q_tile = &q_head[i_start * head_dim..(i_start + br) * head_dim];
+                let max_allowed_k = if causal {
+                    kv_offset + i_start + br - 1
+                } else {
+                    usize::MAX
+                };
+
+                let mut j_start = 0usize;
+                while j_start < kv_len {
+                    if causal && j_start > max_allowed_k {
+                        break;
+                    }
+                    let bc = (kv_len - j_start).min(FLASH_BC);
+                    let tile_elems = bc * head_dim;
+
+                    dequantize_kv_rows(
+                        cache.kv_dtype,
+                        &cache.k,
+                        &cache.k_f16,
+                        &cache.k_q8_quants,
+                        &cache.k_q8_scales,
+                        cache.q8_group_size,
+                        cache.max_seq_len,
+                        head_dim,
+                        bkv,
+                        j_start,
+                        bc,
+                        &mut k_tile[..tile_elems],
+                    );
+                    dequantize_kv_rows(
+                        cache.kv_dtype,
+                        &cache.v,
+                        &cache.v_f16,
+                        &cache.v_q8_quants,
+                        &cache.v_q8_scales,
+                        cache.q8_group_size,
+                        cache.max_seq_len,
+                        head_dim,
+                        bkv,
+                        j_start,
+                        bc,
+                        &mut v_tile[..tile_elems],
+                    );
+
+                    tile_gemm(
+                        br,
+                        bc,
+                        head_dim,
+                        q_tile,
+                        &k_tile[..tile_elems],
+                        &mut scores[..br * bc],
+                        false,
+                        true,
+                        scale,
+                        0.0,
+                    )?;
+
+                    if causal && j_start + bc > kv_offset + i_start + 1 {
+                        for r in 0..br {
+                            let qi = i_start + r;
+                            let max_valid_c = (kv_offset + qi + 1).saturating_sub(j_start);
+                            if max_valid_c < bc {
+                                scores[r * bc + max_valid_c..(r + 1) * bc].fill(f32::NEG_INFINITY);
+                            }
+                        }
+                    }
+
+                    for r in 0..br {
+                        let score_row = &scores[r * bc..(r + 1) * bc];
+                        let mut row_max = f32::NEG_INFINITY;
+                        for &s in score_row {
+                            if s > row_max {
+                                row_max = s;
+                            }
+                        }
+                        let prob_row = &mut probs[r * bc..(r + 1) * bc];
+                        if row_max == f32::NEG_INFINITY {
+                            prob_row.fill(0.0);
+                            continue;
+                        }
+
+                        let m_prev = m_i[r];
+                        let m_new = m_prev.max(row_max);
+                        let alpha = if m_prev.is_finite() {
+                            (m_prev - m_new).exp()
+                        } else {
+                            0.0
+                        };
+
+                        simd_exp_sub_scalar_into(score_row, m_new, prob_row);
+                        let row_sum: f32 = prob_row.iter().copied().sum();
+
+                        let o_row = &mut o_tile[r * head_dim..(r + 1) * head_dim];
+                        if alpha == 0.0 {
+                            o_row.fill(0.0);
+                        } else if alpha != 1.0 {
+                            for ov in o_row.iter_mut() {
+                                *ov *= alpha;
+                            }
+                        }
+
+                        l_i[r] = l_i[r] * alpha + row_sum;
+                        m_i[r] = m_new;
+                    }
+
+                    tile_gemm(
+                        br,
+                        head_dim,
+                        bc,
+                        &probs[..br * bc],
+                        &v_tile[..tile_elems],
+                        &mut o_tile[..br * head_dim],
+                        false,
+                        false,
+                        1.0,
+                        1.0,
+                    )?;
+
+                    j_start += FLASH_BC;
+                }
+
+                for r in 0..br {
+                    let qi = i_start + r;
+                    let dst_row = &mut out_head[qi * head_dim..(qi + 1) * head_dim];
+                    let li = l_i[r];
+                    if li > 0.0 {
+                        let inv_l = 1.0f32 / li;
+                        let src_row = &o_tile[r * head_dim..(r + 1) * head_dim];
+                        for (dst, &src) in dst_row.iter_mut().zip(src_row.iter()) {
+                            *dst = src * inv_l;
+                        }
+                    } else {
+                        dst_row.fill(0.0);
+                    }
+                }
+
+                i_start += FLASH_BR;
+            }
+            Ok(())
+        })
+    };
+
+    if total_heads >= 2 {
+        out.par_chunks_mut(q_head_stride)
+            .enumerate()
+            .try_for_each(|(bh, out_head)| run_head(bh, out_head))?;
+    } else {
+        run_head(0, out)?;
+    }
+
+    Ok(())
 }
 
 /// Multi-Head / Grouped-Query / Multi-Query Attention layer with optional RoPE and KVCache.
@@ -1873,23 +2755,15 @@ impl MultiHeadAttention {
             let total_kv_len = cache.cur_len;
             let attn_kv_offset = total_kv_len.saturating_sub(q_len);
             if !AutogradTape::is_grad_enabled() || !q_heads.requires_grad {
-                // Direct strided view over pre-allocated KVCache without copying K/V history.
+                // Direct view over pre-allocated KVCache without copying/inflating full K/V history.
                 let mut raw_out = vec![0.0f32; batch * self.num_heads * q_len * self.head_dim];
-                flash_attention_forward_strided_into(
+                flash_attention_with_kv_cache(
                     &q_heads.data,
-                    &cache.k,
-                    &cache.v,
-                    batch,
+                    cache,
                     self.num_heads,
-                    self.num_kv_heads,
                     q_len,
-                    total_kv_len,
-                    cache.max_seq_len,
-                    self.head_dim,
                     self.causal,
-                    attn_kv_offset,
                     &mut raw_out,
-                    None,
                 )?;
                 let out_data = maybe_quantize(raw_out, q_heads.dtype);
                 let out_shape = vec![batch, self.num_heads, q_len, self.head_dim];
@@ -2059,23 +2933,13 @@ impl MultiHeadAttention {
 
             if let Some(cache) = kv_cache {
                 cache.append(k_slice, v_slice, kv_len)?;
-                let total_kv = cache.cur_len;
-                let attn_offset = total_kv.saturating_sub(q_len);
-                flash_attention_forward_strided_into(
+                flash_attention_with_kv_cache(
                     q_slice,
-                    &cache.k,
-                    &cache.v,
-                    batch,
+                    cache,
                     self.num_heads,
-                    self.num_kv_heads,
                     q_len,
-                    total_kv,
-                    cache.max_seq_len,
-                    self.head_dim,
                     self.causal,
-                    attn_offset,
                     &mut attn_out[..q_len_elems],
-                    None,
                 )?;
             } else {
                 flash_attention_forward_strided_into(
@@ -2853,5 +3717,355 @@ mod tests {
             g_cpu.get(q_cpu.node_id.unwrap()).unwrap().len(),
             g_gpu.get(q_gpu.node_id.unwrap()).unwrap().len()
         );
+    }
+
+    #[test]
+    fn test_rope_scaling_linear_and_llama3() {
+        let base = RoPE::new(64, 32, 500_000.0).unwrap();
+        assert_eq!(base.scaling, RopeScaling::None);
+        assert!(!base.interleaved);
+
+        // Linear scaling by factor=2.0 means position 2*p matches unscaled position p.
+        let linear = RoPE::new_with_options(
+            64,
+            32,
+            500_000.0,
+            RopeScaling::Linear { factor: 2.0 },
+            false,
+        )
+        .unwrap();
+        let half = 32;
+        for d in 0..half {
+            assert!((linear.cos_table[8 * half + d] - base.cos_table[4 * half + d]).abs() < 1e-6);
+            assert!((linear.sin_table[8 * half + d] - base.sin_table[4 * half + d]).abs() < 1e-6);
+        }
+
+        // Invalid scaling parameters return Err cleanly.
+        assert!(
+            RoPE::new_with_options(64, 32, 10_000.0, RopeScaling::Linear { factor: 0.0 }, false)
+                .is_err()
+        );
+        assert!(
+            RoPE::new_with_options(
+                64,
+                32,
+                500_000.0,
+                RopeScaling::Llama3 {
+                    factor: 8.0,
+                    low_freq_factor: 4.0,
+                    high_freq_factor: 4.0,
+                    original_max_position_embeddings: 8192,
+                },
+                false,
+            )
+            .is_err()
+        );
+
+        // Llama3 wavelength scaling: verify high-freq (unchanged), low-freq (scaled by 1/factor),
+        // and smooth intermediate interpolation band.
+        let factor = 8.0f32;
+        let low_f = 1.0f32;
+        let high_f = 4.0f32;
+        let orig_ctx = 8192usize;
+        let llama3 = RoPE::new_with_options(
+            64,
+            32,
+            500_000.0,
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor: low_f,
+                high_freq_factor: high_f,
+                original_max_position_embeddings: orig_ctx,
+            },
+            false,
+        )
+        .unwrap();
+
+        let linear_8 = RoPE::new_with_options(
+            64,
+            32,
+            500_000.0,
+            RopeScaling::Linear { factor: 8.0 },
+            false,
+        )
+        .unwrap();
+
+        let pos = 17usize;
+        let low_wavelen = (orig_ctx as f64) / (low_f as f64);
+        let high_wavelen = (orig_ctx as f64) / (high_f as f64);
+        let mut saw_high = false;
+        let mut saw_mid = false;
+        let mut saw_low = false;
+
+        for d in 0..half {
+            let base_freq = 1.0f64 / (500_000.0f64).powf((2 * d) as f64 / 64.0);
+            let wavelen = (2.0 * std::f64::consts::PI) / base_freq;
+            let got_cos = llama3.cos_table[pos * half + d];
+            let got_sin = llama3.sin_table[pos * half + d];
+            if wavelen < high_wavelen {
+                saw_high = true;
+                assert!((got_cos - base.cos_table[pos * half + d]).abs() < 1e-6);
+                assert!((got_sin - base.sin_table[pos * half + d]).abs() < 1e-6);
+            } else if wavelen > low_wavelen {
+                saw_low = true;
+                assert!((got_cos - linear_8.cos_table[pos * half + d]).abs() < 1e-6);
+                assert!((got_sin - linear_8.sin_table[pos * half + d]).abs() < 1e-6);
+            } else {
+                saw_mid = true;
+                let smooth = ((orig_ctx as f64) / wavelen - (low_f as f64))
+                    / ((high_f as f64) - (low_f as f64));
+                let expected_freq =
+                    (1.0 - smooth) * (base_freq / (factor as f64)) + smooth * base_freq;
+                let angle = (pos as f64) * expected_freq;
+                assert!((got_cos - (angle.cos() as f32)).abs() < 1e-6);
+                assert!((got_sin - (angle.sin() as f32)).abs() < 1e-6);
+            }
+        }
+        assert!(saw_high && saw_mid && saw_low);
+    }
+
+    #[test]
+    fn test_rope_interleaved_forward_backward_roundtrip() {
+        let rope_interleaved =
+            RoPE::new_with_options(8, 16, 10_000.0, RopeScaling::None, true).unwrap();
+        let rope_split = RoPE::new(8, 16, 10_000.0).unwrap();
+        assert!(rope_interleaved.interleaved);
+
+        let orig: Vec<f32> = (0..2 * 2 * 3 * 8)
+            .map(|i| ((i as f32) * 0.19).sin() + 0.25)
+            .collect();
+        let mut x = orig.clone();
+        rope_interleaved.apply_inplace(&mut x, 2, 2, 3, 2).unwrap();
+
+        // Confirm adjacent pair (2*d, 2*d+1) layout differs from split-half at pos > 0.
+        let mut x_split = orig.clone();
+        rope_split.apply_inplace(&mut x_split, 2, 2, 3, 2).unwrap();
+        let max_diff = x
+            .iter()
+            .zip(x_split.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff > 0.05);
+
+        // Verify explicit 2D rotation on adjacent pairs for token at offset=2, s=1 (pos=3).
+        let tok_off = 8; // b=0, h=0, s=1
+        let c0 = rope_interleaved.cos_table[3 * 4];
+        let s0 = rope_interleaved.sin_table[3 * 4];
+        let exp0 = orig[tok_off] * c0 - orig[tok_off + 1] * s0;
+        let exp1 = orig[tok_off] * s0 + orig[tok_off + 1] * c0;
+        assert!((x[tok_off] - exp0).abs() < 1e-6);
+        assert!((x[tok_off + 1] - exp1).abs() < 1e-6);
+
+        // Forward followed by inverse/backward recovers original vector.
+        rope_interleaved
+            .apply_backward_inplace(&mut x, 2, 2, 3, 2)
+            .unwrap();
+        for (&a, &b) in x.iter().zip(orig.iter()) {
+            assert!(
+                (a - b).abs() < 1e-6,
+                "interleaved roundtrip mismatch: {a} vs {b}"
+            );
+        }
+
+        // Autograd finite-difference gradient check for interleaved RoPE.
+        AutogradTape::clear();
+        let xt = Tensor::parameter(orig, vec![2, 2, 3, 8], DType::F32, DeviceType::Cpu).unwrap();
+        let w = Tensor::new(
+            (0..2 * 2 * 3 * 8)
+                .map(|i| ((i as f32) * 0.31).cos())
+                .collect(),
+            vec![2, 2, 3, 8],
+            DType::F32,
+            DeviceType::Cpu,
+            false,
+        )
+        .unwrap();
+        let yt = rope_interleaved.forward(&xt, 2).unwrap();
+        let grads = yt.mul(&w).unwrap().sum(None).unwrap().backward().unwrap();
+        let dx = grads.get(xt.node_id.unwrap()).unwrap();
+        let direct_dx = rope_interleaved
+            .apply_backward(&w.data, 2, 2, 3, 2)
+            .unwrap();
+        for (&a, &b) in dx.iter().zip(direct_dx.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_kv_cache_f16_q8_byte_len_and_slice_kv() {
+        let mut rng = FastRng::new(2026);
+        for &head_dim in &[64usize, 48usize] {
+            let batch = 2;
+            let num_kv_heads = 2;
+            let max_seq_len = 32;
+            let mut c_f32 = KVCache::new_with_dtype(
+                batch,
+                num_kv_heads,
+                max_seq_len,
+                head_dim,
+                KVCacheDType::F32,
+            )
+            .unwrap();
+            let mut c_f16 = KVCache::new_with_dtype(
+                batch,
+                num_kv_heads,
+                max_seq_len,
+                head_dim,
+                KVCacheDType::F16,
+            )
+            .unwrap();
+            let mut c_q8 = KVCache::new_with_dtype(
+                batch,
+                num_kv_heads,
+                max_seq_len,
+                head_dim,
+                KVCacheDType::Q8_0,
+            )
+            .unwrap();
+
+            assert!(c_f16.k.is_empty() && c_f16.v.is_empty());
+            assert!(c_q8.k.is_empty() && c_q8.v.is_empty());
+            assert_eq!(c_f16.byte_len(), c_f32.byte_len() / 2);
+            assert!(c_q8.byte_len() < c_f16.byte_len());
+            let expected_group = if head_dim % 32 == 0 { 32 } else { head_dim };
+            assert_eq!(c_q8.q8_group_size, expected_group);
+
+            for chunk_len in [3usize, 1usize, 4usize] {
+                let elems = batch * num_kv_heads * chunk_len * head_dim;
+                let k_new: Vec<f32> = (0..elems).map(|_| rng.uniform_f32(-1.5, 1.5)).collect();
+                let v_new: Vec<f32> = (0..elems).map(|_| rng.uniform_f32(-1.5, 1.5)).collect();
+                c_f32.append(&k_new, &v_new, chunk_len).unwrap();
+                c_f16.append(&k_new, &v_new, chunk_len).unwrap();
+                c_q8.append(&k_new, &v_new, chunk_len).unwrap();
+            }
+
+            let (k_ref, v_ref) = c_f32.slice_kv();
+            let (k_16, v_16) = c_f16.slice_kv();
+            let (k_8, v_8) = c_q8.slice_kv();
+
+            let f16_err = k_ref
+                .iter()
+                .zip(k_16.iter())
+                .chain(v_ref.iter().zip(v_16.iter()))
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(f16_err < 2e-3, "F16 slice_kv err={f16_err}");
+
+            let q8_err = k_ref
+                .iter()
+                .zip(k_8.iter())
+                .chain(v_ref.iter().zip(v_8.iter()))
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(q8_err < 2e-2, "Q8_0 slice_kv err={q8_err}");
+
+            c_f16.reset();
+            c_q8.reset();
+            assert_eq!(c_f16.cur_len, 0);
+            assert_eq!(c_q8.cur_len, 0);
+            assert_eq!(c_f16.slice_kv(), (Vec::new(), Vec::new()));
+            assert_eq!(c_q8.slice_kv(), (Vec::new(), Vec::new()));
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_with_kv_cache_parity() {
+        let mut rng = FastRng::new(9001);
+        for &(batch, num_heads, num_kv_heads, prefill_len, q_len, head_dim, causal) in &[
+            // Single-token decode path (q_len == 1) with GQA & non-32-divisible head_dim
+            (2, 4, 2, 16, 1, 64, true),
+            (1, 4, 2, 11, 1, 48, true),
+            // Multi-token prefill/chunked path (including > FLASH_BR=48)
+            (2, 4, 2, 12, 6, 64, true),
+            (1, 4, 2, 0, 52, 64, true),
+            (1, 2, 1, 8, 5, 48, false),
+        ] {
+            let max_seq_len = prefill_len + q_len + 8;
+            let mut c_f32 = KVCache::new_with_dtype(
+                batch,
+                num_kv_heads,
+                max_seq_len,
+                head_dim,
+                KVCacheDType::F32,
+            )
+            .unwrap();
+            let mut c_f16 = KVCache::new_with_dtype(
+                batch,
+                num_kv_heads,
+                max_seq_len,
+                head_dim,
+                KVCacheDType::F16,
+            )
+            .unwrap();
+            let mut c_q8 = KVCache::new_with_dtype(
+                batch,
+                num_kv_heads,
+                max_seq_len,
+                head_dim,
+                KVCacheDType::Q8_0,
+            )
+            .unwrap();
+
+            let total_kv = prefill_len + q_len;
+            let kv_elems = batch * num_kv_heads * total_kv * head_dim;
+            let k_all: Vec<f32> = (0..kv_elems).map(|_| rng.uniform_f32(-0.8, 0.8)).collect();
+            let v_all: Vec<f32> = (0..kv_elems).map(|_| rng.uniform_f32(-0.8, 0.8)).collect();
+
+            c_f32.append(&k_all, &v_all, total_kv).unwrap();
+            c_f16.append(&k_all, &v_all, total_kv).unwrap();
+            c_q8.append(&k_all, &v_all, total_kv).unwrap();
+
+            let q_elems = batch * num_heads * q_len * head_dim;
+            let q: Vec<f32> = (0..q_elems).map(|_| rng.uniform_f32(-0.8, 0.8)).collect();
+
+            let mut ref_out = vec![0.0f32; q_elems];
+            flash_attention_forward_strided_into(
+                &q,
+                &c_f32.k,
+                &c_f32.v,
+                batch,
+                num_heads,
+                num_kv_heads,
+                q_len,
+                c_f32.cur_len,
+                c_f32.max_seq_len,
+                head_dim,
+                causal,
+                c_f32.cur_len.saturating_sub(q_len),
+                &mut ref_out,
+                None,
+            )
+            .unwrap();
+
+            let mut out_f32 = vec![0.0f32; q_elems];
+            let mut out_f16 = vec![0.0f32; q_elems];
+            let mut out_q8 = vec![0.0f32; q_elems];
+            flash_attention_with_kv_cache(&q, &c_f32, num_heads, q_len, causal, &mut out_f32)
+                .unwrap();
+            flash_attention_with_kv_cache(&q, &c_f16, num_heads, q_len, causal, &mut out_f16)
+                .unwrap();
+            flash_attention_with_kv_cache(&q, &c_q8, num_heads, q_len, causal, &mut out_q8)
+                .unwrap();
+
+            let err_f32 = ref_out
+                .iter()
+                .zip(out_f32.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let err_f16 = ref_out
+                .iter()
+                .zip(out_f16.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let err_q8 = ref_out
+                .iter()
+                .zip(out_q8.iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+
+            assert!(err_f32 < 1e-6, "F32 cache attention mismatch: {err_f32}");
+            assert!(err_f16 < 5e-3, "F16 cache attention mismatch: {err_f16}");
+            assert!(err_q8 < 2e-2, "Q8_0 cache attention mismatch: {err_q8}");
+        }
     }
 }

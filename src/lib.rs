@@ -163,6 +163,7 @@ pub const TAG_SELECT_PERCENTILE: u8 = feature_selection::TAG_SELECT_PERCENTILE;
 pub const TAG_NN_SEQUENTIAL: u8 = nn::sequential::TAG_NN_SEQUENTIAL;
 pub const TAG_NN_TRANSFORMER_LM: u8 = nn::transformer::TAG_NN_TRANSFORMER_LM;
 pub const TAG_NN_STATE_DICT: u8 = nn::lora::TAG_NN_STATE_DICT;
+pub const TAG_NN_CAUSAL_LM_COMPACT: u8 = nn::transformer::TAG_NN_CAUSAL_LM_COMPACT;
 pub const TAG_RL_EPSILON_GREEDY: u8 = rl::TAG_RL_EPSILON_GREEDY;
 pub const TAG_RL_UCB1: u8 = rl::TAG_RL_UCB1;
 pub const TAG_RL_THOMPSON_SAMPLING: u8 = rl::TAG_RL_THOMPSON_SAMPLING;

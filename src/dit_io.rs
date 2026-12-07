@@ -379,6 +379,273 @@ pub fn check_magic_and_tag(reader: &mut ByteReader<'_>, expected_tag: u8) -> Och
     Ok(())
 }
 
+const STREAM_BUF_BYTES: usize = 1024 * 1024;
+const STREAM_CHUNK_ALLOC_CAP: usize = 16 * 1024 * 1024;
+
+fn map_write_err(err: std::io::Error) -> OchreError {
+    OchreError::General(format!("Failed to write .dit stream: {err} (´；ω；`)"))
+}
+
+fn map_read_err(err: std::io::Error) -> OchreError {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        OchreError::CorruptedDitFile
+    } else {
+        OchreError::General(format!("Failed to read .dit stream: {err} (´；ω；`)"))
+    }
+}
+
+/// Buffered streaming writer for `DIT\x01` model persistence without full-model memory copies (*≧ω≦*).
+pub struct StreamWriter<W: std::io::Write> {
+    writer: std::io::BufWriter<W>,
+}
+
+impl StreamWriter<std::fs::File> {
+    /// Creates a `.dit` file at `path` wrapped in a 1 MiB `BufWriter`.
+    pub fn from_file_create(path: &str) -> OchreResult<StreamWriter<std::fs::File>> {
+        validate_dit_path(path)?;
+        let file = std::fs::File::create(path).map_err(|err| {
+            OchreError::General(format!(
+                "Failed to create .dit file '{path}': {err} (´；ω；`)"
+            ))
+        })?;
+        Ok(Self::new(file))
+    }
+}
+
+impl<W: std::io::Write> StreamWriter<W> {
+    /// Wraps any `std::io::Write` sink in a 1 MiB `BufWriter`.
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer: std::io::BufWriter::with_capacity(STREAM_BUF_BYTES, writer),
+        }
+    }
+
+    /// Writes the 4-byte `DIT\x01` magic header followed by the model type `tag`.
+    pub fn write_header(&mut self, tag: u8) -> OchreResult<()> {
+        use std::io::Write;
+        self.writer.write_all(DIT_MAGIC).map_err(map_write_err)?;
+        self.write_u8(tag)
+    }
+
+    /// Writes a single `u8`.
+    pub fn write_u8(&mut self, v: u8) -> OchreResult<()> {
+        use std::io::Write;
+        self.writer.write_all(&[v]).map_err(map_write_err)
+    }
+
+    /// Writes a little-endian `u16`.
+    pub fn write_u16(&mut self, v: u16) -> OchreResult<()> {
+        use std::io::Write;
+        self.writer
+            .write_all(&v.to_le_bytes())
+            .map_err(map_write_err)
+    }
+
+    /// Writes a boolean encoded as `0u8` or `1u8`.
+    pub fn write_bool(&mut self, v: bool) -> OchreResult<()> {
+        self.write_u8(u8::from(v))
+    }
+
+    /// Writes a `usize` as a little-endian `u64` for cross-platform parity.
+    pub fn write_usize(&mut self, v: usize) -> OchreResult<()> {
+        use std::io::Write;
+        self.writer
+            .write_all(&(v as u64).to_le_bytes())
+            .map_err(map_write_err)
+    }
+
+    /// Writes a little-endian `f32`.
+    pub fn write_f32(&mut self, v: f32) -> OchreResult<()> {
+        use std::io::Write;
+        self.writer
+            .write_all(&v.to_le_bytes())
+            .map_err(map_write_err)
+    }
+
+    /// Writes a length-prefixed byte slice.
+    pub fn write_bytes(&mut self, bytes: &[u8]) -> OchreResult<()> {
+        self.write_usize(bytes.len())?;
+        self.write_raw_bytes(bytes)
+    }
+
+    /// Writes a length-prefixed UTF-8 string.
+    pub fn write_str(&mut self, s: &str) -> OchreResult<()> {
+        self.write_bytes(s.as_bytes())
+    }
+
+    /// Writes a length-prefixed `&[f32]` slice in little-endian order.
+    pub fn write_f32_slice(&mut self, v: &[f32]) -> OchreResult<()> {
+        use std::io::Write;
+        self.write_usize(v.len())?;
+        let mut chunk = [0u8; 4096];
+        for floats in v.chunks(1024) {
+            let mut byte_len = 0;
+            for &x in floats {
+                chunk[byte_len..byte_len + 4].copy_from_slice(&x.to_le_bytes());
+                byte_len += 4;
+            }
+            self.writer
+                .write_all(&chunk[..byte_len])
+                .map_err(map_write_err)?;
+        }
+        Ok(())
+    }
+
+    /// Writes raw bytes directly without a length prefix.
+    pub fn write_raw_bytes(&mut self, bytes: &[u8]) -> OchreResult<()> {
+        use std::io::Write;
+        self.writer.write_all(bytes).map_err(map_write_err)
+    }
+
+    /// Flushes all buffered bytes to the underlying writer.
+    pub fn flush(&mut self) -> OchreResult<()> {
+        use std::io::Write;
+        self.writer.flush().map_err(map_write_err)
+    }
+
+    /// Flushes and returns the underlying writer.
+    pub fn into_inner(self) -> OchreResult<W> {
+        self.writer
+            .into_inner()
+            .map_err(|err| map_write_err(err.into_error()))
+    }
+}
+
+/// Buffered streaming reader for `DIT\x01` model persistence (*≧ω≦*).
+pub struct StreamReader<R: std::io::Read> {
+    reader: std::io::BufReader<R>,
+}
+
+impl StreamReader<std::fs::File> {
+    /// Opens an existing `.dit` file at `path` wrapped in a 1 MiB `BufReader`.
+    pub fn from_file_open(path: &str) -> OchreResult<StreamReader<std::fs::File>> {
+        validate_dit_path(path)?;
+        let file = std::fs::File::open(path).map_err(|err| {
+            OchreError::General(format!(
+                "Failed to open .dit file '{path}': {err} (´；ω；`)"
+            ))
+        })?;
+        Ok(Self::new(file))
+    }
+}
+
+impl<R: std::io::Read> StreamReader<R> {
+    /// Wraps any `std::io::Read` source in a 1 MiB `BufReader`.
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader: std::io::BufReader::with_capacity(STREAM_BUF_BYTES, reader),
+        }
+    }
+
+    /// Reads and validates the `DIT\x01` magic header, returning the model type `tag`.
+    pub fn read_magic_and_tag(&mut self) -> OchreResult<u8> {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        self.reader
+            .read_exact(&mut magic)
+            .map_err(|_| OchreError::InvalidDitHeader)?;
+        if &magic != DIT_MAGIC {
+            return Err(OchreError::InvalidDitHeader);
+        }
+        self.read_u8()
+    }
+
+    /// Validates the `DIT\x01` magic header and checks that the tag matches `expected`.
+    pub fn check_magic_and_tag(&mut self, expected: u8) -> OchreResult<()> {
+        let actual = self.read_magic_and_tag()?;
+        if actual != expected {
+            return Err(OchreError::DitTagMismatch { expected, actual });
+        }
+        Ok(())
+    }
+
+    /// Reads a single `u8`.
+    pub fn read_u8(&mut self) -> OchreResult<u8> {
+        use std::io::Read;
+        let mut b = [0u8; 1];
+        self.reader.read_exact(&mut b).map_err(map_read_err)?;
+        Ok(b[0])
+    }
+
+    /// Reads a little-endian `u16`.
+    pub fn read_u16(&mut self) -> OchreResult<u16> {
+        use std::io::Read;
+        let mut b = [0u8; 2];
+        self.reader.read_exact(&mut b).map_err(map_read_err)?;
+        Ok(u16::from_le_bytes(b))
+    }
+
+    /// Reads a boolean encoded as `u8 != 0`.
+    pub fn read_bool(&mut self) -> OchreResult<bool> {
+        Ok(self.read_u8()? != 0)
+    }
+
+    /// Reads a little-endian `u64` and converts it to `usize`.
+    pub fn read_usize(&mut self) -> OchreResult<usize> {
+        use std::io::Read;
+        let mut b = [0u8; 8];
+        self.reader.read_exact(&mut b).map_err(map_read_err)?;
+        let val = u64::from_le_bytes(b);
+        usize::try_from(val).map_err(|_| OchreError::CorruptedDitFile)
+    }
+
+    /// Reads a little-endian `f32`.
+    pub fn read_f32(&mut self) -> OchreResult<f32> {
+        use std::io::Read;
+        let mut b = [0u8; 4];
+        self.reader.read_exact(&mut b).map_err(map_read_err)?;
+        Ok(f32::from_le_bytes(b))
+    }
+
+    /// Reads a length-prefixed byte vector.
+    pub fn read_bytes(&mut self) -> OchreResult<Vec<u8>> {
+        let len = self.read_usize()?;
+        self.read_exact_vec(len)
+    }
+
+    /// Reads a length-prefixed UTF-8 string.
+    pub fn read_str(&mut self) -> OchreResult<String> {
+        let bytes = self.read_bytes()?;
+        String::from_utf8(bytes).map_err(|_| OchreError::InvalidUtf8InDit)
+    }
+
+    /// Reads a length-prefixed `Vec<f32>`.
+    pub fn read_f32_vec(&mut self) -> OchreResult<Vec<f32>> {
+        let len = self.read_usize()?;
+        let byte_len = len.checked_mul(4).ok_or(OchreError::CorruptedDitFile)?;
+        let bytes = self.read_exact_vec(byte_len)?;
+        let (chunks, _) = bytes.as_chunks::<4>();
+        let mut vec = Vec::with_capacity(len);
+        for &chunk in chunks {
+            vec.push(f32::from_le_bytes(chunk));
+        }
+        Ok(vec)
+    }
+
+    /// Reads exactly `len` raw bytes into a `Vec<u8>`.
+    pub fn read_exact_vec(&mut self, len: usize) -> OchreResult<Vec<u8>> {
+        use std::io::Read;
+        if len <= STREAM_CHUNK_ALLOC_CAP {
+            let mut buf = vec![0u8; len];
+            self.reader.read_exact(&mut buf).map_err(map_read_err)?;
+            return Ok(buf);
+        }
+        // Guard against OOM on corrupted huge length headers by streaming in bounded chunks.
+        let mut buf = Vec::with_capacity(STREAM_BUF_BYTES);
+        let mut remaining = len;
+        let mut scratch = vec![0u8; STREAM_BUF_BYTES];
+        while remaining > 0 {
+            let to_read = remaining.min(scratch.len());
+            self.reader
+                .read_exact(&mut scratch[..to_read])
+                .map_err(map_read_err)?;
+            buf.extend_from_slice(&scratch[..to_read]);
+            remaining -= to_read;
+        }
+        Ok(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +662,106 @@ mod tests {
         assert!((r.read_f32().unwrap() + 3.25).abs() < 1e-6);
         assert_eq!(r.read_f32_vec().unwrap(), vec![0.0, 1.5, -2.75, 42.125]);
         assert_eq!(r.read_u16_vec().unwrap(), vec![0x3c00, 0x3f80, 0xffff]);
+    }
+
+    #[test]
+    fn test_stream_writer_reader_roundtrip_memory_and_cross_compat() {
+        let mut writer = StreamWriter::new(Vec::new());
+        writer.write_header(103).unwrap();
+        writer.write_u8(7).unwrap();
+        writer.write_u16(0xABCD).unwrap();
+        writer.write_bool(true).unwrap();
+        writer.write_bool(false).unwrap();
+        writer.write_usize(123_456).unwrap();
+        writer.write_f32(-9.125).unwrap();
+        writer.write_bytes(&[1, 2, 3, 4, 5]).unwrap();
+        writer.write_str("ochreml-quant-stream").unwrap();
+        let floats: Vec<f32> = (0..1500).map(|i| (i as f32) * 0.25 - 100.0).collect();
+        writer.write_f32_slice(&floats).unwrap();
+        writer.write_raw_bytes(&[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+        writer.flush().unwrap();
+        let buf = writer.into_inner().unwrap();
+
+        // Read back with StreamReader
+        let mut reader = StreamReader::new(buf.as_slice());
+        assert_eq!(reader.read_magic_and_tag().unwrap(), 103);
+        assert_eq!(reader.read_u8().unwrap(), 7);
+        assert_eq!(reader.read_u16().unwrap(), 0xABCD);
+        assert!(reader.read_bool().unwrap());
+        assert!(!reader.read_bool().unwrap());
+        assert_eq!(reader.read_usize().unwrap(), 123_456);
+        assert!((reader.read_f32().unwrap() + 9.125).abs() < 1e-6);
+        assert_eq!(reader.read_bytes().unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(reader.read_str().unwrap(), "ochreml-quant-stream");
+        assert_eq!(reader.read_f32_vec().unwrap(), floats);
+        assert_eq!(
+            reader.read_exact_vec(4).unwrap(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF]
+        );
+
+        // Cross-compat: ByteReader reading StreamWriter output
+        let mut br = ByteReader::new(&buf);
+        check_magic_and_tag(&mut br, 103).unwrap();
+        assert_eq!(br.read_u8().unwrap(), 7);
+        assert_eq!(br.read_u16().unwrap(), 0xABCD);
+        assert!(br.read_bool().unwrap());
+        assert!(!br.read_bool().unwrap());
+        assert_eq!(br.read_usize().unwrap(), 123_456);
+        assert!((br.read_f32().unwrap() + 9.125).abs() < 1e-6);
+        assert_eq!(br.read_bytes().unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(br.read_str().unwrap(), "ochreml-quant-stream");
+        assert_eq!(br.read_f32_vec().unwrap(), floats);
+        assert_eq!(br.read_exact(4).unwrap(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+
+    #[test]
+    fn test_stream_writer_reader_file_roundtrip_and_errors() {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "ochreml_stream_test_{}_{}.dit",
+            std::process::id(),
+            0x5A5Au32
+        ));
+        let path_str = path.to_string_lossy().to_string();
+
+        {
+            let mut w = StreamWriter::from_file_create(&path_str).unwrap();
+            w.write_header(103).unwrap();
+            w.write_str("file-payload").unwrap();
+            w.write_f32_slice(&[1.0, -2.0, 3.5]).unwrap();
+            w.flush().unwrap();
+        }
+
+        {
+            let mut r = StreamReader::from_file_open(&path_str).unwrap();
+            r.check_magic_and_tag(103).unwrap();
+            assert_eq!(r.read_str().unwrap(), "file-payload");
+            assert_eq!(r.read_f32_vec().unwrap(), vec![1.0, -2.0, 3.5]);
+            assert!(matches!(r.read_u8(), Err(OchreError::CorruptedDitFile)));
+        }
+
+        // Tag mismatch and invalid header checks
+        let file_bytes = std::fs::read(&path_str).unwrap();
+        let mut bad_tag_reader = StreamReader::new(file_bytes.as_slice());
+        assert!(matches!(
+            bad_tag_reader.check_magic_and_tag(99),
+            Err(OchreError::DitTagMismatch {
+                expected: 99,
+                actual: 103
+            })
+        ));
+        let mut bad_magic = StreamReader::new(b"BAD\x01\x01".as_slice());
+        assert!(matches!(
+            bad_magic.read_magic_and_tag(),
+            Err(OchreError::InvalidDitHeader)
+        ));
+
+        // Non-.dit extension rejected
+        assert!(matches!(
+            StreamWriter::from_file_create("/tmp/not_a_model.bin"),
+            Err(OchreError::InvalidModelExtension(_))
+        ));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

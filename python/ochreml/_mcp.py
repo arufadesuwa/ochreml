@@ -138,6 +138,42 @@ _TOOLS_SCHEMA: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "ochreml_llm_generate",
+        "description": "Generate text from a .dit, .gguf, or local SafeTensors CausalLM directory contained within --root.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "description": "Path to .dit/.gguf file or SafeTensors directory inside --root"},
+                "prompt": {"type": "string", "description": "User prompt text (required if messages is omitted)"},
+                "messages": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "role": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                        "required": ["role", "content"],
+                    },
+                    "description": "Optional list of chat messages",
+                },
+                "tokenizer_path": {"type": "string", "description": "Optional path to tokenizer.json inside --root"},
+                "system": {"type": "string", "description": "Optional system prompt"},
+                "device": {"type": "string", "default": "auto"},
+                "dtype": {"type": "string", "default": "bf16"},
+                "quant": {"type": "string", "description": "Optional weight quantization (f16, bf16, q8_0, q4_0, q4_k, q6_k)"},
+                "kv_dtype": {"type": "string", "enum": ["f32", "f16", "q8_0"], "default": "f16"},
+                "max_seq_len": {"type": "integer"},
+                "max_tokens": {"type": "integer", "default": 64},
+                "temperature": {"type": "number", "default": 0.7},
+                "top_k": {"type": "integer", "default": 40},
+                "top_p": {"type": "number", "default": 0.9},
+                "seed": {"type": "integer", "default": 42},
+            },
+            "required": ["model"],
+        },
+    },
 ]
 
 _RESOURCES_LIST: List[Dict[str, Any]] = [
@@ -281,6 +317,31 @@ class OchreMCPServer:
 
         if name == "ochreml_bench":
             return _ops.op_bench(device=args.get("device", "auto"))
+
+        if name == "ochreml_llm_generate":
+            model_path = self._resolve_contained(args["model"])
+            tok_path = (
+                self._resolve_contained(args["tokenizer_path"])
+                if args.get("tokenizer_path") is not None
+                else None
+            )
+            return _ops.op_llm_generate(
+                model_ref=model_path,
+                prompt=args.get("prompt"),
+                messages=args.get("messages"),
+                tokenizer_path=tok_path,
+                device=args.get("device", "auto"),
+                dtype=args.get("dtype", "bf16"),
+                quant=args.get("quant"),
+                max_seq_len=args.get("max_seq_len"),
+                max_tokens=int(args.get("max_tokens", 64)),
+                temperature=float(args.get("temperature", 0.7)),
+                top_k=int(args.get("top_k", 40)),
+                top_p=float(args.get("top_p", 0.9)),
+                kv_dtype=args.get("kv_dtype", "f16"),
+                seed=int(args.get("seed", 42)),
+                system=args.get("system"),
+            )
 
         raise ValueError(f"Unknown MCP tool '{name}' ( >_< )")
 

@@ -1,0 +1,191 @@
+---
+title: BpeTokenizer, Quantization & KVCache
+description: Zero-dependency Rust BpeTokenizer, StreamDecoder, fused SIMD/CUDA dequant-GEMV (Q4_0, Q4_K, Q6_K, Q8_0), quantized KVCache, and TAG 103 streaming .dit persistence.
+---
+
+`ochreml.nn` provides a native Rust **`BpeTokenizer`**, UTF-8-safe **`StreamDecoder`**, fused SIMD/CUDA dequant-GEMV weight kernels, quantized **`KVCache`** (`"f32"`, `"f16"`, `"q8_0"`), and **`TAG 103`** compact streaming `.dit` persistence — with zero external `transformers`, `tokenizers`, or `sentencepiece` dependencies `(＾▽＾)`.
+
+---
+
+## `BpeTokenizer` & `StreamDecoder`
+
+`nn.BpeTokenizer` parses Hugging Face `tokenizer.json` files and embedded GGUF vocabulary/merges metadata directly in Rust, supporting chat template formatting and incremental token-by-token streaming decode.
+
+### Import & Signatures
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+# Load from Hugging Face tokenizer.json file or raw JSON string
+tok = nn.BpeTokenizer.from_file("path/to/tokenizer.json")
+tok = nn.BpeTokenizer.from_json(json_str)
+
+# Or extract directly from a GGUF file's embedded metadata
+tok = nn.BpeTokenizer.from_gguf("model-q4_k_m.gguf")
+
+# Encode & decode
+ids = tok.encode("Hello, OchreML!", add_special_tokens=True)
+text = tok.decode(ids, skip_special_tokens=True)
+
+# Format chat turns using the model's chat template
+prompt = tok.apply_chat_template(
+    [
+        {"role": "system", "content": "You are a concise assistant."},
+        {"role": "user", "content": "Explain RMSNorm in one sentence."},
+    ],
+    add_generation_prompt=True,
+)
+
+# Incremental UTF-8-safe streaming decoder
+decoder = nn.StreamDecoder(tok, skip_special_tokens=True)
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use _ochreml::nn::attention::{KVCache, KVCacheDType};
+use _ochreml::device::DeviceType;
+
+// Quantized KV-Cache constructor in Rust (`src/nn/attention.rs`)
+let cache = KVCache::new_with_dtype(
+    1,                  // batch
+    4,                  // num_kv_heads
+    2048,               // max_seq_len
+    64,                 // head_dim
+    KVCacheDType::F16,  // F32 | F16 | Q8_0
+)?;
+println!("Allocated KV bytes: {}", cache.byte_len());
+```
+</RustOnly>
+
+### `BpeTokenizer` & `StreamDecoder` API
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `BpeTokenizer.from_file` | `(path: str) -> BpeTokenizer` | Loads a Hugging Face `tokenizer.json` file in Rust. |
+| `BpeTokenizer.from_json` | `(json_str: str) -> BpeTokenizer` | Parses a raw `tokenizer.json` string in memory. |
+| `BpeTokenizer.from_gguf` | `(path: str) -> BpeTokenizer` | Extracts embedded tokenizer vocabulary, merges, and chat template from a GGUF v2/v3 file. |
+| `encode` | `(text: str, add_special_tokens: bool = True) -> list[int]` | Encodes UTF-8 text into integer token IDs. |
+| `decode` | `(ids: Sequence[int], skip_special_tokens: bool = True) -> str` | Decodes token IDs back into a Python `str`. |
+| `apply_chat_template` | `(messages: list[dict], add_generation_prompt: bool = True) -> str` | Renders multi-turn `{"role", "content"}` messages into a formatted prompt string. |
+| `StreamDecoder` | `(tokenizer: BpeTokenizer, skip_special_tokens: bool = True)` | Buffers incomplete multi-byte UTF-8 sequences across token boundaries during `generate_stream()` (also via `tok.stream_decoder()`). |
+
+---
+
+## Streaming Generation with `generate_stream()`
+
+Pair `CausalLM.generate_stream(...)` with `StreamDecoder` to emit text chunks token-by-token as soon as valid UTF-8 codepoints complete `(*≧ω≦*)`:
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+lm = nn.CausalLM.from_gguf("smollm2-360m-q4_k_m.gguf", device="auto", kv_dtype="f16")
+tok = nn.BpeTokenizer.from_gguf("smollm2-360m-q4_k_m.gguf")
+
+prompt = tok.apply_chat_template(
+    [{"role": "user", "content": "Write a haiku about Rust."}],
+    add_generation_prompt=True,
+)
+prompt_ids = tok.encode(prompt, add_special_tokens=False)
+
+decoder = nn.StreamDecoder(tok, skip_special_tokens=True)
+for token_id in lm.generate_stream(
+    prompt_ids,
+    max_new_tokens=128,
+    temperature=0.7,
+    top_k=40,
+    top_p=0.9,
+):
+    chunk = decoder.push(token_id)
+    if chunk:
+        print(chunk, end="", flush=True)
+
+tail = decoder.flush()
+if tail:
+    print(tail, end="", flush=True)
+print()
+```
+</PythonOnly>
+
+---
+
+## Weight Quantization & Fused Dequant-GEMV
+
+OchreML executes quantized weights directly in memory using **fused SIMD (CPU) and CUDA dequant-GEMV kernels** — avoiding full-matrix `float32` inflation during autoregressive decoding.
+
+### Supported Weight Formats
+
+| Format | Source | Storage / Compute Behavior |
+| :--- | :--- | :--- |
+| `F32` | `.safetensors`, `.gguf`, `.dit` | Uncompressed 32-bit floating point (`4 bytes/param`). |
+| `BF16` | `.safetensors`, `.gguf`, `.dit` | Brain Floating Point 16-bit (`2 bytes/param`), default for `CausalLM.from_pretrained(..., dtype="bf16")`. |
+| `F16` | `.safetensors`, `.gguf`, `.dit` | IEEE 754 half-precision (`2 bytes/param`). |
+| `Q8_0` | `.gguf`, `from_pretrained(..., quant="q8_0")`, `.dit` | 8-bit block quantization (`32`-element blocks with `f16` scale). |
+| `Q4_0` | `.gguf`, `from_pretrained(..., quant="q4_0")`, `.dit` | 4-bit symmetric block quantization (`32`-element blocks). |
+| `Q4_K` | `.gguf` | K-quant 4-bit super-blocks (`256`-element super-blocks, e.g. `Q4_K_M`, `Q4_K_S`). |
+| `Q6_K` | `.gguf` | K-quant 6-bit super-blocks (`256`-element super-blocks). |
+
+<Callout type="info">
+For GGUF models whose tensor inner dimensions are not multiples of `256` (non-256-aligned tensors in K-quantized checkpoints), OchreML automatically activates an alignment auto-fallback path so every layer decodes accurately without crashing.
+</Callout>
+
+---
+
+## Quantized `KVCache` (`"f32"` / `"f16"` / `"q8_0"`)
+
+Long-context generation can quickly become memory-bound on KV-cache buffers. `nn.KVCache` supports three storage precisions, selectable via `KVCache(..., dtype=...)` or `kv_dtype` in `CausalLM.from_pretrained` / `CausalLM.from_gguf`:
+
+| `kv_dtype` | Bytes per Element | Relative KV Memory | Notes |
+| :--- | :--- | :--- | :--- |
+| `"f32"` | `4 bytes` | `1.0x` | Full `float32` precision; default for `KVCache(...)` and training. |
+| `"f16"` | `2 bytes` | `0.5x` | Default for `from_pretrained()` and `from_gguf()`; halves KV RAM/VRAM with negligible perplexity impact. |
+| `"q8_0"` | `~1.06 bytes` | `~0.26x` | Group-quantized 8-bit keys and values; tiles dequantize on the fly during attention without full-history `f32` inflation. |
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+# Allocate a quantized Q8_0 KV-cache directly
+cache = nn.KVCache(
+    batch=1,
+    num_kv_heads=4,
+    max_seq_len=2048,
+    head_dim=64,
+    dtype="q8_0",
+)
+print("Max context length:", cache.max_seq_len)
+print("Current cached tokens:", cache.cur_len())
+print("Allocated KV bytes:", cache.byte_len())
+cache.reset()
+```
+</PythonOnly>
+
+---
+
+## Compact Streaming `.dit` Persistence (`TAG 103`)
+
+While small from-scratch `CausalLM` checkpoints use `.dit` **Tag 101** (`TAG_NN_TRANSFORMER_LM`), pretrained and quantized Hugging Face / GGUF models can be saved in **`.dit` Tag 103** — a compact streaming binary format designed for fast cold-start loading `(o´∀｀o)`:
+
+- Streams weights directly to disk without building a duplicate full-model byte buffer in host RAM.
+- Preserves weight dtypes and quantization blocks (`BF16`, `F16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`), architectural flags (QKV bias, QK-Norm, custom `head_dim`, RoPE scaling, `tie_word_embeddings`), and embedded tokenizer state.
+- Export automatically during conversion with `save_dit="model.dit"`, or save any loaded `CausalLM` with `lm.save("model.dit")`.
+
+<PythonOnly>
+```python
+import ochreml.nn as nn
+
+# Convert a Hugging Face safetensors model once and persist as compact TAG 103 .dit
+lm = nn.CausalLM.from_pretrained(
+    "HuggingFaceTB/SmolLM2-135M-Instruct",
+    dtype="bf16",
+    quant="q8_0",
+    kv_dtype="f16",
+    save_dit="smollm2-q8.dit",
+)
+
+# Instant subsequent loads directly from the single .dit file
+fast_lm = nn.CausalLM.load("smollm2-q8.dit", device="auto")
+```
+</PythonOnly>
