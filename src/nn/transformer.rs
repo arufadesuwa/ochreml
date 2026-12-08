@@ -2634,10 +2634,35 @@ impl CausalLM {
         kv_dtype: Option<KVCacheDType>,
         seed: u64,
     ) -> OchreResult<DecodeSession> {
-        self.validate_generate_args(prompt_ids, max_new_tokens, temperature, top_p)?;
+        let total_len =
+            self.validate_generate_args(prompt_ids, max_new_tokens, temperature, top_p)?;
         let effective_kv = kv_dtype.unwrap_or(self.config.kv_dtype);
-        let caches = self.new_kv_caches_with_dtype(1, effective_kv)?;
-        let scratch = DecodeScratch::new(&self.config, prompt_ids.len());
+
+        #[cfg(feature = "cuda-dynamic")]
+        let cuda_compact = self.try_init_cuda_compact_decode(total_len);
+
+        #[cfg(feature = "cuda-dynamic")]
+        let use_cuda_compact = cuda_compact.is_some();
+        #[cfg(not(feature = "cuda-dynamic"))]
+        let use_cuda_compact = false;
+
+        let (caches, scratch) = if use_cuda_compact {
+            (Vec::new(), DecodeScratch::None)
+        } else {
+            let head_dim = self.config.effective_head_dim();
+            let kv_cap = total_len.max(1);
+            let mut vc = Vec::with_capacity(self.config.num_layers);
+            for _ in 0..self.config.num_layers {
+                vc.push(KVCache::new_with_dtype(
+                    1,
+                    self.config.num_kv_heads,
+                    kv_cap,
+                    head_dim,
+                    effective_kv,
+                )?);
+            }
+            (vc, DecodeScratch::new(&self.config, prompt_ids.len()))
+        };
         let sample_buf = if temperature > 1e-6 {
             Vec::with_capacity(self.config.vocab_size)
         } else {
@@ -2647,6 +2672,8 @@ impl CausalLM {
             model: self.clone(),
             caches,
             scratch,
+            #[cfg(feature = "cuda-dynamic")]
+            cuda_compact,
             prompt_ids: prompt_ids.to_vec(),
             stop_token_ids: stop_token_ids.to_vec(),
             max_new_tokens,
@@ -5873,24 +5900,37 @@ fn compact_forward_sequence(
             &mut scratch.norm_buf[..seq_len * d_model],
         );
 
-        block.q_proj.matmul_nt_f32(
-            &scratch.norm_buf[..seq_len * d_model],
-            seq_len,
-            &mut scratch.q_bshd[..seq_len * q_dim],
-            device,
-        )?;
-        block.k_proj.matmul_nt_f32(
-            &scratch.norm_buf[..seq_len * d_model],
-            seq_len,
-            &mut scratch.k_bshd[..seq_len * kv_dim],
-            device,
-        )?;
-        block.v_proj.matmul_nt_f32(
-            &scratch.norm_buf[..seq_len * d_model],
-            seq_len,
-            &mut scratch.v_bshd[..seq_len * kv_dim],
-            device,
-        )?;
+        if seq_len == 1 {
+            QuantizedMatrix::matvec_3_f32(
+                &block.q_proj,
+                &block.k_proj,
+                &block.v_proj,
+                &scratch.norm_buf[..d_model],
+                &mut scratch.q_bshd[..q_dim],
+                &mut scratch.k_bshd[..kv_dim],
+                &mut scratch.v_bshd[..kv_dim],
+                device,
+            )?;
+        } else {
+            block.q_proj.matmul_nt_f32(
+                &scratch.norm_buf[..seq_len * d_model],
+                seq_len,
+                &mut scratch.q_bshd[..seq_len * q_dim],
+                device,
+            )?;
+            block.k_proj.matmul_nt_f32(
+                &scratch.norm_buf[..seq_len * d_model],
+                seq_len,
+                &mut scratch.k_bshd[..seq_len * kv_dim],
+                device,
+            )?;
+            block.v_proj.matmul_nt_f32(
+                &scratch.norm_buf[..seq_len * d_model],
+                seq_len,
+                &mut scratch.v_bshd[..seq_len * kv_dim],
+                device,
+            )?;
+        }
         if let Some(ll) = layer_lora {
             if let Some(ref a) = ll.q_proj {
                 a.forward_add(
@@ -6062,18 +6102,29 @@ fn compact_forward_sequence(
             config.norm_eps,
             &mut scratch.norm_buf[..seq_len * d_model],
         );
-        block.w_gate.matmul_nt_f32(
-            &scratch.norm_buf[..seq_len * d_model],
-            seq_len,
-            &mut scratch.gate_buf[..seq_len * ffn_dim],
-            device,
-        )?;
-        block.w_up.matmul_nt_f32(
-            &scratch.norm_buf[..seq_len * d_model],
-            seq_len,
-            &mut scratch.up_buf[..seq_len * ffn_dim],
-            device,
-        )?;
+        if seq_len == 1 {
+            QuantizedMatrix::matvec_2_f32(
+                &block.w_gate,
+                &block.w_up,
+                &scratch.norm_buf[..d_model],
+                &mut scratch.gate_buf[..ffn_dim],
+                &mut scratch.up_buf[..ffn_dim],
+                device,
+            )?;
+        } else {
+            block.w_gate.matmul_nt_f32(
+                &scratch.norm_buf[..seq_len * d_model],
+                seq_len,
+                &mut scratch.gate_buf[..seq_len * ffn_dim],
+                device,
+            )?;
+            block.w_up.matmul_nt_f32(
+                &scratch.norm_buf[..seq_len * d_model],
+                seq_len,
+                &mut scratch.up_buf[..seq_len * ffn_dim],
+                device,
+            )?;
+        }
         if let Some(ll) = layer_lora {
             if let Some(ref a) = ll.gate_proj {
                 a.forward_add(
@@ -6156,6 +6207,7 @@ fn compact_forward_sequence(
 }
 
 enum DecodeScratch {
+    None,
     Trainable {
         h: Vec<f32>,
         norm_buf: Vec<f32>,
@@ -6171,11 +6223,378 @@ impl DecodeScratch {
     }
 }
 
+#[cfg(feature = "cuda-dynamic")]
+struct CudaCompactDecodeState {
+    gpu_id: usize,
+    cur_len: usize,
+    k_caches: Vec<CudaDeviceBuf>,
+    v_caches: Vec<CudaDeviceBuf>,
+    d_h: CudaDeviceBuf,
+    d_xn: CudaDeviceBuf,
+    d_rstd: CudaDeviceBuf,
+    d_q: CudaDeviceBuf,
+    d_k: CudaDeviceBuf,
+    d_v: CudaDeviceBuf,
+    d_k_bhsd_full: Option<CudaDeviceBuf>,
+    d_v_bhsd_full: Option<CudaDeviceBuf>,
+    d_attn: CudaDeviceBuf,
+    d_lse: CudaDeviceBuf,
+    d_sub: CudaDeviceBuf,
+    d_gate: CudaDeviceBuf,
+    d_up: CudaDeviceBuf,
+    d_swiglu: CudaDeviceBuf,
+    d_logits: CudaDeviceBuf,
+    host_h: Vec<f32>,
+}
+
+#[cfg(feature = "cuda-dynamic")]
+fn is_cuda_compact_qtype(qt: QuantType) -> bool {
+    matches!(
+        qt,
+        QuantType::BF16 | QuantType::F16 | QuantType::Q8_0 | QuantType::Q4_0
+    )
+}
+
+#[cfg(feature = "cuda-dynamic")]
+impl CausalLM {
+    fn try_init_cuda_compact_decode(&self, total_len: usize) -> Option<CudaCompactDecodeState> {
+        let CausalLMWeights::Compact(c) = &self.weights else {
+            return None;
+        };
+        let gpu_id = match &self.device {
+            DeviceType::Gpu(id) => *id,
+            DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
+            _ => return None,
+        };
+        if self.lora.is_some()
+            || self.config.qkv_bias
+            || self.config.qk_norm
+            || self.config.rope_interleaved
+        {
+            return None;
+        }
+        let head = c.lm_head.as_ref().unwrap_or(&c.tok_embeddings);
+        if !is_cuda_compact_qtype(head.qtype) {
+            return None;
+        }
+        for b in &c.layers {
+            if b.q_bias.is_some()
+                || b.k_bias.is_some()
+                || b.v_bias.is_some()
+                || b.o_bias.is_some()
+                || b.q_norm.is_some()
+                || b.k_norm.is_some()
+                || !is_cuda_compact_qtype(b.q_proj.qtype)
+                || !is_cuda_compact_qtype(b.k_proj.qtype)
+                || !is_cuda_compact_qtype(b.v_proj.qtype)
+                || !is_cuda_compact_qtype(b.o_proj.qtype)
+                || !is_cuda_compact_qtype(b.w_gate.qtype)
+                || !is_cuda_compact_qtype(b.w_up.qtype)
+                || !is_cuda_compact_qtype(b.w_down.qtype)
+            {
+                return None;
+            }
+        }
+
+        let d_model = self.config.d_model;
+        let num_heads = self.config.num_heads;
+        let num_kv_heads = self.config.num_kv_heads;
+        let head_dim = self.config.effective_head_dim();
+        let q_dim = num_heads * head_dim;
+        let kv_dim = num_kv_heads * head_dim;
+        let ffn_dim = self.config.ffn_hidden_dim;
+        let vocab_size = self.config.vocab_size;
+        let kv_cap = total_len.max(1);
+
+        cuda_nn::with_vram_session(gpu_id, |sess| {
+            let mut k_caches = Vec::with_capacity(c.layers.len());
+            let mut v_caches = Vec::with_capacity(c.layers.len());
+            for _ in 0..c.layers.len() {
+                k_caches.push(sess.alloc_f32(kv_cap * kv_dim)?);
+                v_caches.push(sess.alloc_f32(kv_cap * kv_dim)?);
+            }
+            let d_k_bhsd_full = if num_kv_heads > 1 {
+                Some(sess.alloc_f32(kv_cap * kv_dim)?)
+            } else {
+                None
+            };
+            let d_v_bhsd_full = if num_kv_heads > 1 {
+                Some(sess.alloc_f32(kv_cap * kv_dim)?)
+            } else {
+                None
+            };
+            Ok(CudaCompactDecodeState {
+                gpu_id,
+                cur_len: 0,
+                k_caches,
+                v_caches,
+                d_h: sess.alloc_f32(d_model)?,
+                d_xn: sess.alloc_f32(d_model)?,
+                d_rstd: sess.alloc_f32(1)?,
+                d_q: sess.alloc_f32(q_dim)?,
+                d_k: sess.alloc_f32(kv_dim)?,
+                d_v: sess.alloc_f32(kv_dim)?,
+                d_k_bhsd_full,
+                d_v_bhsd_full,
+                d_attn: sess.alloc_f32(q_dim)?,
+                d_lse: sess.alloc_f32(num_heads)?,
+                d_sub: sess.alloc_f32(d_model)?,
+                d_gate: sess.alloc_f32(ffn_dim)?,
+                d_up: sess.alloc_f32(ffn_dim)?,
+                d_swiglu: sess.alloc_f32(ffn_dim)?,
+                d_logits: sess.alloc_f32(vocab_size)?,
+                host_h: vec![0.0f32; d_model],
+            })
+        })
+        .and_then(|res| res.ok())
+    }
+}
+
+#[cfg(feature = "cuda-dynamic")]
+fn cuda_compact_forward_tokens(
+    c: &CompactWeights,
+    config: &CausalLMConfig,
+    st: &mut CudaCompactDecodeState,
+    token_ids: &[usize],
+    logits_out: &mut [f32],
+) -> OchreResult<()> {
+    if token_ids.is_empty() {
+        return Err(OchreError::EmptyData);
+    }
+    let d_model = config.d_model;
+    let num_heads = config.num_heads;
+    let num_kv_heads = config.num_kv_heads;
+    let head_dim = config.effective_head_dim();
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let ffn_dim = config.ffn_hidden_dim;
+    let vocab_size = config.vocab_size;
+    let eps = config.norm_eps;
+    let head = c.lm_head.as_ref().unwrap_or(&c.tok_embeddings);
+
+    let res = cuda_nn::with_vram_session(st.gpu_id, |sess| {
+        let d_cos = sess.upload_cached_f32(&c.rope.cos_table)?;
+        let d_sin = sess.upload_cached_f32(&c.rope.sin_table)?;
+        let d_final_g = sess.upload_cached_f32(&c.final_norm)?;
+        let d_lm_head = sess.upload_cached_bytes(&head.data, head.qtype.to_tag() as u64)?;
+
+        let n_toks = token_ids.len();
+        for (ti, &tok_id) in token_ids.iter().enumerate() {
+            let cur_pos = st.cur_len;
+            let total_kv_len = cur_pos + 1;
+            c.tok_embeddings.gather_row_f32(tok_id, &mut st.host_h)?;
+            sess.htod_f32(&st.d_h, &st.host_h)?;
+
+            for (l, b) in c.layers.iter().enumerate() {
+                let d_an = sess.upload_cached_f32(&b.attn_norm)?;
+                let d_wq =
+                    sess.upload_cached_bytes(&b.q_proj.data, b.q_proj.qtype.to_tag() as u64)?;
+                let d_wk =
+                    sess.upload_cached_bytes(&b.k_proj.data, b.k_proj.qtype.to_tag() as u64)?;
+                let d_wv =
+                    sess.upload_cached_bytes(&b.v_proj.data, b.v_proj.qtype.to_tag() as u64)?;
+                let d_wo =
+                    sess.upload_cached_bytes(&b.o_proj.data, b.o_proj.qtype.to_tag() as u64)?;
+                let d_fn = sess.upload_cached_f32(&b.ffn_norm)?;
+                let d_wg =
+                    sess.upload_cached_bytes(&b.w_gate.data, b.w_gate.qtype.to_tag() as u64)?;
+                let d_wu = sess.upload_cached_bytes(&b.w_up.data, b.w_up.qtype.to_tag() as u64)?;
+                let d_wd =
+                    sess.upload_cached_bytes(&b.w_down.data, b.w_down.qtype.to_tag() as u64)?;
+
+                sess.rmsnorm_fwd_dev(
+                    st.d_h.ptr(),
+                    d_an,
+                    st.d_xn.ptr(),
+                    st.d_rstd.ptr(),
+                    1,
+                    d_model,
+                    eps,
+                )?;
+                sess.quant_matvec_dev(
+                    d_wq,
+                    st.d_xn.ptr(),
+                    st.d_q.ptr(),
+                    q_dim,
+                    d_model,
+                    b.q_proj.qtype,
+                )?;
+                sess.quant_matvec_dev(
+                    d_wk,
+                    st.d_xn.ptr(),
+                    st.d_k.ptr(),
+                    kv_dim,
+                    d_model,
+                    b.k_proj.qtype,
+                )?;
+                sess.quant_matvec_dev(
+                    d_wv,
+                    st.d_xn.ptr(),
+                    st.d_v.ptr(),
+                    kv_dim,
+                    d_model,
+                    b.v_proj.qtype,
+                )?;
+
+                sess.rope(
+                    st.d_q.ptr(),
+                    d_cos,
+                    d_sin,
+                    1,
+                    num_heads,
+                    1,
+                    head_dim,
+                    cur_pos,
+                    false,
+                )?;
+                sess.rope(
+                    st.d_k.ptr(),
+                    d_cos,
+                    d_sin,
+                    1,
+                    num_kv_heads,
+                    1,
+                    head_dim,
+                    cur_pos,
+                    false,
+                )?;
+
+                sess.copy_f32(
+                    st.d_k.ptr(),
+                    st.k_caches[l].ptr_offset_f32(cur_pos * kv_dim),
+                    kv_dim,
+                )?;
+                sess.copy_f32(
+                    st.d_v.ptr(),
+                    st.v_caches[l].ptr_offset_f32(cur_pos * kv_dim),
+                    kv_dim,
+                )?;
+
+                let (k_sdpa_ptr, v_sdpa_ptr) = match (&st.d_k_bhsd_full, &st.d_v_bhsd_full) {
+                    (Some(kf), Some(vf)) => {
+                        sess.bshd_to_bhsd_dev(
+                            st.k_caches[l].ptr(),
+                            kf.ptr(),
+                            1,
+                            total_kv_len,
+                            num_kv_heads,
+                            head_dim,
+                        )?;
+                        sess.bshd_to_bhsd_dev(
+                            st.v_caches[l].ptr(),
+                            vf.ptr(),
+                            1,
+                            total_kv_len,
+                            num_kv_heads,
+                            head_dim,
+                        )?;
+                        (kf.ptr(), vf.ptr())
+                    }
+                    _ => (st.k_caches[l].ptr(), st.v_caches[l].ptr()),
+                };
+
+                sess.flash_sdpa_fwd(
+                    st.d_q.ptr(),
+                    k_sdpa_ptr,
+                    v_sdpa_ptr,
+                    st.d_attn.ptr(),
+                    st.d_lse.ptr(),
+                    1,
+                    num_heads,
+                    num_kv_heads,
+                    1,
+                    total_kv_len,
+                    head_dim,
+                    true,
+                    cur_pos,
+                )?;
+                sess.quant_matvec_dev(
+                    d_wo,
+                    st.d_attn.ptr(),
+                    st.d_sub.ptr(),
+                    d_model,
+                    q_dim,
+                    b.o_proj.qtype,
+                )?;
+                sess.add_inplace_dev_f32(st.d_h.ptr(), st.d_sub.ptr(), d_model)?;
+
+                sess.rmsnorm_fwd_dev(
+                    st.d_h.ptr(),
+                    d_fn,
+                    st.d_xn.ptr(),
+                    st.d_rstd.ptr(),
+                    1,
+                    d_model,
+                    eps,
+                )?;
+                sess.quant_matvec_dev(
+                    d_wg,
+                    st.d_xn.ptr(),
+                    st.d_gate.ptr(),
+                    ffn_dim,
+                    d_model,
+                    b.w_gate.qtype,
+                )?;
+                sess.quant_matvec_dev(
+                    d_wu,
+                    st.d_xn.ptr(),
+                    st.d_up.ptr(),
+                    ffn_dim,
+                    d_model,
+                    b.w_up.qtype,
+                )?;
+                sess.swiglu_fwd(st.d_gate.ptr(), st.d_up.ptr(), st.d_swiglu.ptr(), ffn_dim)?;
+                sess.quant_matvec_dev(
+                    d_wd,
+                    st.d_swiglu.ptr(),
+                    st.d_sub.ptr(),
+                    d_model,
+                    ffn_dim,
+                    b.w_down.qtype,
+                )?;
+                sess.add_inplace_dev_f32(st.d_h.ptr(), st.d_sub.ptr(), d_model)?;
+            }
+
+            st.cur_len = total_kv_len;
+
+            if ti + 1 == n_toks {
+                sess.rmsnorm_fwd_dev(
+                    st.d_h.ptr(),
+                    d_final_g,
+                    st.d_xn.ptr(),
+                    st.d_rstd.ptr(),
+                    1,
+                    d_model,
+                    eps,
+                )?;
+                sess.quant_matvec_dev(
+                    d_lm_head,
+                    st.d_xn.ptr(),
+                    st.d_logits.ptr(),
+                    vocab_size,
+                    d_model,
+                    head.qtype,
+                )?;
+                sess.dtoh_f32(logits_out, &st.d_logits)?;
+            }
+        }
+        Ok(())
+    });
+    match res {
+        Some(r) => r,
+        None => Err(OchreError::DeviceError(
+            "CUDA VRAM session unavailable during compact decode ( >_< )".to_string(),
+        )),
+    }
+}
+
 /// Incremental streaming token generation session for [`CausalLM`] (*≧ω≦*).
 pub struct DecodeSession {
     model: CausalLM,
     caches: Vec<KVCache>,
     scratch: DecodeScratch,
+    #[cfg(feature = "cuda-dynamic")]
+    cuda_compact: Option<CudaCompactDecodeState>,
     prompt_ids: Vec<usize>,
     stop_token_ids: Vec<usize>,
     pub max_new_tokens: usize,
@@ -6277,36 +6696,100 @@ impl DecodeSession {
                 }
             }
             CausalLMWeights::Compact(c) => {
-                let DecodeScratch::Compact(ref mut cs) = self.scratch else {
-                    return Err(OchreError::General("Invalid DecodeScratch state".into()));
-                };
-                if is_prefill {
-                    compact_forward_sequence(
-                        c,
-                        &self.model.config,
-                        &self.model.device,
-                        &self.prompt_ids,
-                        Some(&mut self.caches),
-                        cs,
-                        &mut self.logits,
-                        false,
-                        self.model.lora.as_ref(),
-                    )?;
+                #[cfg(feature = "cuda-dynamic")]
+                if let Some(ref mut cuda_st) = self.cuda_compact {
+                    if is_prefill {
+                        cuda_compact_forward_tokens(
+                            c,
+                            &self.model.config,
+                            cuda_st,
+                            &self.prompt_ids,
+                            &mut self.logits,
+                        )?;
+                    } else {
+                        let prev = self.pending_token.ok_or_else(|| {
+                            OchreError::General(
+                                "DecodeSession missing previous token ( >_< )".into(),
+                            )
+                        })?;
+                        cuda_compact_forward_tokens(
+                            c,
+                            &self.model.config,
+                            cuda_st,
+                            &[prev],
+                            &mut self.logits,
+                        )?;
+                    }
                 } else {
-                    let prev = self.pending_token.ok_or_else(|| {
-                        OchreError::General("DecodeSession missing previous token ( >_< )".into())
-                    })?;
-                    compact_forward_sequence(
-                        c,
-                        &self.model.config,
-                        &self.model.device,
-                        &[prev],
-                        Some(&mut self.caches),
-                        cs,
-                        &mut self.logits,
-                        false,
-                        self.model.lora.as_ref(),
-                    )?;
+                    let DecodeScratch::Compact(ref mut cs) = self.scratch else {
+                        return Err(OchreError::General("Invalid DecodeScratch state".into()));
+                    };
+                    if is_prefill {
+                        compact_forward_sequence(
+                            c,
+                            &self.model.config,
+                            &self.model.device,
+                            &self.prompt_ids,
+                            Some(&mut self.caches),
+                            cs,
+                            &mut self.logits,
+                            false,
+                            self.model.lora.as_ref(),
+                        )?;
+                    } else {
+                        let prev = self.pending_token.ok_or_else(|| {
+                            OchreError::General(
+                                "DecodeSession missing previous token ( >_< )".into(),
+                            )
+                        })?;
+                        compact_forward_sequence(
+                            c,
+                            &self.model.config,
+                            &self.model.device,
+                            &[prev],
+                            Some(&mut self.caches),
+                            cs,
+                            &mut self.logits,
+                            false,
+                            self.model.lora.as_ref(),
+                        )?;
+                    }
+                }
+                #[cfg(not(feature = "cuda-dynamic"))]
+                {
+                    let DecodeScratch::Compact(ref mut cs) = self.scratch else {
+                        return Err(OchreError::General("Invalid DecodeScratch state".into()));
+                    };
+                    if is_prefill {
+                        compact_forward_sequence(
+                            c,
+                            &self.model.config,
+                            &self.model.device,
+                            &self.prompt_ids,
+                            Some(&mut self.caches),
+                            cs,
+                            &mut self.logits,
+                            false,
+                            self.model.lora.as_ref(),
+                        )?;
+                    } else {
+                        let prev = self.pending_token.ok_or_else(|| {
+                            OchreError::General(
+                                "DecodeSession missing previous token ( >_< )".into(),
+                            )
+                        })?;
+                        compact_forward_sequence(
+                            c,
+                            &self.model.config,
+                            &self.model.device,
+                            &[prev],
+                            Some(&mut self.caches),
+                            cs,
+                            &mut self.logits,
+                            false,
+                            self.model.lora.as_ref(),
+                        )?;
+                    }
                 }
             }
         }

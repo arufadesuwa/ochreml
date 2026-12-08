@@ -834,12 +834,26 @@ def _resource_stats(wall_start: float, cpu_start: float) -> Dict[str, Optional[f
     cpu_sec = round(time.process_time() - cpu_start, 4)
     peak_rss_mb: Optional[float] = None
     try:
-        import resource
         import sys
 
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        # Linux reports KiB, macOS reports bytes
-        peak_rss_mb = round(rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0, 2)
+        if sys.platform.startswith("linux"):
+            try:
+                with open("/proc/self/status", "r", encoding="utf-8") as f:
+                    for line in f:
+                        if line.startswith("VmHWM:"):
+                            peak_rss_mb = round(float(line.split()[1]) / 1024.0, 2)
+                            break
+            except OSError:
+                peak_rss_mb = None
+
+        if peak_rss_mb is None:
+            import resource
+
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # Linux reports KiB, macOS reports bytes
+            peak_rss_mb = round(
+                rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0, 2
+            )
     except Exception:
         peak_rss_mb = None
     return {

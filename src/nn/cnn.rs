@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-const PAR_ELEMS_THRESHOLD: usize = 16_384;
+const PAR_ELEMS_THRESHOLD: usize = 65_536;
 const CONV_PAR_FLOPS_THRESHOLD: usize = 65_536;
 
 thread_local! {

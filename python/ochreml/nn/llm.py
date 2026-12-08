@@ -301,6 +301,16 @@ def _debug_log(msg: str) -> None:
 
 
 def _peak_rss_mb() -> float:
+    """Return true process Peak RSS in MB (prefers Linux `/proc/self/status` VmHWM over inherited fork `ru_maxrss`)."""
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        kb = float(line.split()[1])
+                        return round(kb / 1024.0, 2)
+        except OSError:
+            pass
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
     return round(rss / divisor, 2)

@@ -12,6 +12,7 @@ use std::cell::RefCell;
 
 thread_local! {
     static QUANT_PREFILL_TILE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static QUANT_OUT_T: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Minimum matrix element count (`rows * cols`) before enabling Rayon row parallelism.
@@ -401,8 +402,12 @@ impl QuantizedMatrix {
         let elems = self.rows.saturating_mul(self.cols);
 
         if elems >= QUANT_RAYON_THRESHOLD && self.rows > 1 {
-            let chunk_rows = (self.rows / (rayon::current_num_threads() * 4))
-                .clamp(2, 32)
+            // Cap thread fan-out on high-core CPUs (e.g., 224 vCPU TPU hosts) for small/medium matrices
+            // to prevent Rayon barrier contention while keeping full throughput on large projections.
+            let max_threads = if elems < 2_000_000 { 16 } else { usize::MAX };
+            let eff_threads = rayon::current_num_threads().min(max_threads).max(1);
+            let chunk_rows = (self.rows / (eff_threads * 2))
+                .clamp(4, 32)
                 .next_multiple_of(2);
             out.par_chunks_mut(chunk_rows)
                 .zip(self.data.par_chunks(chunk_rows * row_bytes))
@@ -413,6 +418,90 @@ impl QuantizedMatrix {
             matvec_rows_chunk(&self.data, row_bytes, x, out, self.qtype, isa);
         }
         Ok(())
+    }
+
+    /// Computes two matrix-vector products (`out0 = w0 * x`, `out1 = w1 * x`) sharing `x` in one parallel dispatch (＾▽＾).
+    pub fn matvec_2_f32(
+        w0: &Self,
+        w1: &Self,
+        x: &[f32],
+        out0: &mut [f32],
+        out1: &mut [f32],
+        device: &DeviceType,
+    ) -> OchreResult<()> {
+        if *device != DeviceType::Cpu {
+            w0.matvec_f32(x, out0, device)?;
+            return w1.matvec_f32(x, out1, device);
+        }
+        if x.len() != w0.cols || x.len() != w1.cols {
+            return Err(OchreError::MatvecDimensionMismatch {
+                cols: w0.cols,
+                len: x.len(),
+            });
+        }
+        if out0.len() != w0.rows || out1.len() != w1.rows {
+            return Err(OchreError::DimensionMismatch {
+                expected_rows: w0.rows,
+                expected_cols: 1,
+                actual_rows: out0.len(),
+                actual_cols: 1,
+            });
+        }
+        let total_elems = w0
+            .rows
+            .saturating_mul(w0.cols)
+            .saturating_add(w1.rows.saturating_mul(w1.cols));
+        if total_elems < QUANT_RAYON_THRESHOLD {
+            w0.matvec_f32(x, out0, device)?;
+            return w1.matvec_f32(x, out1, device);
+        }
+        let (r0, r1) = rayon::join(
+            || w0.matvec_f32(x, out0, device),
+            || w1.matvec_f32(x, out1, device),
+        );
+        r0?;
+        r1
+    }
+
+    /// Computes three matrix-vector products (`Q, K, V`) sharing `x` in one parallel dispatch (*≧ω≦*).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_3_f32(
+        w0: &Self,
+        w1: &Self,
+        w2: &Self,
+        x: &[f32],
+        out0: &mut [f32],
+        out1: &mut [f32],
+        out2: &mut [f32],
+        device: &DeviceType,
+    ) -> OchreResult<()> {
+        if *device != DeviceType::Cpu {
+            w0.matvec_f32(x, out0, device)?;
+            w1.matvec_f32(x, out1, device)?;
+            return w2.matvec_f32(x, out2, device);
+        }
+        let total_elems = w0
+            .rows
+            .saturating_mul(w0.cols)
+            .saturating_add(w1.rows.saturating_mul(w1.cols))
+            .saturating_add(w2.rows.saturating_mul(w2.cols));
+        if total_elems < QUANT_RAYON_THRESHOLD {
+            w0.matvec_f32(x, out0, device)?;
+            w1.matvec_f32(x, out1, device)?;
+            return w2.matvec_f32(x, out2, device);
+        }
+        let (r0, (r1, r2)) = rayon::join(
+            || w0.matvec_f32(x, out0, device),
+            || {
+                rayon::join(
+                    || w1.matvec_f32(x, out1, device),
+                    || w2.matvec_f32(x, out2, device),
+                )
+            },
+        );
+        r0?;
+        r1?;
+        r2
     }
 
     /// Computes fused dequantized matrix-matrix product `out = x * W^T` for `x: [seq_len, cols]`.
@@ -461,51 +550,58 @@ impl QuantizedMatrix {
         let total_work = seq_len.saturating_mul(rows).saturating_mul(cols);
 
         if seq_len.saturating_mul(rows).saturating_mul(4) <= MAX_OUT_T_BYTES {
-            let mut out_t = vec![0.0f32; rows * seq_len];
+            let need_out_t = rows * seq_len;
+            return QUANT_OUT_T.with(|out_cell| {
+                let mut out_t_vec = out_cell.borrow_mut();
+                if out_t_vec.len() < need_out_t {
+                    out_t_vec.resize(need_out_t, 0.0);
+                }
+                let out_t = &mut out_t_vec[..need_out_t];
 
-            let run_tile = |tile_out: &mut [f32], data_tile: &[u8]| -> OchreResult<()> {
-                let br = tile_out.len() / seq_len;
-                QUANT_PREFILL_TILE.with(|cell| {
-                    let mut w_buf = cell.borrow_mut();
-                    let need = br * cols;
-                    if w_buf.len() < need {
-                        w_buf.resize(need, 0.0);
-                    }
-                    let w_tile = &mut w_buf[..need];
-                    for (dst_row, src_row) in w_tile
-                        .chunks_exact_mut(cols)
-                        .zip(data_tile.chunks_exact(row_bytes))
+                let run_tile = |tile_out: &mut [f32], data_tile: &[u8]| -> OchreResult<()> {
+                    let br = tile_out.len() / seq_len;
+                    QUANT_PREFILL_TILE.with(|cell| {
+                        let mut w_buf = cell.borrow_mut();
+                        let need = br * cols;
+                        if w_buf.len() < need {
+                            w_buf.resize(need, 0.0);
+                        }
+                        let w_tile = &mut w_buf[..need];
+                        for (dst_row, src_row) in w_tile
+                            .chunks_exact_mut(cols)
+                            .zip(data_tile.chunks_exact(row_bytes))
+                        {
+                            dequantize_row(src_row, dst_row, qtype);
+                        }
+                        sgemm_serial(
+                            br, seq_len, cols, w_tile, x, tile_out, false, true, 1.0, 0.0,
+                        )
+                    })
+                };
+
+                if total_work >= QUANT_RAYON_THRESHOLD && rows > TILE_ROWS {
+                    out_t
+                        .par_chunks_mut(TILE_ROWS * seq_len)
+                        .zip(self.data.par_chunks(TILE_ROWS * row_bytes))
+                        .try_for_each(|(tile_out, data_tile)| run_tile(tile_out, data_tile))?;
+                } else {
+                    for (tile_out, data_tile) in out_t
+                        .chunks_mut(TILE_ROWS * seq_len)
+                        .zip(self.data.chunks(TILE_ROWS * row_bytes))
                     {
-                        dequantize_row(src_row, dst_row, qtype);
+                        run_tile(tile_out, data_tile)?;
                     }
-                    sgemm_serial(
-                        br, seq_len, cols, w_tile, x, tile_out, false, true, 1.0, 0.0,
-                    )
-                })
-            };
-
-            if total_work >= QUANT_RAYON_THRESHOLD && rows > TILE_ROWS {
-                out_t
-                    .par_chunks_mut(TILE_ROWS * seq_len)
-                    .zip(self.data.par_chunks(TILE_ROWS * row_bytes))
-                    .try_for_each(|(tile_out, data_tile)| run_tile(tile_out, data_tile))?;
-            } else {
-                for (tile_out, data_tile) in out_t
-                    .chunks_mut(TILE_ROWS * seq_len)
-                    .zip(self.data.chunks(TILE_ROWS * row_bytes))
-                {
-                    run_tile(tile_out, data_tile)?;
                 }
-            }
 
-            // Transpose `[rows, seq_len]` -> `[seq_len, rows]`
-            for r in 0..rows {
-                let src_row = &out_t[r * seq_len..(r + 1) * seq_len];
-                for (t, &val) in src_row.iter().enumerate() {
-                    out[t * rows + r] = val;
+                // Transpose `[rows, seq_len]` -> `[seq_len, rows]`
+                for r in 0..rows {
+                    let src_row = &out_t[r * seq_len..(r + 1) * seq_len];
+                    for (t, &val) in src_row.iter().enumerate() {
+                        out[t * rows + r] = val;
+                    }
                 }
-            }
-            return Ok(());
+                Ok(())
+            });
         }
 
         // Large output path (> 16 MB): stream TILE_ROWS=32 tiles per disjoint token slice
@@ -1309,7 +1405,10 @@ fn matvec_rows_chunk(
 ) {
     #[cfg(target_arch = "x86_64")]
     if matches!(isa, QuantIsa::Avx2Fma | QuantIsa::Avx2FmaF16c)
-        && matches!(qtype, QuantType::BF16 | QuantType::Q8_0 | QuantType::Q4_0)
+        && matches!(
+            qtype,
+            QuantType::BF16 | QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4_K
+        )
     {
         let mut r = 0usize;
         let nrows = out_chunk.len();
@@ -1734,6 +1833,7 @@ mod avx2 {
                 QuantType::BF16 => dot_bf16_2rows(w0, w1, x),
                 QuantType::Q8_0 => dot_q8_0_2rows(w0, w1, x),
                 QuantType::Q4_0 => dot_q4_0_2rows(w0, w1, x),
+                QuantType::Q4_K => dot_q4_k_2rows(w0, w1, x),
                 _ => (dot_row(w0, x, qtype, false), dot_row(w1, x, qtype, false)),
             }
         }
@@ -2307,6 +2407,131 @@ mod avx2 {
         }
         // SAFETY: AVX2 is active.
         unsafe { hsum_ps(total) }
+    }
+
+    /// Two-row fused AVX2+FMA `Q4_K` dot product sharing `x` loads and `sum_lo`/`sum_hi` reductions.
+    ///
+    /// # Safety
+    /// Caller must ensure `w0`, `w1`, and `x` are aligned to 256-element `Q4_K` blocks and CPU supports `avx2` + `fma`.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn dot_q4_k_2rows(w0: &[u8], w1: &[u8], x: &[f32]) -> (f32, f32) {
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut t0 = _mm256_setzero_ps();
+        let mut t1 = _mm256_setzero_ps();
+
+        for ((b0, b1), x_blk) in w0
+            .as_chunks::<144>()
+            .0
+            .iter()
+            .zip(w1.as_chunks::<144>().0.iter())
+            .zip(x.as_chunks::<256>().0.iter())
+        {
+            let d_a = read_f16_le(&b0[0..2]);
+            let dmin_a = read_f16_le(&b0[2..4]);
+            let mut scales_a = [0u8; 12];
+            scales_a.copy_from_slice(&b0[4..16]);
+            let qs_a = &b0[16..144];
+
+            let d_b = read_f16_le(&b1[0..2]);
+            let dmin_b = read_f16_le(&b1[2..4]);
+            let mut scales_b = [0u8; 12];
+            scales_b.copy_from_slice(&b1[4..16]);
+            let qs_b = &b1[16..144];
+
+            for chunk in 0..4 {
+                let (sc0a, mn0a) = get_scale_min_k4(chunk * 2, &scales_a);
+                let (sc1a, mn1a) = get_scale_min_k4(chunk * 2 + 1, &scales_a);
+                let (sc0b, mn0b) = get_scale_min_k4(chunk * 2, &scales_b);
+                let (sc1b, mn1b) = get_scale_min_k4(chunk * 2 + 1, &scales_b);
+
+                let qp_a = qs_a[chunk * 32..chunk * 32 + 32].as_ptr();
+                let qp_b = qs_b[chunk * 32..chunk * 32 + 32].as_ptr();
+                let xp_lo = x_blk[chunk * 64..chunk * 64 + 32].as_ptr();
+                let xp_hi = x_blk[chunk * 64 + 32..chunk * 64 + 64].as_ptr();
+
+                // SAFETY: `qp_a`/`qp_b` have 32 bytes; `xp_lo`/`xp_hi` have 32 floats.
+                unsafe {
+                    let mut sum_lo = _mm256_setzero_ps();
+                    let mut sum_hi = _mm256_setzero_ps();
+                    let mut dot_lo_a = _mm256_setzero_ps();
+                    let mut dot_hi_a = _mm256_setzero_ps();
+                    let mut dot_lo_b = _mm256_setzero_ps();
+                    let mut dot_hi_b = _mm256_setzero_ps();
+
+                    for half_q in 0..2 {
+                        let x_off = half_q * 16;
+                        let xl0 = _mm256_loadu_ps(xp_lo.add(x_off));
+                        let xl1 = _mm256_loadu_ps(xp_lo.add(x_off + 8));
+                        let xh0 = _mm256_loadu_ps(xp_hi.add(x_off));
+                        let xh1 = _mm256_loadu_ps(xp_hi.add(x_off + 8));
+                        sum_lo = _mm256_add_ps(sum_lo, xl0);
+                        sum_lo = _mm256_add_ps(sum_lo, xl1);
+                        sum_hi = _mm256_add_ps(sum_hi, xh0);
+                        sum_hi = _mm256_add_ps(sum_hi, xh1);
+
+                        let raw_a = _mm_loadu_si128(qp_a.add(half_q * 16) as *const __m128i);
+                        let qla = _mm_and_si128(raw_a, mask_0f);
+                        let qha = _mm_and_si128(_mm_srli_epi16::<4>(raw_a), mask_0f);
+                        dot_lo_a = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qla)),
+                            xl0,
+                            dot_lo_a,
+                        );
+                        dot_lo_a = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(qla))),
+                            xl1,
+                            dot_lo_a,
+                        );
+                        dot_hi_a = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qha)),
+                            xh0,
+                            dot_hi_a,
+                        );
+                        dot_hi_a = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(qha))),
+                            xh1,
+                            dot_hi_a,
+                        );
+
+                        let raw_b = _mm_loadu_si128(qp_b.add(half_q * 16) as *const __m128i);
+                        let qlb = _mm_and_si128(raw_b, mask_0f);
+                        let qhb = _mm_and_si128(_mm_srli_epi16::<4>(raw_b), mask_0f);
+                        dot_lo_b = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qlb)),
+                            xl0,
+                            dot_lo_b,
+                        );
+                        dot_lo_b = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(qlb))),
+                            xl1,
+                            dot_lo_b,
+                        );
+                        dot_hi_b = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qhb)),
+                            xh0,
+                            dot_hi_b,
+                        );
+                        dot_hi_b = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(qhb))),
+                            xh1,
+                            dot_hi_b,
+                        );
+                    }
+
+                    t0 = _mm256_fmadd_ps(dot_lo_a, _mm256_set1_ps(d_a * (sc0a as f32)), t0);
+                    t0 = _mm256_fnmadd_ps(sum_lo, _mm256_set1_ps(dmin_a * (mn0a as f32)), t0);
+                    t0 = _mm256_fmadd_ps(dot_hi_a, _mm256_set1_ps(d_a * (sc1a as f32)), t0);
+                    t0 = _mm256_fnmadd_ps(sum_hi, _mm256_set1_ps(dmin_a * (mn1a as f32)), t0);
+
+                    t1 = _mm256_fmadd_ps(dot_lo_b, _mm256_set1_ps(d_b * (sc0b as f32)), t1);
+                    t1 = _mm256_fnmadd_ps(sum_lo, _mm256_set1_ps(dmin_b * (mn0b as f32)), t1);
+                    t1 = _mm256_fmadd_ps(dot_hi_b, _mm256_set1_ps(d_b * (sc1b as f32)), t1);
+                    t1 = _mm256_fnmadd_ps(sum_hi, _mm256_set1_ps(dmin_b * (mn1b as f32)), t1);
+                }
+            }
+        }
+        // SAFETY: AVX2 is active.
+        unsafe { (hsum_ps(t0), hsum_ps(t1)) }
     }
 
     /// AVX2+FMA `Q6_K` fused dequant-dot kernel.

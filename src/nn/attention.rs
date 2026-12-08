@@ -587,7 +587,7 @@ fn apply_rope_slice(
         }
     };
 
-    if expected >= 8_192 && total_tokens >= 64 {
+    if expected >= 65_536 && total_tokens >= 64 {
         data.par_chunks_mut(head_dim)
             .enumerate()
             .for_each(|(token_idx, token_row)| apply_token(token_idx, token_row));
@@ -3032,7 +3032,7 @@ pub(crate) fn transpose_bshd_to_bhsd_into(
     }
     let head_stride = seq_len * head_dim;
     let total_heads = batch * heads;
-    if src.len() >= 16_384 && total_heads >= 2 {
+    if src.len() >= 65_536 && total_heads >= 2 {
         dst.par_chunks_mut(head_stride)
             .enumerate()
             .for_each(|(bh, dst_head)| {
@@ -3072,7 +3072,7 @@ pub(crate) fn transpose_bhsd_to_bshd_into(
     }
     let token_stride = heads * head_dim;
     let total_tokens = batch * seq_len;
-    if src.len() >= 16_384 && total_tokens >= 2 {
+    if src.len() >= 65_536 && total_tokens >= 2 {
         dst.par_chunks_mut(token_stride)
             .enumerate()
             .for_each(|(bs, dst_tok)| {

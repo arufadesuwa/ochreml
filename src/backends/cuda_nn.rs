@@ -362,8 +362,8 @@ struct NnPtxFuncs {
     quant_matvec_q4_0: CuFunction,
 }
 
-const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 128;
-const VRAM_WEIGHT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 4096;
+const VRAM_WEIGHT_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const SEQ_PERSISTENT_MAX_H: usize = 256;
 
 /// 1D persistent CTA tiling (`b_tile = 1`) maximizes active SM count (`grid = batch` CTAs)
@@ -10389,6 +10389,73 @@ impl<'a> CudaVramSession<'a> {
         self.state.weight_cache_bytes = self.state.weight_cache_bytes.saturating_add(bytes);
     }
 
+    /// Uploads a read-only quantized byte buffer to VRAM with O(1) sampled-content caching (＾▽＾).
+    pub fn upload_cached_bytes(&mut self, src: &[u8], tag: u64) -> OchreResult<CuDevicePtr> {
+        if src.is_empty() {
+            return Ok(0);
+        }
+        let key = sample_hash_u8_slice(src, tag);
+        if let Some(buf) = self.state.weight_cache.get(&key) {
+            return Ok(buf.ptr());
+        }
+        let bytes = src.len();
+        if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
+            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+        {
+            self.state.weight_cache.clear();
+            self.state.weight_cache_bytes = 0;
+        }
+        let buf = self.alloc_bytes(bytes)?;
+        htod_bytes(self.driver, buf.ptr(), src)?;
+        let ptr = buf.ptr();
+        self.state.weight_cache.insert(key, buf);
+        self.state.weight_cache_bytes = self.state.weight_cache_bytes.saturating_add(bytes);
+        Ok(ptr)
+    }
+
+    /// Launches a fused quantized matrix-vector PTX kernel (`d_out = W * d_x`) directly on VRAM pointers (*≧ω≦*).
+    pub fn quant_matvec_dev(
+        &mut self,
+        d_w: CuDevicePtr,
+        d_x: CuDevicePtr,
+        d_out: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        qtype: QuantType,
+    ) -> OchreResult<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let ptx = self.ptx()?;
+        let func = match qtype {
+            QuantType::BF16 => ptx.quant_matvec_bf16,
+            QuantType::F16 => ptx.quant_matvec_f16,
+            QuantType::Q8_0 => ptx.quant_matvec_q8_0,
+            QuantType::Q4_0 => ptx.quant_matvec_q4_0,
+            other => {
+                return Err(OchreError::InvalidParameter(format!(
+                    "CUDA quant_matvec_dev does not support QuantType::{other} ( >_< )"
+                )));
+            }
+        };
+        let mut p_w = d_w;
+        let mut p_x = d_x;
+        let mut p_out = d_out;
+        let mut p_rows = rows as u64;
+        let mut p_cols = cols as u64;
+        let mut params: [*mut c_void; 5] = [
+            (&mut p_w as *mut CuDevicePtr).cast(),
+            (&mut p_x as *mut CuDevicePtr).cast(),
+            (&mut p_out as *mut CuDevicePtr).cast(),
+            (&mut p_rows as *mut u64).cast(),
+            (&mut p_cols as *mut u64).cast(),
+        ];
+        let grid_x = u32::try_from(rows).map_err(|_| {
+            OchreError::InvalidParameter("CUDA quant matvec row count exceeds u32 ( >_< )".into())
+        })?;
+        self.launch_ptx_2d(func, grid_x, 128, 1, &mut params)
+    }
+
     /// Allocates and uploads a `u64` slice to VRAM.
     pub fn upload_u64(&self, src: &[u64]) -> OchreResult<CudaDeviceBuf> {
         let buf = self.alloc_u64(src.len())?;
@@ -13370,27 +13437,6 @@ impl<'a> CudaVramSession<'a> {
     }
 }
 
-/// Fast dual-64-bit content hash over a raw byte slice for quantized VRAM weight caching.
-#[inline]
-fn hash_u8_slice(src: &[u8], tag: u64) -> (usize, u64, u64) {
-    let mut h1: u64 = 0xcbf29ce484222325 ^ tag;
-    let mut h2: u64 = 0x9e3779b97f4a7c15 ^ tag.rotate_left(17);
-    let (chunks, rem) = src.as_chunks::<8>();
-    for &c in chunks {
-        let w = u64::from_le_bytes(c);
-        h1 = (h1 ^ w).wrapping_mul(0x100000001b3);
-        h2 = (h2 ^ w).wrapping_mul(0x94d049bb133111eb);
-        h1 = h1.rotate_left(23);
-        h2 = h2.rotate_left(29);
-    }
-    for &b in rem {
-        let bits = b as u64;
-        h1 = (h1 ^ bits).wrapping_mul(0x100000001b3);
-        h2 = h2.wrapping_add(bits.wrapping_mul(0xbf58476d1ce4e5b9));
-    }
-    (src.len(), h1, h2)
-}
-
 /// CUDA fused dequant-GEMV supporting `BF16`, `F16`, `Q8_0`, and `Q4_0` via runtime `sm_50` PTX (*≧ω≦*).
 /// Returns `None` cleanly when CUDA is unavailable, below dispatch threshold, or for `Q4_K`/`Q6_K`/`Q5_0`/`Q5_K`/`NF4`/`F32`
 /// so CPU SIMD+Rayon fallback executes seamlessly.
@@ -13441,36 +13487,9 @@ pub fn cuda_quant_matvec_f32(
             )));
         }
 
-        let ptx = sess.ptx()?;
-        let func = match qtype {
-            QuantType::BF16 => ptx.quant_matvec_bf16,
-            QuantType::F16 => ptx.quant_matvec_f16,
-            QuantType::Q8_0 => ptx.quant_matvec_q8_0,
-            QuantType::Q4_0 => ptx.quant_matvec_q4_0,
-            _ => unreachable!("filtered above"),
-        };
-
         let mut _transient_w: Option<CudaDeviceBuf> = None;
         let d_w = if mat_data.len() <= VRAM_WEIGHT_CACHE_MAX_BYTES {
-            let key = hash_u8_slice(mat_data, qtype.to_tag() as u64);
-            if let Some(buf) = sess.state.weight_cache.get(&key) {
-                buf.ptr()
-            } else {
-                if sess.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
-                    || sess.state.weight_cache_bytes.saturating_add(mat_data.len())
-                        > VRAM_WEIGHT_CACHE_MAX_BYTES
-                {
-                    sess.state.weight_cache.clear();
-                    sess.state.weight_cache_bytes = 0;
-                }
-                let buf = sess.alloc_bytes(mat_data.len())?;
-                htod_bytes(sess.driver, buf.ptr(), mat_data)?;
-                let ptr = buf.ptr();
-                sess.state.weight_cache.insert(key, buf);
-                sess.state.weight_cache_bytes =
-                    sess.state.weight_cache_bytes.saturating_add(mat_data.len());
-                ptr
-            }
+            sess.upload_cached_bytes(mat_data, qtype.to_tag() as u64)?
         } else {
             let buf = sess.alloc_bytes(mat_data.len())?;
             htod_bytes(sess.driver, buf.ptr(), mat_data)?;
@@ -13481,28 +13500,36 @@ pub fn cuda_quant_matvec_f32(
 
         let d_x = sess.upload_f32(x)?;
         let d_out = sess.alloc_f32(rows)?;
-
-        let mut p_w = d_w;
-        let mut p_x = d_x.ptr();
-        let mut p_out = d_out.ptr();
-        let mut p_rows = rows as u64;
-        let mut p_cols = cols as u64;
-        let mut params: [*mut c_void; 5] = [
-            (&mut p_w as *mut CuDevicePtr).cast(),
-            (&mut p_x as *mut CuDevicePtr).cast(),
-            (&mut p_out as *mut CuDevicePtr).cast(),
-            (&mut p_rows as *mut u64).cast(),
-            (&mut p_cols as *mut u64).cast(),
-        ];
-
-        let grid_x = u32::try_from(rows).map_err(|_| {
-            OchreError::InvalidParameter("CUDA quant matvec row count exceeds u32 ( >_< )".into())
-        })?;
-        sess.launch_ptx_2d(func, grid_x, 128, 1, &mut params)?;
+        sess.quant_matvec_dev(d_w, d_x.ptr(), d_out.ptr(), rows, cols, qtype)?;
         sess.sync()?;
         sess.dtoh_f32(out, &d_out)?;
         Ok(())
     })
+}
+
+/// O(1) pointer + length + sampled-content hash for immutable quantized weight buffers (＾▽＾).
+/// Avoids scanning hundreds of megabytes on CPU per matvec while still detecting pointer reuse.
+#[inline]
+fn sample_hash_u8_slice(src: &[u8], tag: u64) -> (usize, u64, u64) {
+    let n = src.len();
+    let ptr = src.as_ptr() as u64;
+    let mut h1: u64 = 0xcbf29ce484222325 ^ tag.wrapping_mul(0x9e3779b97f4a7c15) ^ ptr;
+    let mut h2: u64 =
+        0x9e3779b97f4a7c15 ^ (n as u64).wrapping_mul(0x100000001b3) ^ ptr.rotate_left(27);
+    let sample_offsets = [0usize, n / 2, n.saturating_sub(64)];
+    for &start in &sample_offsets {
+        let end = (start + 64).min(n);
+        for chunk in src[start..end].chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            let w = u64::from_le_bytes(buf);
+            h1 = (h1 ^ w).wrapping_mul(0x100000001b3);
+            h2 = h2
+                .wrapping_add(w.rotate_left(19))
+                .wrapping_mul(0x9e3779b97f4a7c15);
+        }
+    }
+    (n, h1, h2)
 }
 
 /// Fast dual-64-bit content hash over an `f32` slice for VRAM weight caching (4 floats/iter).
