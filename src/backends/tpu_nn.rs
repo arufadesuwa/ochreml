@@ -9,9 +9,10 @@ use crate::backends::tpu::{
     PjrtBufferMemoryLayoutTiled, PjrtBufferMemoryLayoutUnion, PjrtBufferToHostBufferArgs,
     PjrtClient, PjrtClientAddressableDevicesArgs, PjrtClientBufferFromHostBufferArgs,
     PjrtClientCompileArgs, PjrtClientCreateArgs, PjrtClientDestroyArgs, PjrtDevice, PjrtError,
-    PjrtErrorDestroyArgs, PjrtEvent, PjrtEventAwaitArgs, PjrtEventDestroyArgs, PjrtExecuteOptions,
-    PjrtLoadedExecutable, PjrtLoadedExecutableExecuteArgs, PjrtPluginInitializeArgs, PjrtProgram,
-    next_pow2_dim, tpu_force_enabled,
+    PjrtErrorDestroyArgs, PjrtErrorMessageArgs, PjrtEvent, PjrtEventAwaitArgs,
+    PjrtEventDestroyArgs, PjrtExecuteOptions, PjrtLoadedExecutable,
+    PjrtLoadedExecutableExecuteArgs, PjrtPluginInitializeArgs, PjrtProgram, next_pow2_dim,
+    tpu_force_enabled,
 };
 use crate::error::{OchreError, OchreResult};
 use crate::nn::dtype::{bf16_to_f32, f32_to_bf16};
@@ -159,9 +160,31 @@ fn candidate_pjrt_paths() -> Vec<String> {
     paths
 }
 
-fn check_pjrt_err(api: &PjrtApiPrefix, err: *mut PjrtError) -> bool {
+fn take_pjrt_err_msg(api: &PjrtApiPrefix, err: *mut PjrtError) -> Option<String> {
     if err.is_null() {
-        return true;
+        return None;
+    }
+    let mut msg = String::from("PJRT error");
+    if let Some(msg_fn) = api.error_message {
+        let mut msg_args = PjrtErrorMessageArgs {
+            struct_size: std::mem::size_of::<PjrtErrorMessageArgs>(),
+            extension_start: ptr::null_mut(),
+            error: err,
+            message: ptr::null(),
+            message_size: 0,
+        };
+        // SAFETY: `err` is a valid non-null PJRT_Error returned by `api`.
+        unsafe { msg_fn(&mut msg_args) };
+        if !msg_args.message.is_null() && msg_args.message_size > 0 {
+            // SAFETY: PJRT guarantees `message` points to `message_size` valid bytes until destroyed.
+            let slice = unsafe {
+                std::slice::from_raw_parts(
+                    msg_args.message.cast::<u8>(),
+                    msg_args.message_size.min(512),
+                )
+            };
+            msg = String::from_utf8_lossy(slice).into_owned();
+        }
     }
     if let Some(destroy_fn) = api.error_destroy {
         let mut args = PjrtErrorDestroyArgs {
@@ -169,10 +192,14 @@ fn check_pjrt_err(api: &PjrtApiPrefix, err: *mut PjrtError) -> bool {
             extension_start: ptr::null_mut(),
             error: err,
         };
-        // SAFETY: `err` is a valid non-null PJRT_Error returned by `api`.
+        // SAFETY: `err` is valid and destroyed once.
         unsafe { destroy_fn(&mut args) };
     }
-    false
+    Some(msg)
+}
+
+fn check_pjrt_err(api: &PjrtApiPrefix, err: *mut PjrtError) -> bool {
+    take_pjrt_err_msg(api, err).is_none()
 }
 
 fn await_and_destroy_event(api: &PjrtApiPrefix, event: *mut PjrtEvent) -> bool {
@@ -337,23 +364,28 @@ fn get_tpu_nn_ctx() -> Option<&'static TpuNnContext> {
     TPU_NN_CTX.get_or_init(try_init_tpu_nn).as_ref()
 }
 
-fn get_or_compile(
+fn get_or_compile_result(
     ctx: &TpuNnContext,
     key: &str,
     mlir_src: &str,
-) -> Option<*mut PjrtLoadedExecutable> {
+) -> Result<*mut PjrtLoadedExecutable, String> {
     {
-        let cache = ctx.exec_cache.lock().ok()?;
+        let cache = ctx
+            .exec_cache
+            .lock()
+            .map_err(|_| "TPU exec cache mutex poisoned".to_string())?;
         if let Some(exec) = cache.get(key) {
-            return Some(exec.0);
+            return Ok(exec.0);
         }
     }
 
-    let code_cstr = CString::new(mlir_src).ok()?;
-    let format_cstr = CString::new("mlir").ok()?;
+    let code_cstr = CString::new(mlir_src).map_err(|_| "MLIR contains interior NUL".to_string())?;
+    let format_cstr = CString::new("mlir").map_err(|_| "format CString error".to_string())?;
     // SAFETY: `ctx.api.0` points to static PJRT C API table.
     let api = unsafe { &*ctx.api.0 };
-    let compile_fn = api.client_compile?;
+    let compile_fn = api
+        .client_compile
+        .ok_or_else(|| "PJRT_Client_Compile unavailable".to_string())?;
 
     let program = PjrtProgram {
         struct_size: std::mem::size_of::<PjrtProgram>(),
@@ -374,15 +406,26 @@ fn get_or_compile(
     };
     // SAFETY: Compiling StableHLO MLIR module with valid PJRT client and options proto.
     let err = unsafe { compile_fn(&mut compile_args) };
-    if !check_pjrt_err(api, err) || compile_args.executable.is_null() {
-        return None;
+    if let Some(msg) = take_pjrt_err_msg(api, err) {
+        return Err(msg);
+    }
+    if compile_args.executable.is_null() {
+        return Err("PJRT_Client_Compile returned null executable".to_string());
     }
 
     let exec_ptr = compile_args.executable;
     if let Ok(mut cache) = ctx.exec_cache.lock() {
         cache.insert(key.to_string(), SendExecutable(exec_ptr));
     }
-    Some(exec_ptr)
+    Ok(exec_ptr)
+}
+
+fn get_or_compile(
+    ctx: &TpuNnContext,
+    key: &str,
+    mlir_src: &str,
+) -> Option<*mut PjrtLoadedExecutable> {
+    get_or_compile_result(ctx, key, mlir_src).ok()
 }
 
 fn upload_raw_buffer(
@@ -641,9 +684,9 @@ impl TpuSession {
         inputs: &[&TpuHbmBuffer],
         out_specs: &[(Vec<i64>, bool)],
     ) -> OchreResult<Vec<TpuHbmBuffer>> {
-        let exec = get_or_compile(self.ctx, cache_key, mlir_src).ok_or_else(|| {
+        let exec = get_or_compile_result(self.ctx, cache_key, mlir_src).map_err(|reason| {
             OchreError::DeviceError(format!(
-                "TPU StableHLO compile failed for '{cache_key}' (´；ω；`)"
+                "TPU StableHLO compile failed for '{cache_key}': {reason} (´；ω；`)"
             ))
         })?;
         let api = self.api();
