@@ -812,3 +812,74 @@ def test_mcp_llm_finetune_guardrails_and_zero_stdout(tmp_path: Path):
     t_names = {x["name"] for x in nn_cat["nn"]["transformer_and_lora"]}
     assert {"AdamW8bit", "Muon"}.issubset(opt_names)
     assert "TokenDataset" in t_names
+
+
+def test_train_dataset_and_train_lora_dataset_persistent_streaming(tmp_path: Path):
+    """Verify persistent zero-GIL `train_dataset()` and `train_lora_dataset()` over `.bin` TokenDataset."""
+    vocab_size = 64
+    seq_len = 8
+    batch_size = 2
+    # Repeating structured token stream so loss drops reliably across steps
+    pattern = [i % vocab_size for i in range(1, 33)]
+    tokens = (pattern * 20)[:640]
+    bin_path = tmp_path / "train_u16.bin"
+    bin_path.write_bytes(struct.pack(f"<{len(tokens)}H", *tokens))
+
+    ds = nn.TokenDataset.from_bin(
+        str(bin_path),
+        dtype="u16",
+        seq_len=seq_len,
+        batch_size=batch_size,
+        shuffle=False,
+        seed=42,
+    )
+    model = nn.CausalLM(
+        vocab_size=vocab_size,
+        d_model=32,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        ffn_hidden_dim=64,
+        max_seq_len=32,
+        dtype="float32",
+        device="cpu",
+        seed=42,
+    )
+    losses = model.train_dataset(
+        ds,
+        steps=10,
+        lr=1e-2,
+        warmup_steps=2,
+        min_lr=1e-3,
+        checkpoint=True,
+        grad_accum_steps=2,
+        chunk_tokens=4,
+    )
+    assert len(losses) == 10
+    assert all(math.isfinite(x) for x in losses)
+    assert losses[-1] < losses[0], f"train_dataset loss did not drop: {losses}"
+    assert ds.checkpoint_offset() == 10
+
+    # Persistent QLoRA streaming over TokenDataset on NF4 Compact model
+    ds_lora = nn.TokenDataset.from_bin(
+        str(bin_path),
+        dtype="u16",
+        seq_len=seq_len,
+        batch_size=batch_size,
+        shuffle=False,
+        seed=7,
+    )
+    model.attach_lora(rank=4, alpha=8.0, seed=42)
+    lora_losses = model.train_lora_dataset(
+        ds_lora,
+        steps=8,
+        lr=5e-3,
+        checkpoint=True,
+        grad_accum_steps=1,
+        chunk_tokens=4,
+        optimizer="adamw8bit",
+    )
+    assert len(lora_losses) == 8
+    assert all(math.isfinite(x) for x in lora_losses)
+    assert lora_losses[-1] < lora_losses[0], f"train_lora_dataset loss did not drop: {lora_losses}"
+    assert ds_lora.checkpoint_offset() == 8

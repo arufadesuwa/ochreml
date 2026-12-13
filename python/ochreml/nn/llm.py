@@ -1042,6 +1042,43 @@ class CausalLM(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
         return losses
 
+    def train_dataset(
+        self,
+        dataset: TokenDataset,
+        steps: int = 1,
+        lr: float = 1e-3,
+        weight_decay: float = 0.0,
+        grad_clip: Optional[float] = None,
+        checkpoint: bool = False,
+        grad_accum_steps: int = 1,
+        warmup_steps: int = 0,
+        min_lr: Optional[float] = None,
+        chunk_tokens: int = 64,
+        use_loss_scaler: bool = False,
+    ) -> List[float]:
+        """Run persistent zero-GIL multi-step AdamW training directly over a streaming `TokenDataset` (*≧ω≦*).
+
+        On CUDA GPUs, model weights and AdamW momentum states remain resident in VRAM across all
+        `steps` batches without per-step host↔GPU weight round-trips.
+        """
+        losses = list(
+            self._rust.train_dataset(
+                dataset._rust,
+                steps=int(steps),
+                lr=float(lr),
+                weight_decay=float(weight_decay),
+                grad_clip=float(grad_clip) if grad_clip is not None else None,
+                checkpoint=bool(checkpoint),
+                grad_accum_steps=int(grad_accum_steps),
+                warmup_steps=int(warmup_steps),
+                min_lr=float(min_lr) if min_lr is not None else None,
+                chunk_tokens=int(chunk_tokens),
+                use_loss_scaler=bool(use_loss_scaler),
+            )
+        )
+        self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
+        return losses
+
     def attach_lora(
         self,
         rank: int = 8,
@@ -1083,6 +1120,43 @@ class CausalLM(Module):
                 targets,
                 batch=int(batch) if batch is not None else None,
                 seq_len=int(seq_len) if seq_len is not None else None,
+                steps=int(steps),
+                lr=float(lr),
+                min_lr=float(min_lr) if min_lr is not None else None,
+                warmup_steps=int(warmup_steps),
+                weight_decay=float(weight_decay),
+                grad_clip=float(grad_clip) if grad_clip is not None else None,
+                checkpoint=bool(checkpoint),
+                grad_accum_steps=int(grad_accum_steps),
+                chunk_tokens=int(chunk_tokens),
+                optimizer=str(optimizer),
+                use_loss_scaler=bool(use_loss_scaler),
+            )
+        )
+
+    def train_lora_dataset(
+        self,
+        dataset: TokenDataset,
+        steps: int = 1,
+        lr: float = 2e-4,
+        min_lr: Optional[float] = None,
+        warmup_steps: int = 0,
+        weight_decay: float = 0.01,
+        grad_clip: Optional[float] = 1.0,
+        checkpoint: bool = True,
+        grad_accum_steps: int = 1,
+        chunk_tokens: int = 64,
+        optimizer: str = "adamw8bit",
+        use_loss_scaler: bool = False,
+    ) -> List[float]:
+        """Run persistent zero-GIL QLoRA fine-tuning directly over a streaming `TokenDataset` (*≧ω≦*).
+
+        On CUDA GPUs, compact frozen base weights (`NF4`/`Q4_0`/`Q4_K`/`Q8_0`/`BF16`/`F16`) and
+        trainable LoRA adapters remain resident in VRAM across all `steps` batches.
+        """
+        return list(
+            self._rust.train_lora_dataset(
+                dataset._rust,
                 steps=int(steps),
                 lr=float(lr),
                 min_lr=float(min_lr) if min_lr is not None else None,

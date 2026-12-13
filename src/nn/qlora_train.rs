@@ -9,6 +9,7 @@ use crate::nn::attention::{
     RoPE, flash_attention_backward_into, flash_attention_forward_strided_into,
     transpose_bhsd_to_bshd_into, transpose_bshd_to_bhsd_into,
 };
+use crate::nn::dataset::TokenDataset;
 use crate::nn::gemm_f32::sgemm;
 use crate::nn::lora::{CausalLMLoRA, LayerLoRAAdapters, LoRAAdapterMatrix};
 use crate::nn::losses::ChunkedLinearCrossEntropy;
@@ -25,6 +26,8 @@ use crate::nn::transformer::{
 use crate::backends::cuda_nn;
 #[cfg(feature = "cuda-dynamic")]
 use crate::backends::nccl;
+#[cfg(feature = "cuda-dynamic")]
+use crate::nn::qlora_cuda::{self, QLoRABatchSource};
 
 /// Optimizer choice for QLoRA adapter updates (＾ω＾).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,23 +75,23 @@ impl Default for LoRATrainOptions {
 }
 
 #[derive(Clone, Copy, Default)]
-struct LayerGradSlots {
-    q: Option<(usize, usize)>,
-    k: Option<(usize, usize)>,
-    v: Option<(usize, usize)>,
-    o: Option<(usize, usize)>,
-    gate: Option<(usize, usize)>,
-    up: Option<(usize, usize)>,
-    down: Option<(usize, usize)>,
+pub(crate) struct LayerGradSlots {
+    pub(crate) q: Option<(usize, usize)>,
+    pub(crate) k: Option<(usize, usize)>,
+    pub(crate) v: Option<(usize, usize)>,
+    pub(crate) o: Option<(usize, usize)>,
+    pub(crate) gate: Option<(usize, usize)>,
+    pub(crate) up: Option<(usize, usize)>,
+    pub(crate) down: Option<(usize, usize)>,
 }
 
-struct LoRAGradMap {
-    layers: Vec<LayerGradSlots>,
-    num_vecs: usize,
+pub(crate) struct LoRAGradMap {
+    pub(crate) layers: Vec<LayerGradSlots>,
+    pub(crate) num_vecs: usize,
 }
 
 impl LoRAGradMap {
-    fn from_lora(lora: &CausalLMLoRA) -> Self {
+    pub(crate) fn from_lora(lora: &CausalLMLoRA) -> Self {
         let mut idx = 0usize;
         let mut layers = Vec::with_capacity(lora.layers.len());
         let mut next_pair = |present: bool| -> Option<(usize, usize)> {
@@ -118,7 +121,7 @@ impl LoRAGradMap {
         }
     }
 
-    fn alloc_grads(&self, lora: &CausalLMLoRA) -> Vec<Vec<f32>> {
+    pub(crate) fn alloc_grads(&self, lora: &CausalLMLoRA) -> Vec<Vec<f32>> {
         let mut grads = Vec::with_capacity(self.num_vecs);
         for l in &lora.layers {
             for a in [
@@ -314,14 +317,14 @@ impl QLoRAWorkspace {
     }
 }
 
-enum LoRAOptimizer {
+pub(crate) enum LoRAOptimizer {
     AdamW8bit(AdamW8bit),
     AdamW(AdamW),
     Muon(Muon),
 }
 
 impl LoRAOptimizer {
-    fn new(kind: LoRAOptimizerKind, lr: f32, weight_decay: f32) -> OchreResult<Self> {
+    pub(crate) fn new(kind: LoRAOptimizerKind, lr: f32, weight_decay: f32) -> OchreResult<Self> {
         match kind {
             LoRAOptimizerKind::AdamW8bit => {
                 Ok(Self::AdamW8bit(AdamW8bit::with_lr(lr, weight_decay)?))
@@ -335,7 +338,7 @@ impl LoRAOptimizer {
         }
     }
 
-    fn set_lr(&mut self, lr: f32) {
+    pub(crate) fn set_lr(&mut self, lr: f32) {
         match self {
             Self::AdamW8bit(o) => o.set_lr(lr),
             Self::AdamW(o) => o.lr = lr,
@@ -343,7 +346,11 @@ impl LoRAOptimizer {
         }
     }
 
-    fn step_lora(&mut self, lora: &mut CausalLMLoRA, grads: &[Vec<f32>]) -> OchreResult<()> {
+    pub(crate) fn step_lora(
+        &mut self,
+        lora: &mut CausalLMLoRA,
+        grads: &[Vec<f32>],
+    ) -> OchreResult<()> {
         let grad_refs: Vec<&[f32]> = grads.iter().map(Vec::as_slice).collect();
         let (mut param_slices, shapes) = lora.flat_params_mut_and_shapes();
         match self {
@@ -357,12 +364,12 @@ impl LoRAOptimizer {
     }
 }
 
-enum FrozenLayerRef<'a> {
+pub(crate) enum FrozenLayerRef<'a> {
     Compact(&'a CompactBlock),
     Trainable(&'a CausalLMBlock),
 }
 
-enum FrozenProj<'a> {
+pub(crate) enum FrozenProj<'a> {
     Quant(&'a QuantizedMatrix),
     Dense {
         weight: &'a [f32],
@@ -405,63 +412,63 @@ impl<'a> FrozenProj<'a> {
 }
 
 impl<'a> FrozenLayerRef<'a> {
-    fn attn_norm(&self) -> &[f32] {
+    pub(crate) fn attn_norm(&self) -> &[f32] {
         match self {
             Self::Compact(b) => &b.attn_norm,
             Self::Trainable(b) => &b.attn_norm.gamma.data,
         }
     }
 
-    fn ffn_norm(&self) -> &[f32] {
+    pub(crate) fn ffn_norm(&self) -> &[f32] {
         match self {
             Self::Compact(b) => &b.ffn_norm,
             Self::Trainable(b) => &b.ffn_norm.gamma.data,
         }
     }
 
-    fn q_bias(&self) -> Option<&[f32]> {
+    pub(crate) fn q_bias(&self) -> Option<&[f32]> {
         match self {
             Self::Compact(b) => b.q_bias.as_deref(),
             Self::Trainable(b) => b.attn.q_proj.bias.as_ref().map(|t| t.data.as_slice()),
         }
     }
 
-    fn k_bias(&self) -> Option<&[f32]> {
+    pub(crate) fn k_bias(&self) -> Option<&[f32]> {
         match self {
             Self::Compact(b) => b.k_bias.as_deref(),
             Self::Trainable(b) => b.attn.k_proj.bias.as_ref().map(|t| t.data.as_slice()),
         }
     }
 
-    fn v_bias(&self) -> Option<&[f32]> {
+    pub(crate) fn v_bias(&self) -> Option<&[f32]> {
         match self {
             Self::Compact(b) => b.v_bias.as_deref(),
             Self::Trainable(b) => b.attn.v_proj.bias.as_ref().map(|t| t.data.as_slice()),
         }
     }
 
-    fn o_bias(&self) -> Option<&[f32]> {
+    pub(crate) fn o_bias(&self) -> Option<&[f32]> {
         match self {
             Self::Compact(b) => b.o_bias.as_deref(),
             Self::Trainable(b) => b.attn.o_proj.bias.as_ref().map(|t| t.data.as_slice()),
         }
     }
 
-    fn q_norm(&self) -> Option<&[f32]> {
+    pub(crate) fn q_norm(&self) -> Option<&[f32]> {
         match self {
             Self::Compact(b) => b.q_norm.as_deref(),
             Self::Trainable(_) => None,
         }
     }
 
-    fn k_norm(&self) -> Option<&[f32]> {
+    pub(crate) fn k_norm(&self) -> Option<&[f32]> {
         match self {
             Self::Compact(b) => b.k_norm.as_deref(),
             Self::Trainable(_) => None,
         }
     }
 
-    fn q_proj(&self) -> FrozenProj<'a> {
+    pub(crate) fn q_proj(&self) -> FrozenProj<'a> {
         match self {
             Self::Compact(b) => FrozenProj::Quant(&b.q_proj),
             Self::Trainable(b) => FrozenProj::Dense {
@@ -472,7 +479,7 @@ impl<'a> FrozenLayerRef<'a> {
         }
     }
 
-    fn k_proj(&self) -> FrozenProj<'a> {
+    pub(crate) fn k_proj(&self) -> FrozenProj<'a> {
         match self {
             Self::Compact(b) => FrozenProj::Quant(&b.k_proj),
             Self::Trainable(b) => FrozenProj::Dense {
@@ -483,7 +490,7 @@ impl<'a> FrozenLayerRef<'a> {
         }
     }
 
-    fn v_proj(&self) -> FrozenProj<'a> {
+    pub(crate) fn v_proj(&self) -> FrozenProj<'a> {
         match self {
             Self::Compact(b) => FrozenProj::Quant(&b.v_proj),
             Self::Trainable(b) => FrozenProj::Dense {
@@ -494,7 +501,7 @@ impl<'a> FrozenLayerRef<'a> {
         }
     }
 
-    fn o_proj(&self) -> FrozenProj<'a> {
+    pub(crate) fn o_proj(&self) -> FrozenProj<'a> {
         match self {
             Self::Compact(b) => FrozenProj::Quant(&b.o_proj),
             Self::Trainable(b) => FrozenProj::Dense {
@@ -505,7 +512,7 @@ impl<'a> FrozenLayerRef<'a> {
         }
     }
 
-    fn w_gate(&self) -> FrozenProj<'a> {
+    pub(crate) fn w_gate(&self) -> FrozenProj<'a> {
         match self {
             Self::Compact(b) => FrozenProj::Quant(&b.w_gate),
             Self::Trainable(b) => FrozenProj::Dense {
@@ -516,7 +523,7 @@ impl<'a> FrozenLayerRef<'a> {
         }
     }
 
-    fn w_up(&self) -> FrozenProj<'a> {
+    pub(crate) fn w_up(&self) -> FrozenProj<'a> {
         match self {
             Self::Compact(b) => FrozenProj::Quant(&b.w_up),
             Self::Trainable(b) => FrozenProj::Dense {
@@ -527,7 +534,7 @@ impl<'a> FrozenLayerRef<'a> {
         }
     }
 
-    fn w_down(&self) -> FrozenProj<'a> {
+    pub(crate) fn w_down(&self) -> FrozenProj<'a> {
         match self {
             Self::Compact(b) => FrozenProj::Quant(&b.w_down),
             Self::Trainable(b) => FrozenProj::Dense {
@@ -539,14 +546,17 @@ impl<'a> FrozenLayerRef<'a> {
     }
 }
 
-struct FrozenModelView<'a> {
+pub(crate) struct FrozenModelView<'a> {
     config: &'a CausalLMConfig,
     weights: &'a CausalLMWeights,
     rope_fallback: Option<RoPE>,
 }
 
 impl<'a> FrozenModelView<'a> {
-    fn new(config: &'a CausalLMConfig, weights: &'a CausalLMWeights) -> OchreResult<Self> {
+    pub(crate) fn new(
+        config: &'a CausalLMConfig,
+        weights: &'a CausalLMWeights,
+    ) -> OchreResult<Self> {
         let rope_fallback = match weights {
             CausalLMWeights::Compact(_) => None,
             CausalLMWeights::Trainable(t) => {
@@ -574,7 +584,7 @@ impl<'a> FrozenModelView<'a> {
         })
     }
 
-    fn has_qk_norm(&self) -> bool {
+    pub(crate) fn has_qk_norm(&self) -> bool {
         match self.weights {
             CausalLMWeights::Compact(c) => c
                 .layers
@@ -584,7 +594,7 @@ impl<'a> FrozenModelView<'a> {
         }
     }
 
-    fn embed_tokens(&self, input_ids: &[usize], out: &mut [f32]) -> OchreResult<()> {
+    pub(crate) fn embed_tokens(&self, input_ids: &[usize], out: &mut [f32]) -> OchreResult<()> {
         let d_model = self.config.d_model;
         match self.weights {
             CausalLMWeights::Compact(c) => {
@@ -598,14 +608,14 @@ impl<'a> FrozenModelView<'a> {
         }
     }
 
-    fn layer(&self, idx: usize) -> FrozenLayerRef<'a> {
+    pub(crate) fn layer(&self, idx: usize) -> FrozenLayerRef<'a> {
         match self.weights {
             CausalLMWeights::Compact(c) => FrozenLayerRef::Compact(&c.layers[idx]),
             CausalLMWeights::Trainable(t) => FrozenLayerRef::Trainable(&t.layers[idx]),
         }
     }
 
-    fn layer_rope(&self, idx: usize) -> Option<&RoPE> {
+    pub(crate) fn layer_rope(&self, idx: usize) -> Option<&RoPE> {
         match self.weights {
             CausalLMWeights::Compact(c) => Some(&c.rope),
             CausalLMWeights::Trainable(t) => t.layers[idx]
@@ -616,7 +626,7 @@ impl<'a> FrozenModelView<'a> {
         }
     }
 
-    fn final_norm(&self) -> &[f32] {
+    pub(crate) fn final_norm(&self) -> &[f32] {
         match self.weights {
             CausalLMWeights::Compact(c) => &c.final_norm,
             CausalLMWeights::Trainable(t) => &t.final_norm.gamma.data,
@@ -1441,8 +1451,29 @@ pub fn train_lora_steps(
 
         let config = &model.config;
         let device = &model.device;
-        let view = FrozenModelView::new(config, &model.weights)?;
         let grad_map = LoRAGradMap::from_lora(&lora);
+
+        #[cfg(feature = "cuda-dynamic")]
+        if let DeviceType::Gpu(gpu_id) = *device
+            && let Some(res) = qlora_cuda::run_qlora_cuda_vram(
+                gpu_id,
+                config,
+                &model.weights,
+                &mut lora,
+                &grad_map,
+                opts,
+                QLoRABatchSource::Fixed {
+                    input_ids,
+                    targets,
+                    batch,
+                    seq_len,
+                },
+            )
+        {
+            return res;
+        }
+
+        let view = FrozenModelView::new(config, &model.weights)?;
         let chunked_ce = ChunkedLinearCrossEntropy::new(opts.chunk_tokens, 0.0, None)?;
         let with_qk_norm = view.has_qk_norm();
 
@@ -1579,6 +1610,149 @@ pub fn train_lora_steps(
                 targets,
                 batch,
                 seq_len,
+                step,
+                opts.grad_accum_steps,
+                opts.checkpoint,
+                scaler_scale,
+                device,
+                &mut ws,
+                &mut grads,
+            )?;
+            loss_history.push(step_loss);
+
+            let all_finite = loss_scaler.unscale_and_check_vecs(&mut grads);
+            loss_scaler.update(!all_finite);
+            if !all_finite {
+                continue;
+            }
+            if let Some(max_norm) = opts.grad_clip {
+                clip_grad_vecs_inplace(&mut grads, max_norm);
+            }
+            optimizer.step_lora(&mut lora, &grads)?;
+        }
+
+        Ok(loss_history)
+    })();
+
+    model.lora = Some(lora);
+    result
+}
+
+/// Runs persistent QLoRA fine-tuning for `opts.steps` steps directly over a streaming
+/// [`TokenDataset`], keeping frozen base weights, LoRA adapters, and optimizer state persistent
+/// across all steps (VRAM-resident on CUDA GPUs, zero-copy streaming on CPU) (*≧ω≦*).
+pub fn train_lora_dataset(
+    model: &mut CausalLM,
+    dataset: &mut TokenDataset,
+    opts: &LoRATrainOptions,
+) -> OchreResult<Vec<f32>> {
+    validate_lora_train_options(opts)?;
+    if dataset.is_empty() {
+        return Err(OchreError::InvalidParameter(
+            "TokenDataset is empty; cannot run train_lora_dataset ( >_< )".to_string(),
+        ));
+    }
+    let batch = dataset.batch_size();
+    let seq_len = dataset.seq_len();
+    if seq_len == 0 || seq_len > model.config.max_seq_len {
+        return Err(OchreError::InvalidParameter(format!(
+            "TokenDataset seq_len={seq_len} exceeds model.max_seq_len={} ( >_< )",
+            model.config.max_seq_len
+        )));
+    }
+
+    let mut lora = model.lora.take().ok_or_else(|| {
+        OchreError::InvalidParameter(
+            "CausalLM has no attached LoRA adapters; call attach_lora() first ( >_< )".to_string(),
+        )
+    })?;
+
+    let result = (|| -> OchreResult<Vec<f32>> {
+        if lora.layers.len() != model.config.num_layers {
+            return Err(OchreError::InvalidParameter(format!(
+                "Attached CausalLMLoRA layer count {} != config.num_layers {} ( >_< )",
+                lora.layers.len(),
+                model.config.num_layers
+            )));
+        }
+        if lora.num_parameters() == 0 {
+            return Err(OchreError::InvalidParameter(
+                "Attached CausalLMLoRA has 0 trainable parameters ( >_< )".to_string(),
+            ));
+        }
+
+        let config = &model.config;
+        let device = &model.device;
+        let grad_map = LoRAGradMap::from_lora(&lora);
+
+        #[cfg(feature = "cuda-dynamic")]
+        if let DeviceType::Gpu(gpu_id) = *device
+            && let Some(res) = qlora_cuda::run_qlora_cuda_vram(
+                gpu_id,
+                config,
+                &model.weights,
+                &mut lora,
+                &grad_map,
+                opts,
+                QLoRABatchSource::Dataset(dataset),
+            )
+        {
+            return res;
+        }
+
+        let view = FrozenModelView::new(config, &model.weights)?;
+        let chunked_ce = ChunkedLinearCrossEntropy::new(opts.chunk_tokens, 0.0, None)?;
+        let with_qk_norm = view.has_qk_norm();
+        let mut optimizer = LoRAOptimizer::new(opts.optimizer, opts.lr, opts.weight_decay)?;
+        let mut loss_scaler = if opts.use_loss_scaler {
+            DynamicLossScaler::default_enabled()
+        } else {
+            DynamicLossScaler::disabled()
+        };
+        let micro_batch = if batch.is_multiple_of(opts.grad_accum_steps) {
+            batch / opts.grad_accum_steps
+        } else {
+            1
+        };
+        let mut ws =
+            QLoRAWorkspace::new(config, micro_batch, seq_len, opts.checkpoint, with_qk_norm);
+        let mut grads = grad_map.alloc_grads(&lora);
+        let mut loss_history = Vec::with_capacity(opts.steps);
+
+        for step in 0..opts.steps {
+            let tok_batch = match dataset.next_batch()? {
+                Some(b) => b,
+                None => {
+                    dataset.reset();
+                    dataset.next_batch()?.ok_or_else(|| {
+                        OchreError::InvalidParameter(
+                            "TokenDataset yielded 0 batches ( >_< )".into(),
+                        )
+                    })?
+                }
+            };
+            validate_lm_training_inputs(
+                config,
+                &tok_batch.input_ids,
+                &tok_batch.targets,
+                tok_batch.batch,
+                tok_batch.seq_len,
+            )?;
+
+            let step_lr =
+                compute_step_lr(opts.lr, opts.min_lr, opts.warmup_steps, opts.steps, step)?;
+            optimizer.set_lr(step_lr);
+            let scaler_scale = loss_scaler.current_scale();
+
+            let step_loss = run_grad_accum_qlora(
+                &view,
+                &lora,
+                &grad_map,
+                &chunked_ce,
+                &tok_batch.input_ids,
+                &tok_batch.targets,
+                tok_batch.batch,
+                tok_batch.seq_len,
                 step,
                 opts.grad_accum_steps,
                 opts.checkpoint,

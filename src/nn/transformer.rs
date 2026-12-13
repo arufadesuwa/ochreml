@@ -2756,14 +2756,118 @@ impl CausalLM {
                 DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
                 _ => 0,
             };
-            if let Some(res) = trainable
-                .train_steps_cuda_vram(&config, gpu_id, input_ids, targets, batch, seq_len, opts)
-            {
+            if let Some(res) = trainable.train_steps_cuda_vram(
+                &config,
+                gpu_id,
+                LmBatchSource::Fixed {
+                    input_ids,
+                    targets,
+                    batch,
+                    seq_len,
+                },
+                opts,
+            ) {
                 return res;
             }
         }
 
-        trainable.train_steps_cpu(&config, input_ids, targets, batch, seq_len, opts)
+        trainable.train_steps_cpu(
+            &config,
+            LmBatchSource::Fixed {
+                input_ids,
+                targets,
+                batch,
+                seq_len,
+            },
+            opts,
+        )
+    }
+
+    /// Persistent multi-step training directly over a streaming [`crate::nn::dataset::TokenDataset`].
+    /// On CUDA GPUs, model weights and AdamW first/second moments (`m`, `v`) remain resident in VRAM
+    /// across all `opts.steps` batches without per-step host transfers (*≧ω≦*).
+    pub fn train_dataset(
+        &mut self,
+        dataset: &mut crate::nn::dataset::TokenDataset,
+        opts: &TrainStepsOptions,
+    ) -> OchreResult<Vec<f32>> {
+        validate_train_steps_options(opts)?;
+        if dataset.is_empty() {
+            return Err(OchreError::InvalidParameter(
+                "TokenDataset is empty; cannot run CausalLM::train_dataset ( >_< )".to_string(),
+            ));
+        }
+        let seq_len = dataset.seq_len();
+        if seq_len == 0 || seq_len > self.config.max_seq_len {
+            return Err(OchreError::InvalidParameter(format!(
+                "TokenDataset seq_len={seq_len} exceeds model.max_seq_len={} ( >_< )",
+                self.config.max_seq_len
+            )));
+        }
+        if self.has_linear_bias() {
+            return Err(OchreError::InvalidParameter(
+                "CausalLM::train_dataset does not support biased Linear layers ( >_< )".to_string(),
+            ));
+        }
+
+        let config = self.config.clone();
+        #[cfg(feature = "cuda-dynamic")]
+        let device = self.device.clone();
+        let trainable = match &mut self.weights {
+            CausalLMWeights::Trainable(arc_t) => Arc::make_mut(arc_t),
+            CausalLMWeights::Compact(_) => {
+                return Err(OchreError::InvalidParameter(
+                    "CausalLM::train_dataset is only supported for Trainable CausalLM models; use train_lora_dataset for Compact models ( >_< )".to_string(),
+                ));
+            }
+        };
+
+        #[cfg(feature = "cuda-dynamic")]
+        if matches!(device, DeviceType::Gpu(_) | DeviceType::MultiGpu(_)) {
+            let gpu_id = match &device {
+                DeviceType::Gpu(id) => *id,
+                DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
+                _ => 0,
+            };
+            if let Some(res) = trainable.train_steps_cuda_vram(
+                &config,
+                gpu_id,
+                LmBatchSource::Dataset(dataset),
+                opts,
+            ) {
+                return res;
+            }
+        }
+
+        trainable.train_steps_cpu(&config, LmBatchSource::Dataset(dataset), opts)
+    }
+
+    /// Persistent QLoRA fine-tuning directly over a streaming [`crate::nn::dataset::TokenDataset`] (*≧ω≦*).
+    pub fn train_lora_dataset(
+        &mut self,
+        dataset: &mut crate::nn::dataset::TokenDataset,
+        opts: &crate::nn::qlora_train::LoRATrainOptions,
+    ) -> OchreResult<Vec<f32>> {
+        crate::nn::qlora_train::train_lora_dataset(self, dataset, opts)
+    }
+}
+
+enum LmBatchSource<'a> {
+    Fixed {
+        input_ids: &'a [usize],
+        targets: &'a [usize],
+        batch: usize,
+        seq_len: usize,
+    },
+    Dataset(&'a mut crate::nn::dataset::TokenDataset),
+}
+
+impl<'a> LmBatchSource<'a> {
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Fixed { batch, seq_len, .. } => (*batch, *seq_len),
+            Self::Dataset(ds) => (ds.batch_size(), ds.seq_len()),
+        }
     }
 }
 
@@ -3667,12 +3771,10 @@ impl TrainableCausalWeights {
     fn train_steps_cpu(
         &mut self,
         config: &CausalLMConfig,
-        input_ids: &[usize],
-        targets: &[usize],
-        batch: usize,
-        seq_len: usize,
+        mut source: LmBatchSource<'_>,
         opts: &TrainStepsOptions,
     ) -> OchreResult<Vec<f32>> {
+        let (batch, seq_len) = source.dims();
         let micro_batch = if batch.is_multiple_of(opts.grad_accum_steps) {
             batch / opts.grad_accum_steps
         } else {
@@ -3695,14 +3797,49 @@ impl TrainableCausalWeights {
         let mut loss_history = Vec::with_capacity(opts.steps);
 
         for step in 0..opts.steps {
+            let owned_batch;
+            let (step_ids, step_tgts, step_batch): (&[usize], &[usize], usize) = match &mut source {
+                LmBatchSource::Fixed {
+                    input_ids,
+                    targets,
+                    batch,
+                    ..
+                } => (*input_ids, *targets, *batch),
+                LmBatchSource::Dataset(ds) => {
+                    let b = match ds.next_batch()? {
+                        Some(b) => b,
+                        None => {
+                            ds.reset();
+                            ds.next_batch()?.ok_or_else(|| {
+                                OchreError::InvalidParameter(
+                                    "TokenDataset yielded 0 batches ( >_< )".into(),
+                                )
+                            })?
+                        }
+                    };
+                    validate_lm_training_inputs(
+                        config,
+                        &b.input_ids,
+                        &b.targets,
+                        b.batch,
+                        b.seq_len,
+                    )?;
+                    owned_batch = b;
+                    (
+                        owned_batch.input_ids.as_slice(),
+                        owned_batch.targets.as_slice(),
+                        owned_batch.batch,
+                    )
+                }
+            };
             let step_lr =
                 compute_step_lr(opts.lr, opts.min_lr, opts.warmup_steps, opts.steps, step)?;
             let step_loss = self.compute_grad_accum_cpu(
                 config,
                 &chunked_ce,
-                input_ids,
-                targets,
-                batch,
+                step_ids,
+                step_tgts,
+                step_batch,
                 seq_len,
                 step,
                 opts.grad_accum_steps,
@@ -3893,12 +4030,10 @@ impl TrainableCausalWeights {
         &mut self,
         config: &CausalLMConfig,
         gpu_id: usize,
-        input_ids: &[usize],
-        targets: &[usize],
-        batch: usize,
-        seq_len: usize,
+        mut source: LmBatchSource<'_>,
         opts: &TrainStepsOptions,
     ) -> Option<OchreResult<Vec<f32>>> {
+        let (batch, seq_len) = source.dims();
         let micro_batch = if batch.is_multiple_of(opts.grad_accum_steps) {
             batch / opts.grad_accum_steps
         } else {
@@ -4266,11 +4401,48 @@ impl TrainableCausalWeights {
                 }
                 sess.fill_f32(d_step_loss.ptr(), 0.0, 1)?;
 
+                let owned_batch;
+                let (step_ids, step_tgts, step_batch): (&[usize], &[usize], usize) =
+                    match &mut source {
+                        LmBatchSource::Fixed {
+                            input_ids,
+                            targets,
+                            batch,
+                            ..
+                        } => (*input_ids, *targets, *batch),
+                        LmBatchSource::Dataset(ds) => {
+                            let b = match ds.next_batch()? {
+                                Some(b) => b,
+                                None => {
+                                    ds.reset();
+                                    ds.next_batch()?.ok_or_else(|| {
+                                        OchreError::InvalidParameter(
+                                            "TokenDataset yielded 0 batches ( >_< )".into(),
+                                        )
+                                    })?
+                                }
+                            };
+                            validate_lm_training_inputs(
+                                config,
+                                &b.input_ids,
+                                &b.targets,
+                                b.batch,
+                                b.seq_len,
+                            )?;
+                            owned_batch = b;
+                            (
+                                owned_batch.input_ids.as_slice(),
+                                owned_batch.targets.as_slice(),
+                                owned_batch.batch,
+                            )
+                        }
+                    };
+
                 for micro_step in 0..opts.grad_accum_steps {
                     let (m_ids, m_tgts, _) = select_micro_batch(
-                        input_ids,
-                        targets,
-                        batch,
+                        step_ids,
+                        step_tgts,
+                        step_batch,
                         seq_len,
                         opts.grad_accum_steps,
                         step,
@@ -6251,7 +6423,12 @@ struct CudaCompactDecodeState {
 fn is_cuda_compact_qtype(qt: QuantType) -> bool {
     matches!(
         qt,
-        QuantType::BF16 | QuantType::F16 | QuantType::Q8_0 | QuantType::Q4_0
+        QuantType::BF16
+            | QuantType::F16
+            | QuantType::Q8_0
+            | QuantType::Q4_0
+            | QuantType::NF4
+            | QuantType::Q4_K
     )
 }
 

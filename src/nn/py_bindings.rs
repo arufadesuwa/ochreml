@@ -3541,6 +3541,46 @@ impl PyCausalLM {
         Ok(losses)
     }
 
+    #[pyo3(signature = (dataset, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_dataset(
+        &self,
+        py: Python<'_>,
+        dataset: &mut PyTokenDataset,
+        steps: usize,
+        lr: f32,
+        weight_decay: f32,
+        grad_clip: Option<f32>,
+        checkpoint: bool,
+        grad_accum_steps: usize,
+        warmup_steps: usize,
+        min_lr: Option<f32>,
+        chunk_tokens: usize,
+        use_loss_scaler: bool,
+    ) -> PyResult<Vec<f32>> {
+        let opts = TrainStepsOptions {
+            steps,
+            lr,
+            min_lr,
+            warmup_steps,
+            weight_decay,
+            grad_clip,
+            checkpoint,
+            grad_accum_steps,
+            chunk_tokens,
+            use_loss_scaler,
+        };
+        let inner = &self.inner;
+        let ds_inner = &mut dataset.inner;
+        let losses = py.detach(|| -> OchreResult<Vec<f32>> {
+            let mut guard = inner
+                .write()
+                .map_err(|_| OchreError::General("CausalLM lock poisoned ( >_< )".into()))?;
+            guard.train_dataset(ds_inner, &opts)
+        })?;
+        Ok(losses)
+    }
+
     #[pyo3(signature = (rank = 8, alpha = 16.0, target_modules = None, seed = 42))]
     pub fn attach_lora(
         &self,
@@ -3600,6 +3640,49 @@ impl PyCausalLM {
                 .write()
                 .map_err(|_| OchreError::General("CausalLM lock poisoned ( >_< )".into()))?;
             guard.train_lora_steps(&ids, &tgt, b, s, &opts)
+        })?;
+        Ok(losses)
+    }
+
+    #[pyo3(signature = (dataset, steps = 1, lr = 2e-4, min_lr = None, warmup_steps = 0, weight_decay = 0.01, grad_clip = Some(1.0), checkpoint = true, grad_accum_steps = 1, chunk_tokens = 64, optimizer = "adamw8bit".to_string(), use_loss_scaler = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_lora_dataset(
+        &self,
+        py: Python<'_>,
+        dataset: &mut PyTokenDataset,
+        steps: usize,
+        lr: f32,
+        min_lr: Option<f32>,
+        warmup_steps: usize,
+        weight_decay: f32,
+        grad_clip: Option<f32>,
+        checkpoint: bool,
+        grad_accum_steps: usize,
+        chunk_tokens: usize,
+        optimizer: String,
+        use_loss_scaler: bool,
+    ) -> PyResult<Vec<f32>> {
+        let opt_kind = parse_lora_optimizer(&optimizer)?;
+        let opts = LoRATrainOptions {
+            steps,
+            lr,
+            min_lr,
+            warmup_steps,
+            weight_decay,
+            grad_clip,
+            checkpoint,
+            grad_accum_steps,
+            chunk_tokens,
+            optimizer: opt_kind,
+            use_loss_scaler,
+        };
+        let inner = &self.inner;
+        let ds_inner = &mut dataset.inner;
+        let losses = py.detach(|| -> OchreResult<Vec<f32>> {
+            let mut guard = inner
+                .write()
+                .map_err(|_| OchreError::General("CausalLM lock poisoned ( >_< )".into()))?;
+            guard.train_lora_dataset(ds_inner, &opts)
         })?;
         Ok(losses)
     }

@@ -360,11 +360,59 @@ struct NnPtxFuncs {
     quant_matvec_f16: CuFunction,
     quant_matvec_q8_0: CuFunction,
     quant_matvec_q4_0: CuFunction,
+    f32_to_f16: CuFunction,
+    quant_matvec_nf4: CuFunction,
+    quant_matvec_q4_k: CuFunction,
+    quant_dequant_nf4: CuFunction,
+    quant_dequant_q4_0: CuFunction,
+    quant_dequant_q8_0: CuFunction,
+    quant_dequant_bf16: CuFunction,
+    quant_dequant_f16: CuFunction,
+    quant_dequant_q4_k: CuFunction,
 }
 
-const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 4096;
-const VRAM_WEIGHT_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 8192;
+const VRAM_WEIGHT_CACHE_MIN_BYTES: usize = 512 * 1024 * 1024;
+const VRAM_WEIGHT_CACHE_DEFAULT_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const VRAM_WEIGHT_CACHE_MAX_CAP_BYTES: usize = 64 * 1024 * 1024 * 1024;
 const SEQ_PERSISTENT_MAX_H: usize = 256;
+
+/// Computes the dynamic VRAM weight cache budget (bytes) from an optional `OCHREML_VRAM_CACHE_MB`
+/// override or `75%` of free device VRAM, clamped to `[512 MiB, 64 GiB]` (＾▽＾).
+pub(crate) fn compute_vram_weight_cache_limit(
+    vram_free_total: Option<(usize, usize)>,
+    env_override_mb: Option<usize>,
+) -> usize {
+    if let Some(mb) = env_override_mb
+        && mb > 0
+    {
+        return mb
+            .saturating_mul(1024 * 1024)
+            .clamp(VRAM_WEIGHT_CACHE_MIN_BYTES, VRAM_WEIGHT_CACHE_MAX_CAP_BYTES);
+    }
+    if let Some((free_bytes, _total_bytes)) = vram_free_total
+        && free_bytes > 0
+    {
+        let budget = (free_bytes / 4).saturating_mul(3);
+        return budget.clamp(VRAM_WEIGHT_CACHE_MIN_BYTES, VRAM_WEIGHT_CACHE_MAX_CAP_BYTES);
+    }
+    VRAM_WEIGHT_CACHE_DEFAULT_BYTES
+}
+
+/// Returns `true` when `QuantType` has a native CUDA PTX dequantization kernel to FP32.
+#[inline]
+pub fn supports_cuda_quant_dequant(qtype: QuantType) -> bool {
+    matches!(
+        qtype,
+        QuantType::F32
+            | QuantType::BF16
+            | QuantType::F16
+            | QuantType::Q8_0
+            | QuantType::Q4_0
+            | QuantType::NF4
+            | QuantType::Q4_K
+    )
+}
 
 /// 1D persistent CTA tiling (`b_tile = 1`) maximizes active SM count (`grid = batch` CTAs)
 /// for small `W_hh` (`<= 64 KB`, e.g. `RNN` up to `h = 128`).
@@ -481,6 +529,8 @@ struct CudaNnCtxState {
     vram_pool: Arc<Mutex<VramPool>>,
     weight_cache: HashMap<(usize, u64, u64), CudaDeviceBuf>,
     weight_cache_bytes: usize,
+    weight_cache_max_bytes: usize,
+    nf4_lut_buf: Option<CudaDeviceBuf>,
     ptx: Option<NnPtxFuncs>,
     capture_stream: CuStream,
     cu_stream_destroy: Option<FnCuStreamDestroy>,
@@ -8531,6 +8581,674 @@ QMV_Q4_STORE:
 QMV_Q4_EXIT:
     ret;
 }
+
+.visible .entry ochre_f32_to_f16(
+    .param .u64 p_src,
+    .param .u64 p_dst,
+    .param .u64 p_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .f32 %f<2>;
+    .reg .b16 %h<2>;
+    .reg .b64 %rd<7>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra F16_CONV_DONE;
+
+    ld.param.u64 %rd3, [p_src];
+    ld.param.u64 %rd4, [p_dst];
+    shl.b64 %rd5, %rd1, 2;
+    shl.b64 %rd6, %rd1, 1;
+    add.u64 %rd3, %rd3, %rd5;
+    add.u64 %rd4, %rd4, %rd6;
+    ld.global.f32 %f1, [%rd3];
+    cvt.rn.f16.f32 %h1, %f1;
+    st.global.b16 [%rd4], %h1;
+F16_CONV_DONE:
+    ret;
+}
+
+.visible .entry ochre_quant_matvec_nf4(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_out,
+    .param .u64 p_rows,
+    .param .u64 p_cols,
+    .param .u64 p_lut
+)
+{
+    .shared .f32 smem_qnf4[128];
+    .reg .pred %p<3>;
+    .reg .u32 %r<10>;
+    .reg .b16 %h<2>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_rows];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra QMV_NF4_EXIT;
+
+    ld.param.u64 %rd3, [p_w];
+    ld.param.u64 %rd4, [p_x];
+    ld.param.u64 %rd5, [p_out];
+    ld.param.u64 %rd6, [p_cols];
+    ld.param.u64 %rd14, [p_lut];
+
+    shr.u64 %rd7, %rd6, 6;          // num_blocks = cols / 64
+    mul.lo.u64 %rd8, %rd7, 34;      // row_bytes = num_blocks * 34
+    mul.lo.u64 %rd8, %rd1, %rd8;
+    add.u64 %rd3, %rd3, %rd8;
+
+    shr.u32 %r3, %r2, 6;            // grp = tid >> 6 (0 or 1)
+    and.b32 %r4, %r2, 63;           // lane64 = tid & 63
+    and.b32 %r5, %r4, 31;           // qs_off = lane64 & 31
+    shr.u32 %r6, %r4, 5;            // is_hi = lane64 >> 5
+    shl.b32 %r6, %r6, 2;            // shift = 0 or 4
+    cvt.u64.u32 %rd9, %r4;          // lane64 u64
+    cvt.u64.u32 %rd10, %r5;
+    add.u64 %rd10, %rd10, 2;        // 2 + qs_off
+
+    mov.f32 %f1, 0f00000000;
+    cvt.u64.u32 %rd8, %r3;          // blk_idx = grp
+QMV_NF4_LOOP:
+    setp.ge.u64 %p1, %rd8, %rd7;
+    @%p1 bra QMV_NF4_RED;
+
+    mul.lo.u64 %rd11, %rd8, 34;
+    add.u64 %rd11, %rd3, %rd11;
+    ld.global.b16 %h1, [%rd11];
+    cvt.f32.f16 %f2, %h1;
+
+    add.u64 %rd12, %rd11, %rd10;
+    ld.global.u8 %r7, [%rd12];
+    shr.u32 %r7, %r7, %r6;
+    and.b32 %r7, %r7, 15;
+    cvt.u64.u32 %rd15, %r7;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd15, %rd14, %rd15;
+    ld.global.f32 %f3, [%rd15];
+
+    shl.b64 %rd12, %rd8, 6;
+    add.u64 %rd12, %rd12, %rd9;
+    shl.b64 %rd12, %rd12, 2;
+    add.u64 %rd13, %rd4, %rd12;
+    ld.global.f32 %f4, [%rd13];
+
+    mul.f32 %f5, %f3, %f4;
+    fma.rn.f32 %f1, %f5, %f2, %f1;
+    add.u64 %rd8, %rd8, 2;
+    bra QMV_NF4_LOOP;
+
+QMV_NF4_RED:
+    cvt.u64.u32 %rd8, %r2;
+    shl.b64 %rd9, %rd8, 2;
+    mov.u64 %rd10, smem_qnf4;
+    add.u64 %rd10, %rd10, %rd9;
+    st.shared.f32 [%rd10], %f1;
+    bar.sync 0;
+
+    mov.u32 %r5, 64;
+QMV_NF4_TREE:
+    setp.eq.u32 %p1, %r5, 0;
+    @%p1 bra QMV_NF4_STORE;
+    setp.ge.u32 %p1, %r2, %r5;
+    @%p1 bra QMV_NF4_SYNC;
+    add.u32 %r6, %r2, %r5;
+    cvt.u64.u32 %rd11, %r6;
+    shl.b64 %rd11, %rd11, 2;
+    mov.u64 %rd9, smem_qnf4;
+    add.u64 %rd9, %rd9, %rd11;
+    ld.shared.f32 %f2, [%rd9];
+    add.f32 %f1, %f1, %f2;
+    st.shared.f32 [%rd10], %f1;
+QMV_NF4_SYNC:
+    bar.sync 0;
+    shr.u32 %r5, %r5, 1;
+    bra QMV_NF4_TREE;
+
+QMV_NF4_STORE:
+    setp.ne.u32 %p1, %r2, 0;
+    @%p1 bra QMV_NF4_EXIT;
+    shl.b64 %rd9, %rd1, 2;
+    add.u64 %rd5, %rd5, %rd9;
+    st.global.f32 [%rd5], %f1;
+QMV_NF4_EXIT:
+    ret;
+}
+
+.visible .entry ochre_quant_matvec_q4_k(
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u64 p_out,
+    .param .u64 p_rows,
+    .param .u64 p_cols
+)
+{
+    .shared .f32 smem_qq4k[128];
+    .reg .pred %p<3>;
+    .reg .u32 %r<22>;
+    .reg .b16 %h<3>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<12>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_rows];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra QMV_Q4K_EXIT;
+
+    ld.param.u64 %rd3, [p_w];
+    ld.param.u64 %rd4, [p_x];
+    ld.param.u64 %rd5, [p_out];
+    ld.param.u64 %rd6, [p_cols];
+
+    shr.u64 %rd7, %rd6, 8;          // num_blocks = cols / 256
+    mul.lo.u64 %rd8, %rd7, 144;     // row_bytes = num_blocks * 144
+    mul.lo.u64 %rd8, %rd1, %rd8;
+    add.u64 %rd3, %rd3, %rd8;
+
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd8, 0;                // blk_idx = 0
+QMV_Q4K_LOOP:
+    setp.ge.u64 %p1, %rd8, %rd7;
+    @%p1 bra QMV_Q4K_RED;
+
+    mul.lo.u64 %rd11, %rd8, 144;
+    add.u64 %rd11, %rd3, %rd11;     // blk_ptr
+    ld.global.b16 %h1, [%rd11];
+    ld.global.b16 %h2, [%rd11+2];
+    cvt.f32.f16 %f2, %h1;           // d
+    cvt.f32.f16 %f3, %h2;           // dmin
+
+    // Each thread processes 2 elements: elem = tid (pass 0) and elem = tid + 128 (pass 1)
+    mov.u32 %r19, 0;
+QMV_Q4K_PASS:
+    setp.ge.u32 %p1, %r19, 2;
+    @%p1 bra QMV_Q4K_NEXT_BLK;
+    shl.b32 %r20, %r19, 7;          // 0 or 128
+    add.u32 %r3, %r2, %r20;         // elem in 0..256
+    shr.u32 %r4, %r3, 5;            // j = elem >> 5 (0..8)
+    shr.u32 %r5, %r3, 6;            // chunk = elem >> 6 (0..4)
+    and.b32 %r6, %r4, 1;            // is_hi
+    shl.b32 %r6, %r6, 2;            // shift = 0 or 4
+    and.b32 %r7, %r3, 31;           // lane32
+
+    // get_scale_min_k4(j, blk+4)
+    setp.lt.u32 %p2, %r4, 4;
+    @%p2 bra QMV_Q4K_SM_LO;
+    add.u32 %r8, %r4, 8;            // 4 + (j + 4)
+    cvt.u64.u32 %rd12, %r8;
+    add.u64 %rd12, %rd11, %rd12;
+    ld.global.u8 %r9, [%rd12];      // scales[j+4]
+    cvt.u64.u32 %rd12, %r4;         // 4 + (j - 4) == j
+    add.u64 %rd12, %rd11, %rd12;
+    ld.global.u8 %r10, [%rd12];     // scales[j-4]
+    add.u32 %r11, %r4, 4;           // 4 + j
+    cvt.u64.u32 %rd12, %r11;
+    add.u64 %rd12, %rd11, %rd12;
+    ld.global.u8 %r12, [%rd12];     // scales[j]
+    and.b32 %r13, %r9, 15;
+    shr.u32 %r10, %r10, 6;
+    shl.b32 %r10, %r10, 4;
+    or.b32 %r13, %r13, %r10;        // sc
+    shr.u32 %r14, %r9, 4;
+    shr.u32 %r12, %r12, 6;
+    shl.b32 %r12, %r12, 4;
+    or.b32 %r14, %r14, %r12;        // mn
+    bra QMV_Q4K_SM_DONE;
+QMV_Q4K_SM_LO:
+    add.u32 %r8, %r4, 4;            // 4 + j
+    cvt.u64.u32 %rd12, %r8;
+    add.u64 %rd12, %rd11, %rd12;
+    ld.global.u8 %r13, [%rd12];
+    and.b32 %r13, %r13, 63;         // sc
+    add.u32 %r8, %r4, 8;            // 4 + j + 4
+    cvt.u64.u32 %rd12, %r8;
+    add.u64 %rd12, %rd11, %rd12;
+    ld.global.u8 %r14, [%rd12];
+    and.b32 %r14, %r14, 63;         // mn
+QMV_Q4K_SM_DONE:
+    cvt.rn.f32.u32 %f4, %r13;
+    cvt.rn.f32.u32 %f5, %r14;
+    mul.f32 %f4, %f2, %f4;          // d * sc
+    mul.f32 %f5, %f3, %f5;          // dmin * mn
+
+    shl.b32 %r15, %r5, 5;           // chunk * 32
+    add.u32 %r15, %r15, %r7;
+    add.u32 %r15, %r15, 16;         // 16 + chunk*32 + lane32
+    cvt.u64.u32 %rd12, %r15;
+    add.u64 %rd12, %rd11, %rd12;
+    ld.global.u8 %r16, [%rd12];
+    shr.u32 %r16, %r16, %r6;
+    and.b32 %r16, %r16, 15;
+    cvt.rn.f32.u32 %f6, %r16;
+    mul.f32 %f7, %f4, %f6;
+    sub.f32 %f7, %f7, %f5;          // w_val
+
+    shl.b64 %rd13, %rd8, 8;
+    cvt.u64.u32 %rd14, %r3;
+    add.u64 %rd13, %rd13, %rd14;
+    shl.b64 %rd13, %rd13, 2;
+    add.u64 %rd13, %rd4, %rd13;
+    ld.global.f32 %f8, [%rd13];
+    fma.rn.f32 %f1, %f7, %f8, %f1;
+
+    add.u32 %r19, %r19, 1;
+    bra QMV_Q4K_PASS;
+
+QMV_Q4K_NEXT_BLK:
+    add.u64 %rd8, %rd8, 1;
+    bra QMV_Q4K_LOOP;
+
+QMV_Q4K_RED:
+    cvt.u64.u32 %rd8, %r2;
+    shl.b64 %rd9, %rd8, 2;
+    mov.u64 %rd10, smem_qq4k;
+    add.u64 %rd10, %rd10, %rd9;
+    st.shared.f32 [%rd10], %f1;
+    bar.sync 0;
+
+    mov.u32 %r5, 64;
+QMV_Q4K_TREE:
+    setp.eq.u32 %p1, %r5, 0;
+    @%p1 bra QMV_Q4K_STORE;
+    setp.ge.u32 %p1, %r2, %r5;
+    @%p1 bra QMV_Q4K_SYNC;
+    add.u32 %r6, %r2, %r5;
+    cvt.u64.u32 %rd11, %r6;
+    shl.b64 %rd11, %rd11, 2;
+    mov.u64 %rd9, smem_qq4k;
+    add.u64 %rd9, %rd9, %rd11;
+    ld.shared.f32 %f2, [%rd9];
+    add.f32 %f1, %f1, %f2;
+    st.shared.f32 [%rd10], %f1;
+QMV_Q4K_SYNC:
+    bar.sync 0;
+    shr.u32 %r5, %r5, 1;
+    bra QMV_Q4K_TREE;
+
+QMV_Q4K_STORE:
+    setp.ne.u32 %p1, %r2, 0;
+    @%p1 bra QMV_Q4K_EXIT;
+    shl.b64 %rd9, %rd1, 2;
+    add.u64 %rd5, %rd5, %rd9;
+    st.global.f32 [%rd5], %f1;
+QMV_Q4K_EXIT:
+    ret;
+}
+
+.visible .entry ochre_quant_dequant_nf4_to_f32(
+    .param .u64 p_w,
+    .param .u64 p_out,
+    .param .u64 p_rows,
+    .param .u64 p_cols,
+    .param .u64 p_lut
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .b16 %h<2>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;          // idx
+    ld.param.u64 %rd2, [p_rows];
+    ld.param.u64 %rd3, [p_cols];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra DQ_NF4_EXIT;
+
+    ld.param.u64 %rd5, [p_w];
+    ld.param.u64 %rd6, [p_out];
+    ld.param.u64 %rd7, [p_lut];
+
+    div.u64 %rd8, %rd1, %rd3;       // row
+    rem.u64 %rd9, %rd1, %rd3;       // col
+    shr.u64 %rd10, %rd3, 6;         // blocks_per_row
+    mul.lo.u64 %rd11, %rd10, 34;    // row_bytes
+    mul.lo.u64 %rd11, %rd8, %rd11;
+    shr.u64 %rd12, %rd9, 6;         // blk_idx
+    mul.lo.u64 %rd12, %rd12, 34;
+    add.u64 %rd11, %rd11, %rd12;
+    add.u64 %rd11, %rd5, %rd11;     // blk_ptr
+
+    ld.global.b16 %h1, [%rd11];
+    cvt.f32.f16 %f1, %h1;
+
+    cvt.u32.u64 %r4, %rd9;
+    and.b32 %r4, %r4, 63;           // lane64
+    and.b32 %r5, %r4, 31;           // qs_off
+    shr.u32 %r6, %r4, 5;
+    shl.b32 %r6, %r6, 2;            // shift = 0 or 4
+    cvt.u64.u32 %rd13, %r5;
+    add.u64 %rd13, %rd13, 2;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r7, [%rd13];
+    shr.u32 %r7, %r7, %r6;
+    and.b32 %r7, %r7, 15;
+    cvt.u64.u32 %rd14, %r7;
+    shl.b64 %rd14, %rd14, 2;
+    add.u64 %rd14, %rd7, %rd14;
+    ld.global.f32 %f2, [%rd14];
+    mul.f32 %f3, %f1, %f2;
+
+    shl.b64 %rd15, %rd1, 2;
+    add.u64 %rd6, %rd6, %rd15;
+    st.global.f32 [%rd6], %f3;
+DQ_NF4_EXIT:
+    ret;
+}
+
+.visible .entry ochre_quant_dequant_q4_0_to_f32(
+    .param .u64 p_w,
+    .param .u64 p_out,
+    .param .u64 p_rows,
+    .param .u64 p_cols
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .s32 %rs<2>;
+    .reg .b16 %h<2>;
+    .reg .b64 %rd<15>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_rows];
+    ld.param.u64 %rd3, [p_cols];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra DQ_Q4_0_EXIT;
+
+    ld.param.u64 %rd5, [p_w];
+    ld.param.u64 %rd6, [p_out];
+
+    div.u64 %rd8, %rd1, %rd3;
+    rem.u64 %rd9, %rd1, %rd3;
+    shr.u64 %rd10, %rd3, 5;
+    mul.lo.u64 %rd11, %rd10, 18;
+    mul.lo.u64 %rd11, %rd8, %rd11;
+    shr.u64 %rd12, %rd9, 5;
+    mul.lo.u64 %rd12, %rd12, 18;
+    add.u64 %rd11, %rd11, %rd12;
+    add.u64 %rd11, %rd5, %rd11;
+
+    ld.global.b16 %h1, [%rd11];
+    cvt.f32.f16 %f1, %h1;
+
+    cvt.u32.u64 %r4, %rd9;
+    and.b32 %r4, %r4, 31;
+    and.b32 %r5, %r4, 15;
+    shr.u32 %r6, %r4, 4;
+    shl.b32 %r6, %r6, 2;
+    cvt.u64.u32 %rd13, %r5;
+    add.u64 %rd13, %rd13, 2;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r7, [%rd13];
+    shr.u32 %r7, %r7, %r6;
+    and.b32 %r7, %r7, 15;
+    mov.b32 %rs1, %r7;
+    sub.s32 %rs1, %rs1, 8;
+    cvt.rn.f32.s32 %f2, %rs1;
+    mul.f32 %f3, %f1, %f2;
+
+    shl.b64 %rd14, %rd1, 2;
+    add.u64 %rd6, %rd6, %rd14;
+    st.global.f32 [%rd6], %f3;
+DQ_Q4_0_EXIT:
+    ret;
+}
+
+.visible .entry ochre_quant_dequant_q8_0_to_f32(
+    .param .u64 p_w,
+    .param .u64 p_out,
+    .param .u64 p_rows,
+    .param .u64 p_cols
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<5>;
+    .reg .s32 %rs<2>;
+    .reg .b16 %h<2>;
+    .reg .b64 %rd<15>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_rows];
+    ld.param.u64 %rd3, [p_cols];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra DQ_Q8_0_EXIT;
+
+    ld.param.u64 %rd5, [p_w];
+    ld.param.u64 %rd6, [p_out];
+
+    div.u64 %rd8, %rd1, %rd3;
+    rem.u64 %rd9, %rd1, %rd3;
+    shr.u64 %rd10, %rd3, 5;
+    mul.lo.u64 %rd11, %rd10, 34;
+    mul.lo.u64 %rd11, %rd8, %rd11;
+    shr.u64 %rd12, %rd9, 5;
+    mul.lo.u64 %rd12, %rd12, 34;
+    add.u64 %rd11, %rd11, %rd12;
+    add.u64 %rd11, %rd5, %rd11;
+
+    ld.global.b16 %h1, [%rd11];
+    cvt.f32.f16 %f1, %h1;
+
+    cvt.u32.u64 %r4, %rd9;
+    and.b32 %r4, %r4, 31;
+    cvt.u64.u32 %rd13, %r4;
+    add.u64 %rd13, %rd13, 2;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.s8 %rs1, [%rd13];
+    cvt.rn.f32.s32 %f2, %rs1;
+    mul.f32 %f3, %f1, %f2;
+
+    shl.b64 %rd14, %rd1, 2;
+    add.u64 %rd6, %rd6, %rd14;
+    st.global.f32 [%rd6], %f3;
+DQ_Q8_0_EXIT:
+    ret;
+}
+
+.visible .entry ochre_quant_dequant_bf16_to_f32(
+    .param .u64 p_w,
+    .param .u64 p_out,
+    .param .u64 p_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<5>;
+    .reg .b64 %rd<7>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra DQ_BF16_EXIT;
+
+    ld.param.u64 %rd3, [p_w];
+    ld.param.u64 %rd4, [p_out];
+    shl.b64 %rd5, %rd1, 1;
+    shl.b64 %rd6, %rd1, 2;
+    add.u64 %rd3, %rd3, %rd5;
+    add.u64 %rd4, %rd4, %rd6;
+    ld.global.u16 %r4, [%rd3];
+    shl.b32 %r4, %r4, 16;
+    st.global.u32 [%rd4], %r4;
+DQ_BF16_EXIT:
+    ret;
+}
+
+.visible .entry ochre_quant_dequant_f16_to_f32(
+    .param .u64 p_w,
+    .param .u64 p_out,
+    .param .u64 p_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .u32 %r<4>;
+    .reg .b16 %h<2>;
+    .reg .f32 %f<2>;
+    .reg .b64 %rd<7>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra DQ_F16_EXIT;
+
+    ld.param.u64 %rd3, [p_w];
+    ld.param.u64 %rd4, [p_out];
+    shl.b64 %rd5, %rd1, 1;
+    shl.b64 %rd6, %rd1, 2;
+    add.u64 %rd3, %rd3, %rd5;
+    add.u64 %rd4, %rd4, %rd6;
+    ld.global.b16 %h1, [%rd3];
+    cvt.f32.f16 %f1, %h1;
+    st.global.f32 [%rd4], %f1;
+DQ_F16_EXIT:
+    ret;
+}
+
+.visible .entry ochre_quant_dequant_q4_k_to_f32(
+    .param .u64 p_w,
+    .param .u64 p_out,
+    .param .u64 p_rows,
+    .param .u64 p_cols
+)
+{
+    .reg .pred %p<3>;
+    .reg .u32 %r<18>;
+    .reg .b16 %h<3>;
+    .reg .b64 %rd<15>;
+    .reg .f32 %f<8>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_rows];
+    ld.param.u64 %rd3, [p_cols];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra DQ_Q4K_EXIT;
+
+    ld.param.u64 %rd5, [p_w];
+    ld.param.u64 %rd6, [p_out];
+
+    div.u64 %rd8, %rd1, %rd3;
+    rem.u64 %rd9, %rd1, %rd3;
+    shr.u64 %rd10, %rd3, 8;
+    mul.lo.u64 %rd11, %rd10, 144;
+    mul.lo.u64 %rd11, %rd8, %rd11;
+    shr.u64 %rd12, %rd9, 8;
+    mul.lo.u64 %rd12, %rd12, 144;
+    add.u64 %rd11, %rd11, %rd12;
+    add.u64 %rd11, %rd5, %rd11;
+
+    ld.global.b16 %h1, [%rd11];
+    ld.global.b16 %h2, [%rd11+2];
+    cvt.f32.f16 %f1, %h1;
+    cvt.f32.f16 %f2, %h2;
+
+    cvt.u32.u64 %r4, %rd9;
+    and.b32 %r4, %r4, 255;          // elem in 0..256
+    shr.u32 %r5, %r4, 5;            // j
+    shr.u32 %r6, %r4, 6;            // chunk
+    and.b32 %r7, %r5, 1;
+    shl.b32 %r7, %r7, 2;            // shift = 0 or 4
+    and.b32 %r8, %r4, 31;           // lane32
+
+    setp.lt.u32 %p2, %r5, 4;
+    @%p2 bra DQ_Q4K_SM_LO;
+    add.u32 %r9, %r5, 8;
+    cvt.u64.u32 %rd13, %r9;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r10, [%rd13];
+    cvt.u64.u32 %rd13, %r5;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r11, [%rd13];
+    add.u32 %r12, %r5, 4;
+    cvt.u64.u32 %rd13, %r12;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r13, [%rd13];
+    and.b32 %r14, %r10, 15;
+    shr.u32 %r11, %r11, 6;
+    shl.b32 %r11, %r11, 4;
+    or.b32 %r14, %r14, %r11;
+    shr.u32 %r15, %r10, 4;
+    shr.u32 %r13, %r13, 6;
+    shl.b32 %r13, %r13, 4;
+    or.b32 %r15, %r15, %r13;
+    bra DQ_Q4K_SM_DONE;
+DQ_Q4K_SM_LO:
+    add.u32 %r9, %r5, 4;
+    cvt.u64.u32 %rd13, %r9;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r14, [%rd13];
+    and.b32 %r14, %r14, 63;
+    add.u32 %r9, %r5, 8;
+    cvt.u64.u32 %rd13, %r9;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r15, [%rd13];
+    and.b32 %r15, %r15, 63;
+DQ_Q4K_SM_DONE:
+    cvt.rn.f32.u32 %f3, %r14;
+    cvt.rn.f32.u32 %f4, %r15;
+    mul.f32 %f3, %f1, %f3;
+    mul.f32 %f4, %f2, %f4;
+
+    shl.b32 %r16, %r6, 5;
+    add.u32 %r16, %r16, %r8;
+    add.u32 %r16, %r16, 16;
+    cvt.u64.u32 %rd13, %r16;
+    add.u64 %rd13, %rd11, %rd13;
+    ld.global.u8 %r17, [%rd13];
+    shr.u32 %r17, %r17, %r7;
+    and.b32 %r17, %r17, 15;
+    cvt.rn.f32.u32 %f5, %r17;
+    mul.f32 %f6, %f3, %f5;
+    sub.f32 %f7, %f6, %f4;
+
+    shl.b64 %rd14, %rd1, 2;
+    add.u64 %rd6, %rd6, %rd14;
+    st.global.f32 [%rd6], %f7;
+DQ_Q4K_EXIT:
+    ret;
+}
 "#;
 
 fn load_cublas_library() -> Option<Library> {
@@ -8792,6 +9510,15 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         quant_matvec_f16: get_fn("ochre_quant_matvec_f16")?,
         quant_matvec_q8_0: get_fn("ochre_quant_matvec_q8_0")?,
         quant_matvec_q4_0: get_fn("ochre_quant_matvec_q4_0")?,
+        f32_to_f16: get_fn("ochre_f32_to_f16")?,
+        quant_matvec_nf4: get_fn("ochre_quant_matvec_nf4")?,
+        quant_matvec_q4_k: get_fn("ochre_quant_matvec_q4_k")?,
+        quant_dequant_nf4: get_fn("ochre_quant_dequant_nf4_to_f32")?,
+        quant_dequant_q4_0: get_fn("ochre_quant_dequant_q4_0_to_f32")?,
+        quant_dequant_q8_0: get_fn("ochre_quant_dequant_q8_0_to_f32")?,
+        quant_dequant_bf16: get_fn("ochre_quant_dequant_bf16_to_f32")?,
+        quant_dequant_f16: get_fn("ochre_quant_dequant_f16_to_f32")?,
+        quant_dequant_q4_k: get_fn("ochre_quant_dequant_q4_k_to_f32")?,
     })
 }
 
@@ -8826,13 +9553,25 @@ fn get_nn_ctx_mutex(
             rt.cu_module_load_data,
             rt.cu_module_get_function,
         );
+        let vram_info = driver.query_vram_info();
+        let env_mb = std::env::var("OCHREML_VRAM_CACHE_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let weight_cache_max_bytes = compute_vram_weight_cache_limit(vram_info, env_mb);
+        let mut pool = VramPool::new(driver, cu_ctx);
+        if let Some((_free, total)) = vram_info {
+            pool.max_cached_bytes =
+                (total / 8).clamp(VRAM_POOL_MAX_CACHED_BYTES, 2 * 1024 * 1024 * 1024);
+        }
         let state = CudaNnCtxState {
             handle,
             cublas_destroy: rt.cublas_destroy,
             workspace: CudaNnWorkspace::new(driver, cu_ctx),
-            vram_pool: Arc::new(Mutex::new(VramPool::new(driver, cu_ctx))),
+            vram_pool: Arc::new(Mutex::new(pool)),
             weight_cache: HashMap::new(),
             weight_cache_bytes: 0,
+            weight_cache_max_bytes,
+            nf4_lut_buf: None,
             ptx,
             capture_stream: std::ptr::null_mut(),
             cu_stream_destroy: rt.graph_api.map(|g| g.cu_stream_destroy),
@@ -10036,6 +10775,7 @@ pub struct CudaVramSession<'a> {
     rt: &'a CudaNnRuntime,
     state: &'a mut CudaNnCtxState,
     bf16_gemm_ex_ok: bool,
+    f16_gemm_ex_ok: bool,
 }
 
 thread_local! {
@@ -10163,11 +10903,13 @@ pub fn with_vram_session<R>(
         ))));
     }
     let bf16_gemm_ex_ok = rt.cublas_gemm_ex.is_some();
+    let f16_gemm_ex_ok = rt.cublas_gemm_ex.is_some();
     let mut session = CudaVramSession {
         driver,
         rt,
         state: &mut state,
         bf16_gemm_ex_ok,
+        f16_gemm_ex_ok,
     };
     Some(f(&mut session))
 }
@@ -10323,7 +11065,8 @@ impl<'a> CudaVramSession<'a> {
         }
         let bytes = src.len().saturating_mul(4);
         if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
-            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+            || self.state.weight_cache_bytes.saturating_add(bytes)
+                > self.state.weight_cache_max_bytes
         {
             self.state.weight_cache.clear();
             self.state.weight_cache_bytes = 0;
@@ -10355,7 +11098,8 @@ impl<'a> CudaVramSession<'a> {
         }
         let bytes = src.len().saturating_mul(4);
         if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
-            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+            || self.state.weight_cache_bytes.saturating_add(bytes)
+                > self.state.weight_cache_max_bytes
         {
             self.state.weight_cache.clear();
             self.state.weight_cache_bytes = 0;
@@ -10380,7 +11124,8 @@ impl<'a> CudaVramSession<'a> {
         }
         let bytes = host_slice.len().saturating_mul(4);
         if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
-            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+            || self.state.weight_cache_bytes.saturating_add(bytes)
+                > self.state.weight_cache_max_bytes
         {
             self.state.weight_cache.clear();
             self.state.weight_cache_bytes = 0;
@@ -10400,7 +11145,8 @@ impl<'a> CudaVramSession<'a> {
         }
         let bytes = src.len();
         if self.state.weight_cache.len() >= VRAM_WEIGHT_CACHE_MAX_ENTRIES
-            || self.state.weight_cache_bytes.saturating_add(bytes) > VRAM_WEIGHT_CACHE_MAX_BYTES
+            || self.state.weight_cache_bytes.saturating_add(bytes)
+                > self.state.weight_cache_max_bytes
         {
             self.state.weight_cache.clear();
             self.state.weight_cache_bytes = 0;
@@ -10410,6 +11156,23 @@ impl<'a> CudaVramSession<'a> {
         let ptr = buf.ptr();
         self.state.weight_cache.insert(key, buf);
         self.state.weight_cache_bytes = self.state.weight_cache_bytes.saturating_add(bytes);
+        Ok(ptr)
+    }
+
+    /// Returns the dynamic VRAM weight cache byte budget for this CUDA context.
+    #[inline]
+    pub fn weight_cache_max_bytes(&self) -> usize {
+        self.state.weight_cache_max_bytes
+    }
+
+    /// Lazily uploads the 16-entry `NF4_CODEBOOK` to VRAM once per context (64 bytes).
+    fn nf4_lut_ptr(&mut self) -> OchreResult<CuDevicePtr> {
+        if let Some(ref buf) = self.state.nf4_lut_buf {
+            return Ok(buf.ptr());
+        }
+        let buf = self.upload_f32(&crate::nn::quant::NF4_CODEBOOK)?;
+        let ptr = buf.ptr();
+        self.state.nf4_lut_buf = Some(buf);
         Ok(ptr)
     }
 
@@ -10426,12 +11189,34 @@ impl<'a> CudaVramSession<'a> {
         if rows == 0 || cols == 0 {
             return Ok(());
         }
+        let grid_x = u32::try_from(rows).map_err(|_| {
+            OchreError::InvalidParameter("CUDA quant matvec row count exceeds u32 ( >_< )".into())
+        })?;
+        if qtype == QuantType::NF4 {
+            let mut p_lut = self.nf4_lut_ptr()?;
+            let func = self.ptx()?.quant_matvec_nf4;
+            let mut p_w = d_w;
+            let mut p_x = d_x;
+            let mut p_out = d_out;
+            let mut p_rows = rows as u64;
+            let mut p_cols = cols as u64;
+            let mut params: [*mut c_void; 6] = [
+                (&mut p_w as *mut CuDevicePtr).cast(),
+                (&mut p_x as *mut CuDevicePtr).cast(),
+                (&mut p_out as *mut CuDevicePtr).cast(),
+                (&mut p_rows as *mut u64).cast(),
+                (&mut p_cols as *mut u64).cast(),
+                (&mut p_lut as *mut CuDevicePtr).cast(),
+            ];
+            return self.launch_ptx_2d(func, grid_x, 128, 1, &mut params);
+        }
         let ptx = self.ptx()?;
         let func = match qtype {
             QuantType::BF16 => ptx.quant_matvec_bf16,
             QuantType::F16 => ptx.quant_matvec_f16,
             QuantType::Q8_0 => ptx.quant_matvec_q8_0,
             QuantType::Q4_0 => ptx.quant_matvec_q4_0,
+            QuantType::Q4_K => ptx.quant_matvec_q4_k,
             other => {
                 return Err(OchreError::InvalidParameter(format!(
                     "CUDA quant_matvec_dev does not support QuantType::{other} ( >_< )"
@@ -10450,10 +11235,80 @@ impl<'a> CudaVramSession<'a> {
             (&mut p_rows as *mut u64).cast(),
             (&mut p_cols as *mut u64).cast(),
         ];
-        let grid_x = u32::try_from(rows).map_err(|_| {
-            OchreError::InvalidParameter("CUDA quant matvec row count exceeds u32 ( >_< )".into())
-        })?;
         self.launch_ptx_2d(func, grid_x, 128, 1, &mut params)
+    }
+
+    /// Dequantizes a compact VRAM weight matrix `[rows, cols]` into an FP32 VRAM scratch buffer (*≧ω≦*).
+    pub fn quant_dequant_to_f32_dev(
+        &mut self,
+        d_w: CuDevicePtr,
+        d_out: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        qtype: QuantType,
+    ) -> OchreResult<()> {
+        let total = rows.saturating_mul(cols);
+        if total == 0 {
+            return Ok(());
+        }
+        match qtype {
+            QuantType::F32 => self.copy_f32(d_w, d_out, total),
+            QuantType::BF16 | QuantType::F16 => {
+                let func = if qtype == QuantType::BF16 {
+                    self.ptx()?.quant_dequant_bf16
+                } else {
+                    self.ptx()?.quant_dequant_f16
+                };
+                let mut p_w = d_w;
+                let mut p_out = d_out;
+                let mut p_n = total as u64;
+                let mut params: [*mut c_void; 3] = [
+                    (&mut p_w as *mut CuDevicePtr).cast(),
+                    (&mut p_out as *mut CuDevicePtr).cast(),
+                    (&mut p_n as *mut u64).cast(),
+                ];
+                launch_1d_async(self.rt, func, total, 256, &mut params)
+            }
+            QuantType::NF4 => {
+                let mut p_lut = self.nf4_lut_ptr()?;
+                let func = self.ptx()?.quant_dequant_nf4;
+                let mut p_w = d_w;
+                let mut p_out = d_out;
+                let mut p_rows = rows as u64;
+                let mut p_cols = cols as u64;
+                let mut params: [*mut c_void; 5] = [
+                    (&mut p_w as *mut CuDevicePtr).cast(),
+                    (&mut p_out as *mut CuDevicePtr).cast(),
+                    (&mut p_rows as *mut u64).cast(),
+                    (&mut p_cols as *mut u64).cast(),
+                    (&mut p_lut as *mut CuDevicePtr).cast(),
+                ];
+                launch_1d_async(self.rt, func, total, 256, &mut params)
+            }
+            QuantType::Q4_0 | QuantType::Q8_0 | QuantType::Q4_K => {
+                let ptx = self.ptx()?;
+                let func = match qtype {
+                    QuantType::Q4_0 => ptx.quant_dequant_q4_0,
+                    QuantType::Q8_0 => ptx.quant_dequant_q8_0,
+                    QuantType::Q4_K => ptx.quant_dequant_q4_k,
+                    _ => unreachable!(),
+                };
+                let mut p_w = d_w;
+                let mut p_out = d_out;
+                let mut p_rows = rows as u64;
+                let mut p_cols = cols as u64;
+                let mut params: [*mut c_void; 4] = [
+                    (&mut p_w as *mut CuDevicePtr).cast(),
+                    (&mut p_out as *mut CuDevicePtr).cast(),
+                    (&mut p_rows as *mut u64).cast(),
+                    (&mut p_cols as *mut u64).cast(),
+                ];
+                launch_1d_async(self.rt, func, total, 256, &mut params)
+            }
+            other => Err(OchreError::InvalidParameter(format!(
+                "CUDA quant_dequant_to_f32_dev does not support QuantType::{other} ( >_< )"
+            ))),
+        }
     }
 
     /// Allocates and uploads a `u64` slice to VRAM.
@@ -10696,6 +11551,51 @@ impl<'a> CudaVramSession<'a> {
             }
         }
 
+        if dtype == DType::F16
+            && self.f16_gemm_ex_ok
+            && m.saturating_mul(n).saturating_mul(k) >= 4096
+            && let Some(gemm_ex) = self.rt.cublas_gemm_ex
+        {
+            let a_elems = m * k;
+            let b_elems = k * n;
+            let off_b = align256(a_elems * 2);
+            let total_bytes = off_b + align256(b_elems * 2);
+            if let Ok(base) = self.state.workspace.ensure_bytes(self.driver, total_bytes) {
+                let d_a16 = base;
+                let d_b16 = base + off_b as u64;
+                self.f32_to_f16_dev(d_a, d_a16, a_elems)?;
+                self.f32_to_f16_dev(d_b, d_b16, b_elems)?;
+                // SAFETY: `d_a16`, `d_b16`, `d_c` are valid device pointers on the bound context.
+                let status = unsafe {
+                    gemm_ex(
+                        self.state.handle,
+                        op_b,
+                        op_a,
+                        n as i32,
+                        m as i32,
+                        k as i32,
+                        &alpha,
+                        d_b16,
+                        CUDA_R_16F,
+                        ldb,
+                        d_a16,
+                        CUDA_R_16F,
+                        lda,
+                        &beta,
+                        d_c,
+                        CUDA_R_32F,
+                        n as i32,
+                        CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                    )
+                };
+                if status == CUBLAS_STATUS_SUCCESS {
+                    return Ok(());
+                }
+                self.f16_gemm_ex_ok = false;
+            }
+        }
+
         // SAFETY: All device pointers are valid allocations on the bound CUDA context.
         let status = unsafe {
             (self.rt.cublas_sgemm)(
@@ -10797,6 +11697,23 @@ impl<'a> CudaVramSession<'a> {
         n: usize,
     ) -> OchreResult<()> {
         let func = self.ptx()?.f32_to_bf16;
+        let mut n_u64 = n as u64;
+        let mut params: [*mut c_void; 3] = [
+            (&mut d_src as *mut CuDevicePtr).cast(),
+            (&mut d_dst as *mut CuDevicePtr).cast(),
+            (&mut n_u64 as *mut u64).cast(),
+        ];
+        launch_1d_async(self.rt, func, n, 256, &mut params)
+    }
+
+    /// Converts `n` f32 elements at `d_src` to IEEE f16 at `d_dst` on GPU (T4/Volta+ Tensor Cores).
+    pub fn f32_to_f16_dev(
+        &self,
+        mut d_src: CuDevicePtr,
+        mut d_dst: CuDevicePtr,
+        n: usize,
+    ) -> OchreResult<()> {
+        let func = self.ptx()?.f32_to_f16;
         let mut n_u64 = n as u64;
         let mut params: [*mut c_void; 3] = [
             (&mut d_src as *mut CuDevicePtr).cast(),
@@ -13488,7 +14405,7 @@ pub fn cuda_quant_matvec_f32(
         }
 
         let mut _transient_w: Option<CudaDeviceBuf> = None;
-        let d_w = if mat_data.len() <= VRAM_WEIGHT_CACHE_MAX_BYTES {
+        let d_w = if mat_data.len() <= sess.weight_cache_max_bytes() {
             sess.upload_cached_bytes(mat_data, qtype.to_tag() as u64)?
         } else {
             let buf = sess.alloc_bytes(mat_data.len())?;
@@ -17473,6 +18390,15 @@ mod tests {
             "ochre_quant_matvec_f16",
             "ochre_quant_matvec_q8_0",
             "ochre_quant_matvec_q4_0",
+            "ochre_f32_to_f16",
+            "ochre_quant_matvec_nf4",
+            "ochre_quant_matvec_q4_k",
+            "ochre_quant_dequant_nf4_to_f32",
+            "ochre_quant_dequant_q4_0_to_f32",
+            "ochre_quant_dequant_q8_0_to_f32",
+            "ochre_quant_dequant_bf16_to_f32",
+            "ochre_quant_dequant_f16_to_f32",
+            "ochre_quant_dequant_q4_k_to_f32",
         ];
         for entry in required_entries {
             assert!(
@@ -17517,6 +18443,28 @@ mod tests {
         assert_eq!(pool_bucket_size(mib16), mib16);
         assert_eq!(pool_bucket_size(mib16 + 1), 17 * 1024 * 1024);
         assert_eq!(pool_bucket_size(20 * 1024 * 1024 + 123), 21 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_dynamic_vram_weight_cache_limit() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(compute_vram_weight_cache_limit(None, None), 2 * gib);
+        assert_eq!(
+            compute_vram_weight_cache_limit(Some((38 * gib, 40 * gib)), None),
+            (38 * gib / 4) * 3
+        );
+        assert_eq!(
+            compute_vram_weight_cache_limit(Some((90 * gib, 96 * gib)), None),
+            64 * gib
+        );
+        assert_eq!(
+            compute_vram_weight_cache_limit(Some((128 * 1024 * 1024, gib)), None),
+            512 * 1024 * 1024
+        );
+        assert_eq!(
+            compute_vram_weight_cache_limit(Some((40 * gib, 40 * gib)), Some(8192)),
+            8 * gib
+        );
     }
 
     #[test]

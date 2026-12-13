@@ -16,6 +16,8 @@ pub mod norm;
 pub mod optim;
 #[cfg(feature = "python")]
 pub mod py_bindings;
+#[cfg(feature = "cuda-dynamic")]
+pub(crate) mod qlora_cuda;
 pub mod qlora_train;
 pub mod quant;
 pub mod rnn;

@@ -38,6 +38,7 @@ type FnCuMemAlloc = unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult;
 type FnCuMemFree = unsafe extern "C" fn(CuDevicePtr) -> CuResult;
 type FnCuMemcpyHtoD = unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult;
 type FnCuMemcpyDtoH = unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult;
+type FnCuMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult;
 
 type FnCublasCreate = unsafe extern "C" fn(*mut CublasHandle) -> CublasStatus;
 type FnCublasDgemm = unsafe extern "C" fn(
@@ -180,6 +181,7 @@ pub(crate) struct CudaDriver {
     pub(crate) cu_mem_free: FnCuMemFree,
     pub(crate) cu_memcpy_htod: FnCuMemcpyHtoD,
     pub(crate) cu_memcpy_dtoh: FnCuMemcpyDtoH,
+    pub(crate) cu_mem_get_info: Option<FnCuMemGetInfo>,
     cublas_create: FnCublasCreate,
     cublas_dgemm: FnCublasDgemm,
     cublas_dsyrk: FnCublasDsyrk,
@@ -239,6 +241,11 @@ fn init_cuda_driver() -> Option<CudaDriver> {
         let cu_mem_free = *cuda_lib.get::<FnCuMemFree>(b"cuMemFree_v2\0").ok()?;
         let cu_memcpy_htod = *cuda_lib.get::<FnCuMemcpyHtoD>(b"cuMemcpyHtoD_v2\0").ok()?;
         let cu_memcpy_dtoh = *cuda_lib.get::<FnCuMemcpyDtoH>(b"cuMemcpyDtoH_v2\0").ok()?;
+        let cu_mem_get_info = cuda_lib
+            .get::<FnCuMemGetInfo>(b"cuMemGetInfo_v2\0")
+            .or_else(|_| cuda_lib.get::<FnCuMemGetInfo>(b"cuMemGetInfo\0"))
+            .ok()
+            .map(|s| *s);
 
         let cublas_create = *cublas_lib
             .get::<FnCublasCreate>(b"cublasCreate_v2\0")
@@ -262,6 +269,7 @@ fn init_cuda_driver() -> Option<CudaDriver> {
             cu_mem_free,
             cu_memcpy_htod,
             cu_memcpy_dtoh,
+            cu_mem_get_info,
             cublas_create,
             cublas_dgemm,
             cublas_dsyrk,
@@ -329,6 +337,20 @@ pub(crate) fn copy_dtoh_raw(
 }
 
 impl CudaDriver {
+    /// Queries `(free_bytes, total_bytes)` of VRAM on the currently bound CUDA context (＾ω＾).
+    pub(crate) fn query_vram_info(&self) -> Option<(usize, usize)> {
+        let f = self.cu_mem_get_info?;
+        let mut free_bytes: usize = 0;
+        let mut total_bytes: usize = 0;
+        // SAFETY: Caller has bound a valid CUDA context; pointers are valid writable `usize`.
+        let rc = unsafe { f(&mut free_bytes, &mut total_bytes) };
+        if rc == CUDA_SUCCESS && total_bytes > 0 {
+            Some((free_bytes, total_bytes))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn get_device_ctx(&self, gpu_id: usize) -> OchreResult<Arc<Mutex<CudaDeviceCtx>>> {
         let mut map = self.contexts.lock().map_err(|_| {
             OchreError::DeviceError("CUDA context cache mutex poisoned ( >_< )".to_string())
