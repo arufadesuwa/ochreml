@@ -24,9 +24,10 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 // PJRT C API constants matching `src/backends/tpu.rs` and OpenXLA `pjrt_c_api.h`
+// (PRED=1, S8=2, S16=3, S32=4, S64=5, U8=6, U16=7, U32=8, U64=9, F16=10, F32=11, F64=12, BF16=13)
 const PJRT_BUFFER_TYPE_S32: c_int = 4;
 const PJRT_BUFFER_TYPE_F32: c_int = 11;
-const PJRT_BUFFER_TYPE_BF16: c_int = 16;
+const PJRT_BUFFER_TYPE_BF16: c_int = 13;
 const PJRT_HOST_BUFFER_SEMANTICS_IMMUTABLE_ONLY_DURING_CALL: c_int = 0;
 const PJRT_BUFFER_MEMORY_LAYOUT_TYPE_TILED: c_int = 0;
 
@@ -2708,6 +2709,9 @@ mod tests {
 
     #[test]
     fn test_tpu_nn_graceful_fallback_without_hardware() {
+        assert_eq!(PJRT_BUFFER_TYPE_S32, 4);
+        assert_eq!(PJRT_BUFFER_TYPE_F32, 11);
+        assert_eq!(PJRT_BUFFER_TYPE_BF16, 13);
         let small = vec![1.0f32; 64];
         assert!(tpu_batched_matmul_f32(0, 2, 4, 4, 4, &small, &small, false, false).is_none());
         assert!(tpu_batched_matmul_bf16(0, 2, 4, 4, 4, &small, &small, false, false).is_none());
