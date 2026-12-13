@@ -28,6 +28,8 @@ use crate::backends::cuda_nn;
 use crate::backends::nccl;
 #[cfg(feature = "cuda-dynamic")]
 use crate::nn::qlora_cuda::{self, QLoRABatchSource};
+#[cfg(feature = "tpu-pjrt")]
+use crate::nn::tpu_llm::{self, TpuLoRABatchSource};
 
 /// Optimizer choice for QLoRA adapter updates (＾ω＾).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1472,6 +1474,25 @@ pub fn train_lora_steps(
         {
             return res;
         }
+        #[cfg(feature = "tpu-pjrt")]
+        if let DeviceType::Tpu(tpu_id) = *device
+            && let Some(res) = tpu_llm::run_tpu_qlora_hbm(
+                tpu_id,
+                config,
+                &model.weights,
+                &mut lora,
+                &grad_map,
+                opts,
+                TpuLoRABatchSource::Fixed {
+                    input_ids,
+                    targets,
+                    batch,
+                    seq_len,
+                },
+            )
+        {
+            return res;
+        }
 
         let view = FrozenModelView::new(config, &model.weights)?;
         let chunked_ce = ChunkedLinearCrossEntropy::new(opts.chunk_tokens, 0.0, None)?;
@@ -1695,6 +1716,20 @@ pub fn train_lora_dataset(
                 &grad_map,
                 opts,
                 QLoRABatchSource::Dataset(dataset),
+            )
+        {
+            return res;
+        }
+        #[cfg(feature = "tpu-pjrt")]
+        if let DeviceType::Tpu(tpu_id) = *device
+            && let Some(res) = tpu_llm::run_tpu_qlora_hbm(
+                tpu_id,
+                config,
+                &model.weights,
+                &mut lora,
+                &grad_map,
+                opts,
+                TpuLoRABatchSource::Dataset(dataset),
             )
         {
             return res;

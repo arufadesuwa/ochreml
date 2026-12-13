@@ -2640,13 +2640,30 @@ impl CausalLM {
 
         #[cfg(feature = "cuda-dynamic")]
         let cuda_compact = self.try_init_cuda_compact_decode(total_len);
+        #[cfg(feature = "tpu-pjrt")]
+        let tpu_compact = match (&self.device, &self.weights) {
+            (DeviceType::Tpu(tpu_id), CausalLMWeights::Compact(c)) => {
+                crate::nn::tpu_llm::try_init_tpu_compact_decode(
+                    *tpu_id,
+                    &self.config,
+                    c,
+                    self.lora.is_some(),
+                    total_len,
+                )
+            }
+            _ => None,
+        };
 
         #[cfg(feature = "cuda-dynamic")]
         let use_cuda_compact = cuda_compact.is_some();
         #[cfg(not(feature = "cuda-dynamic"))]
         let use_cuda_compact = false;
+        #[cfg(feature = "tpu-pjrt")]
+        let use_tpu_compact = tpu_compact.is_some();
+        #[cfg(not(feature = "tpu-pjrt"))]
+        let use_tpu_compact = false;
 
-        let (caches, scratch) = if use_cuda_compact {
+        let (caches, scratch) = if use_cuda_compact || use_tpu_compact {
             (Vec::new(), DecodeScratch::None)
         } else {
             let head_dim = self.config.effective_head_dim();
@@ -2674,6 +2691,8 @@ impl CausalLM {
             scratch,
             #[cfg(feature = "cuda-dynamic")]
             cuda_compact,
+            #[cfg(feature = "tpu-pjrt")]
+            tpu_compact,
             prompt_ids: prompt_ids.to_vec(),
             stop_token_ids: stop_token_ids.to_vec(),
             max_new_tokens,
@@ -6404,6 +6423,9 @@ struct CudaCompactDecodeState {
     d_h: CudaDeviceBuf,
     d_xn: CudaDeviceBuf,
     d_rstd: CudaDeviceBuf,
+    d_qk_rstd: CudaDeviceBuf,
+    d_qk_tmp: Option<CudaDeviceBuf>,
+    d_lora_tmp: Option<CudaDeviceBuf>,
     d_q: CudaDeviceBuf,
     d_k: CudaDeviceBuf,
     d_v: CudaDeviceBuf,
@@ -6443,25 +6465,19 @@ impl CausalLM {
             DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
             _ => return None,
         };
-        if self.lora.is_some()
-            || self.config.qkv_bias
-            || self.config.qk_norm
-            || self.config.rope_interleaved
-        {
+        if self.config.rope_interleaved {
             return None;
         }
         let head = c.lm_head.as_ref().unwrap_or(&c.tok_embeddings);
         if !is_cuda_compact_qtype(head.qtype) {
             return None;
         }
+        let mut has_qk_norm = self.config.qk_norm;
         for b in &c.layers {
-            if b.q_bias.is_some()
-                || b.k_bias.is_some()
-                || b.v_bias.is_some()
-                || b.o_bias.is_some()
-                || b.q_norm.is_some()
-                || b.k_norm.is_some()
-                || !is_cuda_compact_qtype(b.q_proj.qtype)
+            if b.q_norm.is_some() || b.k_norm.is_some() {
+                has_qk_norm = true;
+            }
+            if !is_cuda_compact_qtype(b.q_proj.qtype)
                 || !is_cuda_compact_qtype(b.k_proj.qtype)
                 || !is_cuda_compact_qtype(b.v_proj.qtype)
                 || !is_cuda_compact_qtype(b.o_proj.qtype)
@@ -6472,6 +6488,26 @@ impl CausalLM {
                 return None;
             }
         }
+        let max_lora_rank = self.lora.as_ref().map_or(0, |l| {
+            l.layers
+                .iter()
+                .flat_map(|ll| {
+                    [
+                        &ll.q_proj,
+                        &ll.k_proj,
+                        &ll.v_proj,
+                        &ll.o_proj,
+                        &ll.gate_proj,
+                        &ll.up_proj,
+                        &ll.down_proj,
+                    ]
+                    .into_iter()
+                    .flatten()
+                })
+                .map(|a| a.rank)
+                .max()
+                .unwrap_or(0)
+        });
 
         let d_model = self.config.d_model;
         let num_heads = self.config.num_heads;
@@ -6508,6 +6544,17 @@ impl CausalLM {
                 d_h: sess.alloc_f32(d_model)?,
                 d_xn: sess.alloc_f32(d_model)?,
                 d_rstd: sess.alloc_f32(1)?,
+                d_qk_rstd: sess.alloc_f32(num_heads.max(num_kv_heads).max(1))?,
+                d_qk_tmp: if has_qk_norm {
+                    Some(sess.alloc_f32(q_dim.max(kv_dim))?)
+                } else {
+                    None
+                },
+                d_lora_tmp: if max_lora_rank > 0 {
+                    Some(sess.alloc_f32(max_lora_rank)?)
+                } else {
+                    None
+                },
                 d_q: sess.alloc_f32(q_dim)?,
                 d_k: sess.alloc_f32(kv_dim)?,
                 d_v: sess.alloc_f32(kv_dim)?,
@@ -6528,9 +6575,52 @@ impl CausalLM {
 }
 
 #[cfg(feature = "cuda-dynamic")]
+fn cuda_decode_lora_add(
+    sess: &mut cuda_nn::CudaVramSession<'_>,
+    adapter: Option<&crate::nn::lora::LoRAAdapterMatrix>,
+    d_x: crate::backends::cuda::CuDevicePtr,
+    d_out: crate::backends::cuda::CuDevicePtr,
+    d_lora_tmp: Option<&CudaDeviceBuf>,
+) -> OchreResult<()> {
+    let (Some(a), Some(tmp)) = (adapter, d_lora_tmp) else {
+        return Ok(());
+    };
+    let d_a = sess.upload_cached_f32(&a.a)?;
+    let d_b = sess.upload_cached_f32(&a.b)?;
+    let scale = a.alpha / (a.rank as f32);
+    sess.sgemm_dev(
+        1,
+        a.rank,
+        a.in_features,
+        d_x,
+        d_a,
+        tmp.ptr(),
+        false,
+        true,
+        1.0,
+        0.0,
+        DType::F32,
+    )?;
+    sess.sgemm_dev(
+        1,
+        a.out_features,
+        a.rank,
+        tmp.ptr(),
+        d_b,
+        d_out,
+        false,
+        true,
+        scale,
+        1.0,
+        DType::F32,
+    )
+}
+
+#[cfg(feature = "cuda-dynamic")]
 fn cuda_compact_forward_tokens(
     c: &CompactWeights,
     config: &CausalLMConfig,
+    lora: Option<&crate::nn::lora::CausalLMLoRA>,
     st: &mut CudaCompactDecodeState,
     token_ids: &[usize],
     logits_out: &mut [f32],
@@ -6579,6 +6669,7 @@ fn cuda_compact_forward_tokens(
                 let d_wd =
                     sess.upload_cached_bytes(&b.w_down.data, b.w_down.qtype.to_tag() as u64)?;
 
+                let layer_lora = lora.and_then(|lm| lm.layers.get(l));
                 sess.rmsnorm_fwd_dev(
                     st.d_h.ptr(),
                     d_an,
@@ -6596,6 +6687,17 @@ fn cuda_compact_forward_tokens(
                     d_model,
                     b.q_proj.qtype,
                 )?;
+                cuda_decode_lora_add(
+                    sess,
+                    layer_lora.and_then(|ll| ll.q_proj.as_ref()),
+                    st.d_xn.ptr(),
+                    st.d_q.ptr(),
+                    st.d_lora_tmp.as_ref(),
+                )?;
+                if let Some(ref qb) = b.q_bias {
+                    let d_qb = sess.upload_cached_f32(qb)?;
+                    sess.add_bias_row_f32(st.d_q.ptr(), d_qb, 1, q_dim)?;
+                }
                 sess.quant_matvec_dev(
                     d_wk,
                     st.d_xn.ptr(),
@@ -6604,6 +6706,17 @@ fn cuda_compact_forward_tokens(
                     d_model,
                     b.k_proj.qtype,
                 )?;
+                cuda_decode_lora_add(
+                    sess,
+                    layer_lora.and_then(|ll| ll.k_proj.as_ref()),
+                    st.d_xn.ptr(),
+                    st.d_k.ptr(),
+                    st.d_lora_tmp.as_ref(),
+                )?;
+                if let Some(ref kb) = b.k_bias {
+                    let d_kb = sess.upload_cached_f32(kb)?;
+                    sess.add_bias_row_f32(st.d_k.ptr(), d_kb, 1, kv_dim)?;
+                }
                 sess.quant_matvec_dev(
                     d_wv,
                     st.d_xn.ptr(),
@@ -6612,6 +6725,43 @@ fn cuda_compact_forward_tokens(
                     d_model,
                     b.v_proj.qtype,
                 )?;
+                cuda_decode_lora_add(
+                    sess,
+                    layer_lora.and_then(|ll| ll.v_proj.as_ref()),
+                    st.d_xn.ptr(),
+                    st.d_v.ptr(),
+                    st.d_lora_tmp.as_ref(),
+                )?;
+                if let Some(ref vb) = b.v_bias {
+                    let d_vb = sess.upload_cached_f32(vb)?;
+                    sess.add_bias_row_f32(st.d_v.ptr(), d_vb, 1, kv_dim)?;
+                }
+                if let (Some(qg), Some(qk_tmp)) = (&b.q_norm, &st.d_qk_tmp) {
+                    let d_qg = sess.upload_cached_f32(qg)?;
+                    sess.rmsnorm_fwd_dev(
+                        st.d_q.ptr(),
+                        d_qg,
+                        qk_tmp.ptr(),
+                        st.d_qk_rstd.ptr(),
+                        num_heads,
+                        head_dim,
+                        eps,
+                    )?;
+                    sess.copy_f32(qk_tmp.ptr(), st.d_q.ptr(), q_dim)?;
+                }
+                if let (Some(kg), Some(qk_tmp)) = (&b.k_norm, &st.d_qk_tmp) {
+                    let d_kg = sess.upload_cached_f32(kg)?;
+                    sess.rmsnorm_fwd_dev(
+                        st.d_k.ptr(),
+                        d_kg,
+                        qk_tmp.ptr(),
+                        st.d_qk_rstd.ptr(),
+                        num_kv_heads,
+                        head_dim,
+                        eps,
+                    )?;
+                    sess.copy_f32(qk_tmp.ptr(), st.d_k.ptr(), kv_dim)?;
+                }
 
                 sess.rope(
                     st.d_q.ptr(),
@@ -6693,6 +6843,17 @@ fn cuda_compact_forward_tokens(
                     q_dim,
                     b.o_proj.qtype,
                 )?;
+                cuda_decode_lora_add(
+                    sess,
+                    layer_lora.and_then(|ll| ll.o_proj.as_ref()),
+                    st.d_attn.ptr(),
+                    st.d_sub.ptr(),
+                    st.d_lora_tmp.as_ref(),
+                )?;
+                if let Some(ref ob) = b.o_bias {
+                    let d_ob = sess.upload_cached_f32(ob)?;
+                    sess.add_bias_row_f32(st.d_sub.ptr(), d_ob, 1, d_model)?;
+                }
                 sess.add_inplace_dev_f32(st.d_h.ptr(), st.d_sub.ptr(), d_model)?;
 
                 sess.rmsnorm_fwd_dev(
@@ -6712,6 +6873,13 @@ fn cuda_compact_forward_tokens(
                     d_model,
                     b.w_gate.qtype,
                 )?;
+                cuda_decode_lora_add(
+                    sess,
+                    layer_lora.and_then(|ll| ll.gate_proj.as_ref()),
+                    st.d_xn.ptr(),
+                    st.d_gate.ptr(),
+                    st.d_lora_tmp.as_ref(),
+                )?;
                 sess.quant_matvec_dev(
                     d_wu,
                     st.d_xn.ptr(),
@@ -6719,6 +6887,13 @@ fn cuda_compact_forward_tokens(
                     ffn_dim,
                     d_model,
                     b.w_up.qtype,
+                )?;
+                cuda_decode_lora_add(
+                    sess,
+                    layer_lora.and_then(|ll| ll.up_proj.as_ref()),
+                    st.d_xn.ptr(),
+                    st.d_up.ptr(),
+                    st.d_lora_tmp.as_ref(),
                 )?;
                 sess.swiglu_fwd(st.d_gate.ptr(), st.d_up.ptr(), st.d_swiglu.ptr(), ffn_dim)?;
                 sess.quant_matvec_dev(
@@ -6728,6 +6903,13 @@ fn cuda_compact_forward_tokens(
                     d_model,
                     ffn_dim,
                     b.w_down.qtype,
+                )?;
+                cuda_decode_lora_add(
+                    sess,
+                    layer_lora.and_then(|ll| ll.down_proj.as_ref()),
+                    st.d_swiglu.ptr(),
+                    st.d_sub.ptr(),
+                    st.d_lora_tmp.as_ref(),
                 )?;
                 sess.add_inplace_dev_f32(st.d_h.ptr(), st.d_sub.ptr(), d_model)?;
             }
@@ -6772,6 +6954,8 @@ pub struct DecodeSession {
     scratch: DecodeScratch,
     #[cfg(feature = "cuda-dynamic")]
     cuda_compact: Option<CudaCompactDecodeState>,
+    #[cfg(feature = "tpu-pjrt")]
+    tpu_compact: Option<crate::nn::tpu_llm::TpuCompactDecodeState>,
     prompt_ids: Vec<usize>,
     stop_token_ids: Vec<usize>,
     pub max_new_tokens: usize,
@@ -6873,12 +7057,16 @@ impl DecodeSession {
                 }
             }
             CausalLMWeights::Compact(c) => {
+                #[allow(unused_mut)]
+                let mut handled_accel = false;
                 #[cfg(feature = "cuda-dynamic")]
                 if let Some(ref mut cuda_st) = self.cuda_compact {
+                    handled_accel = true;
                     if is_prefill {
                         cuda_compact_forward_tokens(
                             c,
                             &self.model.config,
+                            self.model.lora.as_ref(),
                             cuda_st,
                             &self.prompt_ids,
                             &mut self.logits,
@@ -6892,12 +7080,40 @@ impl DecodeSession {
                         cuda_compact_forward_tokens(
                             c,
                             &self.model.config,
+                            self.model.lora.as_ref(),
                             cuda_st,
                             &[prev],
                             &mut self.logits,
                         )?;
                     }
-                } else {
+                }
+                #[cfg(feature = "tpu-pjrt")]
+                if !handled_accel && let Some(ref mut tpu_st) = self.tpu_compact {
+                    handled_accel = true;
+                    if is_prefill {
+                        crate::nn::tpu_llm::tpu_compact_forward_tokens(
+                            c,
+                            &self.model.config,
+                            tpu_st,
+                            &self.prompt_ids,
+                            &mut self.logits,
+                        )?;
+                    } else {
+                        let prev = self.pending_token.ok_or_else(|| {
+                            OchreError::General(
+                                "DecodeSession missing previous token ( >_< )".into(),
+                            )
+                        })?;
+                        crate::nn::tpu_llm::tpu_compact_forward_tokens(
+                            c,
+                            &self.model.config,
+                            tpu_st,
+                            &[prev],
+                            &mut self.logits,
+                        )?;
+                    }
+                }
+                if !handled_accel {
                     let DecodeScratch::Compact(ref mut cs) = self.scratch else {
                         return Err(OchreError::General("Invalid DecodeScratch state".into()));
                     };

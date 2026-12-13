@@ -26,4 +26,6 @@ pub mod sequential;
 pub mod simd_math;
 pub mod tensor;
 pub mod tokenizer;
+#[cfg(feature = "tpu-pjrt")]
+pub mod tpu_llm;
 pub mod transformer;

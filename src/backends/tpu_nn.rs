@@ -23,6 +23,7 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 // PJRT C API constants matching `src/backends/tpu.rs` and OpenXLA `pjrt_c_api.h`
+const PJRT_BUFFER_TYPE_S32: c_int = 4;
 const PJRT_BUFFER_TYPE_F32: c_int = 11;
 const PJRT_BUFFER_TYPE_BF16: c_int = 16;
 const PJRT_HOST_BUFFER_SEMANTICS_IMMUTABLE_ONLY_DURING_CALL: c_int = 0;
@@ -461,6 +462,276 @@ fn download_buffer(
     // SAFETY: `dst` has `dst_size` bytes matching the device buffer's row-major layout.
     let err = unsafe { to_host_fn(&mut args) };
     check_pjrt_err(api, err) && await_and_destroy_event(api, args.event)
+}
+
+/// Safe RAII handle around a persistent TPU HBM `PJRT_Buffer` (*≧ω≦*).
+pub struct TpuHbmBuffer {
+    api: *const PjrtApiPrefix,
+    raw: *mut PjrtBuffer,
+    dims: Vec<i64>,
+    is_bf16: bool,
+}
+
+// SAFETY: PJRT buffers are immutable device handles whose destruction is thread-safe.
+unsafe impl Send for TpuHbmBuffer {}
+// SAFETY: PJRT buffers are immutable after creation; `api` points to a static function table.
+unsafe impl Sync for TpuHbmBuffer {}
+
+impl Drop for TpuHbmBuffer {
+    fn drop(&mut self) {
+        if !self.raw.is_null() && !self.api.is_null() {
+            // SAFETY: `self.api` lives for `'static` in `TPU_NN_CTX` and `self.raw` is owned once.
+            let api = unsafe { &*self.api };
+            destroy_buffer(api, self.raw);
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+impl TpuHbmBuffer {
+    /// Tensor dimensions stored in TPU HBM.
+    #[inline]
+    pub fn dims(&self) -> &[i64] {
+        &self.dims
+    }
+
+    /// Total scalar element count in this HBM buffer.
+    #[inline]
+    pub fn numel(&self) -> usize {
+        self.dims
+            .iter()
+            .fold(1usize, |acc, &d| acc.saturating_mul(d.max(0) as usize))
+    }
+}
+
+/// Active TPU PJRT HBM session for compiling and executing cached StableHLO programs (＾▽＾).
+pub struct TpuSession {
+    ctx: &'static TpuNnContext,
+    device_idx: usize,
+}
+
+impl TpuSession {
+    fn api(&self) -> &'static PjrtApiPrefix {
+        // SAFETY: `ctx.api.0` points to the static PJRT API table loaded in `TPU_NN_CTX`.
+        unsafe { &*self.ctx.api.0 }
+    }
+
+    fn device(&self) -> *mut PjrtDevice {
+        let idx = self
+            .device_idx
+            .min(self.ctx.devices.len().saturating_sub(1));
+        self.ctx.devices[idx].0
+    }
+
+    /// Uploads an `f32` host slice into TPU HBM.
+    pub fn upload_f32(&self, data: &[f32], dims: &[i64]) -> OchreResult<TpuHbmBuffer> {
+        let raw = upload_raw_buffer(
+            self.api(),
+            self.ctx.client.0,
+            self.device(),
+            data.as_ptr().cast::<c_void>(),
+            PJRT_BUFFER_TYPE_F32,
+            dims,
+        )
+        .ok_or_else(|| OchreError::DeviceError("TPU HBM upload_f32 failed (´；ω；`)".into()))?;
+        Ok(TpuHbmBuffer {
+            api: self.ctx.api.0,
+            raw,
+            dims: dims.to_vec(),
+            is_bf16: false,
+        })
+    }
+
+    /// Uploads raw `bf16` (`u16`) bits directly into TPU HBM (zero FP32 conversion overhead).
+    pub fn upload_bf16(&self, data: &[u16], dims: &[i64]) -> OchreResult<TpuHbmBuffer> {
+        let raw = upload_raw_buffer(
+            self.api(),
+            self.ctx.client.0,
+            self.device(),
+            data.as_ptr().cast::<c_void>(),
+            PJRT_BUFFER_TYPE_BF16,
+            dims,
+        )
+        .ok_or_else(|| OchreError::DeviceError("TPU HBM upload_bf16 failed (´；ω；`)".into()))?;
+        Ok(TpuHbmBuffer {
+            api: self.ctx.api.0,
+            raw,
+            dims: dims.to_vec(),
+            is_bf16: true,
+        })
+    }
+
+    /// Converts an `f32` slice to `bf16` on host and uploads it into TPU HBM.
+    pub fn upload_f32_as_bf16(&self, data: &[f32], dims: &[i64]) -> OchreResult<TpuHbmBuffer> {
+        let bf16: Vec<u16> = data.iter().map(|&v| f32_to_bf16(v)).collect();
+        self.upload_bf16(&bf16, dims)
+    }
+
+    /// Uploads an `i32` host slice (e.g., token indices or KV position) into TPU HBM.
+    pub fn upload_i32(&self, data: &[i32], dims: &[i64]) -> OchreResult<TpuHbmBuffer> {
+        let raw = upload_raw_buffer(
+            self.api(),
+            self.ctx.client.0,
+            self.device(),
+            data.as_ptr().cast::<c_void>(),
+            PJRT_BUFFER_TYPE_S32,
+            dims,
+        )
+        .ok_or_else(|| OchreError::DeviceError("TPU HBM upload_i32 failed (´；ω；`)".into()))?;
+        Ok(TpuHbmBuffer {
+            api: self.ctx.api.0,
+            raw,
+            dims: dims.to_vec(),
+            is_bf16: false,
+        })
+    }
+
+    /// Downloads an `f32` or `bf16` TPU HBM buffer into a row-major `f32` host slice.
+    pub fn download_f32(&self, buf: &TpuHbmBuffer, dst: &mut [f32]) -> OchreResult<()> {
+        let expected = buf.numel();
+        if dst.len() != expected {
+            return Err(OchreError::InvalidParameter(format!(
+                "TPU download_f32 length mismatch: dst={} vs buf={} ( >_< )",
+                dst.len(),
+                expected
+            )));
+        }
+        let rank = buf.dims.len();
+        let minor_to_major: Vec<i64> = (0..rank).rev().map(|i| i as i64).collect();
+        if buf.is_bf16 {
+            let mut raw_bf16 = vec![0u16; expected];
+            let ok = download_buffer(
+                self.api(),
+                buf.raw,
+                raw_bf16.as_mut_ptr().cast::<c_void>(),
+                expected * std::mem::size_of::<u16>(),
+                &minor_to_major,
+            );
+            if !ok {
+                return Err(OchreError::DeviceError(
+                    "TPU HBM download_bf16 failed (´；ω；`)".into(),
+                ));
+            }
+            for (d, &b) in dst.iter_mut().zip(raw_bf16.iter()) {
+                *d = bf16_to_f32(b);
+            }
+            Ok(())
+        } else {
+            let ok = download_buffer(
+                self.api(),
+                buf.raw,
+                dst.as_mut_ptr().cast::<c_void>(),
+                expected * std::mem::size_of::<f32>(),
+                &minor_to_major,
+            );
+            if !ok {
+                return Err(OchreError::DeviceError(
+                    "TPU HBM download_f32 failed (´；ω；`)".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Compiles (with persistent cache) and executes a StableHLO MLIR program on TPU HBM buffers.
+    pub fn compile_and_run(
+        &self,
+        cache_key: &str,
+        mlir_src: &str,
+        inputs: &[&TpuHbmBuffer],
+        out_specs: &[(Vec<i64>, bool)],
+    ) -> OchreResult<Vec<TpuHbmBuffer>> {
+        let exec = get_or_compile(self.ctx, cache_key, mlir_src).ok_or_else(|| {
+            OchreError::DeviceError(format!(
+                "TPU StableHLO compile failed for '{cache_key}' (´；ω；`)"
+            ))
+        })?;
+        let api = self.api();
+        let exec_fn = api.loaded_executable_execute.ok_or_else(|| {
+            OchreError::DeviceError("PJRT_LoadedExecutable_Execute unavailable ( >_< )".into())
+        })?;
+
+        let mut arg_ptrs: Vec<*mut PjrtBuffer> = inputs.iter().map(|b| b.raw).collect();
+        let arg_lists: [*const *mut PjrtBuffer; 1] = [arg_ptrs.as_mut_ptr()];
+        let mut out_ptrs: Vec<*mut PjrtBuffer> = vec![ptr::null_mut(); out_specs.len()];
+        let out_lists: [*mut *mut PjrtBuffer; 1] = [out_ptrs.as_mut_ptr()];
+        let mut complete_event: *mut PjrtEvent = ptr::null_mut();
+
+        let options = PjrtExecuteOptions {
+            struct_size: std::mem::size_of::<PjrtExecuteOptions>(),
+            extension_start: ptr::null_mut(),
+            send_callbacks: ptr::null_mut(),
+            recv_callbacks: ptr::null_mut(),
+            num_send_ops: 0,
+            num_recv_ops: 0,
+            launch_id: 0,
+            non_donatable_input_indices: ptr::null(),
+            num_non_donatable_input_indices: 0,
+            context: ptr::null_mut(),
+            call_location: ptr::null(),
+            num_tasks: 0,
+            task_ids: ptr::null_mut(),
+            incarnation_ids: ptr::null_mut(),
+            multi_slice_config: ptr::null_mut(),
+            use_major_to_minor_data_layout_for_callbacks: false,
+            hlo_output_callbacks: ptr::null_mut(),
+            num_hlo_output_callbacks: 0,
+            custom_options: ptr::null(),
+            num_custom_options: 0,
+        };
+        let mut exec_args = PjrtLoadedExecutableExecuteArgs {
+            struct_size: std::mem::size_of::<PjrtLoadedExecutableExecuteArgs>(),
+            extension_start: ptr::null_mut(),
+            executable: exec,
+            options: &options,
+            argument_lists: arg_lists.as_ptr(),
+            num_devices: 1,
+            num_args: arg_ptrs.len(),
+            output_lists: out_lists.as_ptr(),
+            device_complete_events: &mut complete_event,
+            execute_device: ptr::null_mut(),
+        };
+
+        // SAFETY: `exec` and all `arg_ptrs` are valid PJRT handles owned on `ctx.client`.
+        let err = unsafe { exec_fn(&mut exec_args) };
+        if !check_pjrt_err(api, err) || !await_and_destroy_event(api, complete_event) {
+            for p in out_ptrs {
+                destroy_buffer(api, p);
+            }
+            return Err(OchreError::DeviceError(format!(
+                "TPU StableHLO execute failed for '{cache_key}' (´；ω；`)"
+            )));
+        }
+
+        let mut results = Vec::with_capacity(out_specs.len());
+        for (raw, (dims, is_bf16)) in out_ptrs.into_iter().zip(out_specs.iter()) {
+            if raw.is_null() {
+                return Err(OchreError::DeviceError(format!(
+                    "TPU StableHLO returned null output buffer for '{cache_key}' (´；ω；`)"
+                )));
+            }
+            results.push(TpuHbmBuffer {
+                api: self.ctx.api.0,
+                raw,
+                dims: dims.clone(),
+                is_bf16: *is_bf16,
+            });
+        }
+        Ok(results)
+    }
+}
+
+/// Opens a TPU PJRT HBM session on `tpu_id`. Returns `None` cleanly if TPU runtime is absent.
+pub fn with_tpu_session<R>(
+    tpu_id: usize,
+    f: impl FnOnce(&TpuSession) -> OchreResult<R>,
+) -> Option<OchreResult<R>> {
+    let ctx = get_tpu_nn_ctx()?;
+    let sess = TpuSession {
+        ctx,
+        device_idx: tpu_id,
+    };
+    Some(f(&sess))
 }
 
 /// Emit StableHLO MLIR for batched matrix multiplication (`stablehlo.dot_general`) in `f32` or `bf16`.
