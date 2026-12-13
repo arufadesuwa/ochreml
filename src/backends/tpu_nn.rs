@@ -443,7 +443,11 @@ fn upload_raw_buffer(
         client,
         data,
         buffer_type,
-        dims: dims.as_ptr(),
+        dims: if dims.is_empty() {
+            ptr::null()
+        } else {
+            dims.as_ptr()
+        },
         num_dims: dims.len(),
         byte_strides: ptr::null(),
         num_byte_strides: 0,
@@ -737,12 +741,21 @@ impl TpuSession {
 
         // SAFETY: `exec` and all `arg_ptrs` are valid PJRT handles owned on `ctx.client`.
         let err = unsafe { exec_fn(&mut exec_args) };
-        if !check_pjrt_err(api, err) || !await_and_destroy_event(api, complete_event) {
+        if let Some(msg) = take_pjrt_err_msg(api, err) {
+            let _ = await_and_destroy_event(api, complete_event);
             for p in out_ptrs {
                 destroy_buffer(api, p);
             }
             return Err(OchreError::DeviceError(format!(
-                "TPU StableHLO execute failed for '{cache_key}' (´；ω；`)"
+                "TPU StableHLO execute failed for '{cache_key}': {msg} (´；ω；`)"
+            )));
+        }
+        if !await_and_destroy_event(api, complete_event) {
+            for p in out_ptrs {
+                destroy_buffer(api, p);
+            }
+            return Err(OchreError::DeviceError(format!(
+                "TPU StableHLO event await failed for '{cache_key}' (´；ω；`)"
             )));
         }
 
