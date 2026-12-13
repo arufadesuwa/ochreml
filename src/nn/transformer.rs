@@ -7148,42 +7148,6 @@ impl DecodeSession {
                         )?;
                     }
                 }
-                #[cfg(not(feature = "cuda-dynamic"))]
-                {
-                    let DecodeScratch::Compact(ref mut cs) = self.scratch else {
-                        return Err(OchreError::General("Invalid DecodeScratch state".into()));
-                    };
-                    if is_prefill {
-                        compact_forward_sequence(
-                            c,
-                            &self.model.config,
-                            &self.model.device,
-                            &self.prompt_ids,
-                            Some(&mut self.caches),
-                            cs,
-                            &mut self.logits,
-                            false,
-                            self.model.lora.as_ref(),
-                        )?;
-                    } else {
-                        let prev = self.pending_token.ok_or_else(|| {
-                            OchreError::General(
-                                "DecodeSession missing previous token ( >_< )".into(),
-                            )
-                        })?;
-                        compact_forward_sequence(
-                            c,
-                            &self.model.config,
-                            &self.model.device,
-                            &[prev],
-                            Some(&mut self.caches),
-                            cs,
-                            &mut self.logits,
-                            false,
-                            self.model.lora.as_ref(),
-                        )?;
-                    }
-                }
             }
         }
 
