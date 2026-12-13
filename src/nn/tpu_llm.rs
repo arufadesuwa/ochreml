@@ -158,7 +158,7 @@ pub fn emit_tpu_decode_block_mlir(spec: &TpuDecodeBlockSpec) -> String {
     );
     let _ = writeln!(
         s,
-        "    %x_sum = stablehlo.reduce(%x_sq init: %c0_f32) across dimensions = [1] : (tensor<1x{d}xf32>, tensor<f32>) -> tensor<1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}"
+        "    %x_sum = stablehlo.reduce(%x_sq init: %c0_f32) across dimensions = [1] : (tensor<1x{d}xf32>, tensor<f32>) -> tensor<1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}"
     );
     let _ = writeln!(
         s,
@@ -277,7 +277,7 @@ pub fn emit_tpu_decode_block_mlir(spec: &TpuDecodeBlockSpec) -> String {
         );
         let _ = writeln!(
             s,
-            "    %q_sm = stablehlo.reduce(%q_sq init: %c0_f32) across dimensions = [1] : (tensor<{nh}x{hd}xf32>, tensor<f32>) -> tensor<{nh}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}"
+            "    %q_sm = stablehlo.reduce(%q_sq init: %c0_f32) across dimensions = [1] : (tensor<{nh}x{hd}xf32>, tensor<f32>) -> tensor<{nh}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}"
         );
         let _ = writeln!(
             s,
@@ -327,7 +327,7 @@ pub fn emit_tpu_decode_block_mlir(spec: &TpuDecodeBlockSpec) -> String {
         );
         let _ = writeln!(
             s,
-            "    %k_sm = stablehlo.reduce(%k_sq init: %c0_f32) across dimensions = [1] : (tensor<{nkv}x{hd}xf32>, tensor<f32>) -> tensor<{nkv}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}"
+            "    %k_sm = stablehlo.reduce(%k_sq init: %c0_f32) across dimensions = [1] : (tensor<{nkv}x{hd}xf32>, tensor<f32>) -> tensor<{nkv}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}"
         );
         let _ = writeln!(
             s,
@@ -539,7 +539,7 @@ pub fn emit_tpu_decode_block_mlir(spec: &TpuDecodeBlockSpec) -> String {
     );
     let _ = writeln!(
         s,
-        "    %s_max = stablehlo.reduce(%scores_m init: %c_ninf_s) across dimensions = [2] : (tensor<{nh}x1x{max_s}xf32>, tensor<f32>) -> tensor<{nh}x1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.maximum %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}"
+        "    %s_max = stablehlo.reduce(%scores_m init: %c_ninf_s) across dimensions = [2] : (tensor<{nh}x1x{max_s}xf32>, tensor<f32>) -> tensor<{nh}x1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.maximum %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}"
     );
     let _ = writeln!(
         s,
@@ -555,7 +555,7 @@ pub fn emit_tpu_decode_block_mlir(spec: &TpuDecodeBlockSpec) -> String {
     );
     let _ = writeln!(
         s,
-        "    %s_sum = stablehlo.reduce(%s_exp init: %c0_f32) across dimensions = [2] : (tensor<{nh}x1x{max_s}xf32>, tensor<f32>) -> tensor<{nh}x1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}"
+        "    %s_sum = stablehlo.reduce(%s_exp init: %c0_f32) across dimensions = [2] : (tensor<{nh}x1x{max_s}xf32>, tensor<f32>) -> tensor<{nh}x1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}"
     );
     let _ = writeln!(
         s,
@@ -609,7 +609,7 @@ pub fn emit_tpu_decode_block_mlir(spec: &TpuDecodeBlockSpec) -> String {
     );
     let _ = writeln!(
         s,
-        "    %hm_sum = stablehlo.reduce(%hm_sq init: %c0_f32) across dimensions = [1] : (tensor<1x{d}xf32>, tensor<f32>) -> tensor<1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}"
+        "    %hm_sum = stablehlo.reduce(%hm_sq init: %c0_f32) across dimensions = [1] : (tensor<1x{d}xf32>, tensor<f32>) -> tensor<1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}"
     );
     let _ = writeln!(
         s,
@@ -696,7 +696,7 @@ pub fn emit_tpu_lm_head_mlir(d_model: usize, vocab_size: usize, eps: f32) -> Str
          \x20   %c_eps = stablehlo.constant dense<{eps:.8e}> : tensor<1x1xf32>\n\
          \x20   %c_inv = stablehlo.constant dense<{inv_d:.8e}> : tensor<1x1xf32>\n\
          \x20   %sq = stablehlo.multiply %x, %x : tensor<1x{d_model}xf32>\n\
-         \x20   %sm = stablehlo.reduce(%sq init: %c0) across dimensions = [1] : (tensor<1x{d_model}xf32>, tensor<f32>) -> tensor<1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}\n\
+         \x20   %sm = stablehlo.reduce(%sq init: %c0) across dimensions = [1] : (tensor<1x{d_model}xf32>, tensor<f32>) -> tensor<1xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}\n\
          \x20   %sm2 = stablehlo.reshape %sm : (tensor<1xf32>) -> tensor<1x1xf32>\n\
          \x20   %mn = stablehlo.multiply %sm2, %c_inv : tensor<1x1xf32>\n\
          \x20   %vr = stablehlo.add %mn, %c_eps : tensor<1x1xf32>\n\
@@ -754,11 +754,11 @@ pub fn emit_tpu_lm_head_ce_mlir(chunk_tokens: usize, d_model: usize, vocab_size:
          \x20   %c0_2d = stablehlo.constant dense<0.0> : tensor<{c}x{v}xf32>\n\
          \x20   %h_bf = stablehlo.convert %h : (tensor<{c}x{d}xf32>) -> tensor<{c}x{d}xbf16>\n\
          \x20   %logits = stablehlo.dot_general %h_bf, %w, contracting_dims = [1] x [1] : (tensor<{c}x{d}xbf16>, tensor<{v}x{d}xbf16>) -> tensor<{c}x{v}xf32>\n\
-         \x20   %m = stablehlo.reduce(%logits init: %c_ninf) across dimensions = [1] : (tensor<{c}x{v}xf32>, tensor<f32>) -> tensor<{c}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.maximum %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}\n\
+         \x20   %m = stablehlo.reduce(%logits init: %c_ninf) across dimensions = [1] : (tensor<{c}x{v}xf32>, tensor<f32>) -> tensor<{c}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.maximum %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}\n\
          \x20   %m_b = stablehlo.broadcast_in_dim %m, dims = [0] : (tensor<{c}xf32>) -> tensor<{c}x{v}xf32>\n\
          \x20   %sh = stablehlo.subtract %logits, %m_b : tensor<{c}x{v}xf32>\n\
          \x20   %ex = stablehlo.exponential %sh : tensor<{c}x{v}xf32>\n\
-         \x20   %sm = stablehlo.reduce(%ex init: %c0) across dimensions = [1] : (tensor<{c}x{v}xf32>, tensor<f32>) -> tensor<{c}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}\n\
+         \x20   %sm = stablehlo.reduce(%ex init: %c0) across dimensions = [1] : (tensor<{c}x{v}xf32>, tensor<f32>) -> tensor<{c}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}\n\
          \x20   %sm_b = stablehlo.broadcast_in_dim %sm, dims = [0] : (tensor<{c}xf32>) -> tensor<{c}x{v}xf32>\n\
          \x20   %probs = stablehlo.divide %ex, %sm_b : tensor<{c}x{v}xf32>\n\
          \x20   %lse = stablehlo.log %sm : tensor<{c}xf32>\n\
@@ -767,9 +767,9 @@ pub fn emit_tpu_lm_head_ce_mlir(chunk_tokens: usize, d_model: usize, vocab_size:
          \x20   %eq = stablehlo.compare EQ, %col, %t_b, SIGNED : (tensor<{c}x{v}xi32>, tensor<{c}x{v}xi32>) -> tensor<{c}x{v}xi1>\n\
          \x20   %oh = stablehlo.select %eq, %c1, %c0_2d : tensor<{c}x{v}xi1>, tensor<{c}x{v}xf32>\n\
          \x20   %t_sh = stablehlo.multiply %sh, %oh : tensor<{c}x{v}xf32>\n\
-         \x20   %t_val = stablehlo.reduce(%t_sh init: %c0) across dimensions = [1] : (tensor<{c}x{v}xf32>, tensor<f32>) -> tensor<{c}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}\n\
+         \x20   %t_val = stablehlo.reduce(%t_sh init: %c0) across dimensions = [1] : (tensor<{c}x{v}xf32>, tensor<f32>) -> tensor<{c}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}\n\
          \x20   %nll = stablehlo.subtract %lse, %t_val : tensor<{c}xf32>\n\
-         \x20   %loss_sum = stablehlo.reduce(%nll init: %c0) across dimensions = [0] : (tensor<{c}xf32>, tensor<f32>) -> tensor<f32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %r = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %r : tensor<f32> }}\n\
+         \x20   %loss_sum = stablehlo.reduce(%nll init: %c0) across dimensions = [0] : (tensor<{c}xf32>, tensor<f32>) -> tensor<f32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %r = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %r : tensor<f32>\n    }}\n\
          \x20   %dlog0 = stablehlo.subtract %probs, %oh : tensor<{c}x{v}xf32>\n\
          \x20   %sc_b = stablehlo.broadcast_in_dim %scale, dims = [] : (tensor<f32>) -> tensor<{c}x{v}xf32>\n\
          \x20   %dlog = stablehlo.multiply %dlog0, %sc_b : tensor<{c}x{v}xf32>\n\
@@ -2092,6 +2092,7 @@ mod tests {
         assert!(mlir.contains("%qb: tensor<576xf32>"));
         assert!(mlir.contains("%qn: tensor<64xf32>"));
         assert!(mlir.contains("tensor<3x3x256x64xbf16>"));
+        assert!(!mlir.contains(';'));
         assert_eq!(mlir.matches('{').count(), mlir.matches('}').count());
     }
 

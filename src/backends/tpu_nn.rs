@@ -1392,7 +1392,7 @@ fn emit_mlp_step_ops(
             );
             let _ = writeln!(
                 body,
-                "{indent}{sum_all} = stablehlo.reduce({sq} init: {z0}) across dimensions = [0, 1] : ({logits_ty}, tensor<f32>) -> tensor<f32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %s = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %s : tensor<f32> }}"
+                "{indent}{sum_all} = stablehlo.reduce({sq} init: {z0}) across dimensions = [0, 1] : ({logits_ty}, tensor<f32>) -> tensor<f32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %s = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %s : tensor<f32>\n    }}"
             );
             let _ = writeln!(
                 body,
@@ -1445,7 +1445,7 @@ fn emit_mlp_step_ops(
             );
             let _ = writeln!(
                 body,
-                "{indent}{max_r} = stablehlo.reduce({cur_act_f32} init: {ninf}) across dimensions = [1] : ({logits_ty}, tensor<f32>) -> {row_ty} reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %m = stablehlo.maximum %a, %b : tensor<f32>; stablehlo.return %m : tensor<f32> }}"
+                "{indent}{max_r} = stablehlo.reduce({cur_act_f32} init: {ninf}) across dimensions = [1] : ({logits_ty}, tensor<f32>) -> {row_ty} reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %m = stablehlo.maximum %a, %b : tensor<f32>\n      stablehlo.return %m : tensor<f32>\n    }}"
             );
             let _ = writeln!(
                 body,
@@ -1465,7 +1465,7 @@ fn emit_mlp_step_ops(
             );
             let _ = writeln!(
                 body,
-                "{indent}{sum_exp} = stablehlo.reduce({exps} init: {z0}) across dimensions = [1] : ({logits_ty}, tensor<f32>) -> {row_ty} reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %s = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %s : tensor<f32> }}"
+                "{indent}{sum_exp} = stablehlo.reduce({exps} init: {z0}) across dimensions = [1] : ({logits_ty}, tensor<f32>) -> {row_ty} reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %s = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %s : tensor<f32>\n    }}"
             );
             let _ = writeln!(
                 body,
@@ -1493,7 +1493,7 @@ fn emit_mlp_step_ops(
             );
             let _ = writeln!(
                 body,
-                "{indent}{sum_loss} = stablehlo.reduce({prod} init: {z0}) across dimensions = [0, 1] : ({logits_ty}, tensor<f32>) -> tensor<f32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %s = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %s : tensor<f32> }}"
+                "{indent}{sum_loss} = stablehlo.reduce({prod} init: {z0}) across dimensions = [0, 1] : ({logits_ty}, tensor<f32>) -> tensor<f32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %s = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %s : tensor<f32>\n    }}"
             );
             let _ = writeln!(
                 body,
@@ -1550,7 +1550,7 @@ fn emit_mlp_step_ops(
         );
         let _ = writeln!(
             body,
-            "{indent}{db} = stablehlo.reduce({d_out} init: {zb}) across dimensions = [0] : (tensor<{b}x{d_out_dim}xf32>, tensor<f32>) -> tensor<{d_out_dim}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{ %s = stablehlo.add %a, %b : tensor<f32>; stablehlo.return %s : tensor<f32> }}"
+            "{indent}{db} = stablehlo.reduce({d_out} init: {zb}) across dimensions = [0] : (tensor<{b}x{d_out_dim}xf32>, tensor<f32>) -> tensor<{d_out_dim}xf32> reducer(%a: tensor<f32>, %b: tensor<f32>) {{\n      %s = stablehlo.add %a, %b : tensor<f32>\n      stablehlo.return %s : tensor<f32>\n    }}"
         );
         db_vars[l] = db;
 
