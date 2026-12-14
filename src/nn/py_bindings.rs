@@ -3497,7 +3497,7 @@ impl PyCausalLM {
         Ok(PyTensor::from_tensor(out))
     }
 
-    #[pyo3(signature = (input_ids, targets, batch = None, seq_len = None, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false))]
+    #[pyo3(signature = (input_ids, targets, batch = None, seq_len = None, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false, optimizer_8bit = false, zero_stage = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn train_steps(
         &self,
@@ -3516,6 +3516,8 @@ impl PyCausalLM {
         min_lr: Option<f32>,
         chunk_tokens: usize,
         use_loss_scaler: bool,
+        optimizer_8bit: bool,
+        zero_stage: u8,
     ) -> PyResult<Vec<f32>> {
         let (ids, b, s) = ingest_token_ids_with_shape(py, input_ids, batch, seq_len)?;
         let tgt = ingest_usize_vec(py, targets)?;
@@ -3530,6 +3532,8 @@ impl PyCausalLM {
             grad_accum_steps,
             chunk_tokens,
             use_loss_scaler,
+            optimizer_8bit,
+            zero_stage,
         };
         let inner = &self.inner;
         let losses = py.detach(|| -> OchreResult<Vec<f32>> {
@@ -3541,7 +3545,7 @@ impl PyCausalLM {
         Ok(losses)
     }
 
-    #[pyo3(signature = (dataset, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false))]
+    #[pyo3(signature = (dataset, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false, optimizer_8bit = false, zero_stage = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn train_dataset(
         &self,
@@ -3557,6 +3561,8 @@ impl PyCausalLM {
         min_lr: Option<f32>,
         chunk_tokens: usize,
         use_loss_scaler: bool,
+        optimizer_8bit: bool,
+        zero_stage: u8,
     ) -> PyResult<Vec<f32>> {
         let opts = TrainStepsOptions {
             steps,
@@ -3569,6 +3575,8 @@ impl PyCausalLM {
             grad_accum_steps,
             chunk_tokens,
             use_loss_scaler,
+            optimizer_8bit,
+            zero_stage,
         };
         let inner = &self.inner;
         let ds_inner = &mut dataset.inner;

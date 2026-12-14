@@ -1577,6 +1577,12 @@ pub struct TrainStepsOptions {
     pub grad_accum_steps: usize,
     pub chunk_tokens: usize,
     pub use_loss_scaler: bool,
+    /// When `true`, uses blockwise 8-bit `AdamW8bit` optimizer state (~4× lower VRAM/RAM,
+    /// allowing 7B from-scratch pretraining on 1× A100 80 GB / G4 96 GB).
+    pub optimizer_8bit: bool,
+    /// ZeRO optimizer/gradient sharding stage for multi-GPU DDP (`0` = standard DDP,
+    /// `2` = ZeRO-2 reduce-scatter gradients + sharded optimizer state + all-gather weights).
+    pub zero_stage: u8,
 }
 
 impl Default for TrainStepsOptions {
@@ -1592,6 +1598,8 @@ impl Default for TrainStepsOptions {
             grad_accum_steps: 1,
             chunk_tokens: 64,
             use_loss_scaler: false,
+            optimizer_8bit: false,
+            zero_stage: 0,
         }
     }
 }
@@ -1637,6 +1645,12 @@ fn validate_train_steps_options(opts: &TrainStepsOptions) -> OchreResult<()> {
         return Err(OchreError::InvalidParameter(
             "CausalLM::train_steps chunk_tokens must be > 0 ( >_< )".to_string(),
         ));
+    }
+    if opts.zero_stage != 0 && opts.zero_stage != 2 {
+        return Err(OchreError::InvalidParameter(format!(
+            "CausalLM::train_steps zero_stage={} must be 0 (standard DDP) or 2 (ZeRO-2) ( >_< )",
+            opts.zero_stage
+        )));
     }
     Ok(())
 }
@@ -3787,6 +3801,47 @@ impl TrainableCausalWeights {
         }
     }
 
+    fn apply_adamw8bit_update_cpu(
+        &mut self,
+        config: &CausalLMConfig,
+        grads: &[Vec<f32>],
+        opt8: &mut crate::nn::optim::AdamW8bit,
+        master_weights: &mut [Option<Vec<f32>>],
+        step_lr: f32,
+    ) -> OchreResult<()> {
+        let dtype = config.dtype;
+        opt8.set_lr(step_lr);
+        {
+            let mut params_mut = self.parameters_mut();
+            let grad_slices: Vec<&[f32]> = grads.iter().map(Vec::as_slice).collect();
+            let mut param_slices: Vec<&mut [f32]> = params_mut
+                .iter_mut()
+                .zip(master_weights.iter_mut())
+                .map(|(p, mw)| {
+                    if let Some(m) = mw.as_mut() {
+                        m.as_mut_slice()
+                    } else {
+                        p.data.as_mut_slice()
+                    }
+                })
+                .collect();
+            opt8.step_slices(&mut param_slices, &grad_slices)?;
+            for (p, mw) in params_mut.iter_mut().zip(master_weights.iter()) {
+                if let Some(m) = mw {
+                    let q = TensorStorage::from_f32_slice(m, dtype).to_f32_vec();
+                    p.data.copy_from_slice(&q);
+                }
+            }
+        }
+        if config.tie_word_embeddings {
+            self.lm_head
+                .weight
+                .data
+                .copy_from_slice(&self.tok_embeddings.weight.data);
+        }
+        Ok(())
+    }
+
     fn train_steps_cpu(
         &mut self,
         config: &CausalLMConfig,
@@ -3799,12 +3854,26 @@ impl TrainableCausalWeights {
         } else {
             1
         };
-        let TrainableGradOptState {
-            mut grads,
-            mut opt_m,
-            mut opt_v,
-            mut master_weights,
-        } = self.alloc_grad_and_opt_state(config.dtype);
+        let (mut grads, mut opt_m, mut opt_v, mut master_weights, mut opt8) = if opts.optimizer_8bit
+        {
+            let params = self.parameters();
+            let g = params.iter().map(|p| vec![0.0f32; p.data.len()]).collect();
+            let mw = params
+                .iter()
+                .map(|p| {
+                    if config.dtype != DType::F32 {
+                        Some(p.data.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let o8 = crate::nn::optim::AdamW8bit::with_lr(opts.lr, opts.weight_decay)?;
+            (g, Vec::new(), Vec::new(), mw, Some(o8))
+        } else {
+            let st = self.alloc_grad_and_opt_state(config.dtype);
+            (st.grads, st.opt_m, st.opt_v, st.master_weights, None)
+        };
         let mut ws = TrainableCpuWorkspace::new(config, micro_batch, seq_len, opts.checkpoint);
         let chunked_ce = ChunkedLinearCrossEntropy::new(opts.chunk_tokens, 0.0, None)?;
         let mut loss_scaler = if opts.use_loss_scaler {
@@ -3878,16 +3947,20 @@ impl TrainableCausalWeights {
                 clip_grad_vecs_inplace(&mut grads, max_norm);
             }
             opt_step += 1;
-            self.apply_adamw_update_cpu(
-                config,
-                &grads,
-                &mut opt_m,
-                &mut opt_v,
-                &mut master_weights,
-                step_lr,
-                opts.weight_decay,
-                opt_step,
-            );
+            if let Some(ref mut o8) = opt8 {
+                self.apply_adamw8bit_update_cpu(config, &grads, o8, &mut master_weights, step_lr)?;
+            } else {
+                self.apply_adamw_update_cpu(
+                    config,
+                    &grads,
+                    &mut opt_m,
+                    &mut opt_v,
+                    &mut master_weights,
+                    step_lr,
+                    opts.weight_decay,
+                    opt_step,
+                );
+            }
         }
 
         Ok(loss_history)
@@ -3916,12 +3989,41 @@ impl TrainableCausalWeights {
             1
         };
 
-        let TrainableGradOptState {
-            grads: base_grads,
-            mut opt_m,
-            mut opt_v,
-            mut master_weights,
-        } = self.alloc_grad_and_opt_state(config.dtype);
+        let (base_grads, mut opt_m, mut opt_v, mut master_weights, mut opt8, mut zero2) =
+            if opts.zero_stage == 2 {
+                let params = self.parameters();
+                let lens: Vec<usize> = params.iter().map(|p| p.data.len()).collect();
+                let init_slices: Vec<&[f32]> = params.iter().map(|p| p.data.as_slice()).collect();
+                let g: Vec<Vec<f32>> = lens.iter().map(|&l| vec![0.0f32; l]).collect();
+                let z2 = crate::nn::distributed::Zero2OptimizerState::new(
+                    &lens,
+                    nranks,
+                    opts.optimizer_8bit,
+                    config.dtype != DType::F32,
+                    Some(&init_slices),
+                    opts.lr,
+                    opts.weight_decay,
+                )?;
+                (g, Vec::new(), Vec::new(), Vec::new(), None, Some(z2))
+            } else if opts.optimizer_8bit {
+                let params = self.parameters();
+                let g = params.iter().map(|p| vec![0.0f32; p.data.len()]).collect();
+                let mw = params
+                    .iter()
+                    .map(|p| {
+                        if config.dtype != DType::F32 {
+                            Some(p.data.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let o8 = crate::nn::optim::AdamW8bit::with_lr(opts.lr, opts.weight_decay)?;
+                (g, Vec::new(), Vec::new(), mw, Some(o8), None)
+            } else {
+                let st = self.alloc_grad_and_opt_state(config.dtype);
+                (st.grads, st.opt_m, st.opt_v, st.master_weights, None, None)
+            };
         let mut per_rank_grads: Vec<Vec<Vec<f32>>> = vec![base_grads; nranks];
         let mut rank_workspaces: Vec<TrainableCpuWorkspace> = (0..nranks)
             .map(|_| TrainableCpuWorkspace::new(config, micro_batch, seq_len, opts.checkpoint))
@@ -3987,16 +4089,57 @@ impl TrainableCausalWeights {
                 res?;
             }
 
+            let step_loss =
+                (rank_losses.iter().map(|&v| v as f64).sum::<f64>() / (nranks as f64)) as f32;
+            loss_history.push(step_loss);
+
+            #[cfg(feature = "cuda-dynamic")]
+            let usable_ids: &[usize] = if gpu_ids
+                .iter()
+                .all(|&id| cuda_nn::with_vram_session(id, |_| Ok(())).is_some())
+            {
+                gpu_ids
+            } else {
+                &[]
+            };
+            #[cfg(not(feature = "cuda-dynamic"))]
+            let usable_ids: &[usize] = &[];
+
+            if let Some(ref mut z2) = zero2 {
+                let dtype = config.dtype;
+                {
+                    let mut params_mut = self.parameters_mut();
+                    let mut p_slices: Vec<&mut [f32]> = params_mut
+                        .iter_mut()
+                        .map(|p| p.data.as_mut_slice())
+                        .collect();
+                    let applied = z2.step(
+                        &mut p_slices,
+                        &per_rank_grads,
+                        usable_ids,
+                        step_lr,
+                        opts.weight_decay,
+                        opts.grad_clip,
+                        &mut loss_scaler,
+                    )?;
+                    if applied && dtype != DType::F32 {
+                        for p in params_mut.iter_mut() {
+                            let q = TensorStorage::from_f32_slice(&p.data, dtype).to_f32_vec();
+                            p.data.copy_from_slice(&q);
+                        }
+                    }
+                }
+                if config.tie_word_embeddings {
+                    self.lm_head
+                        .weight
+                        .data
+                        .copy_from_slice(&self.tok_embeddings.weight.data);
+                }
+                continue;
+            }
+
             #[cfg(feature = "cuda-dynamic")]
             {
-                let usable_ids: &[usize] = if gpu_ids
-                    .iter()
-                    .all(|&id| cuda_nn::with_vram_session(id, |_| Ok(())).is_some())
-                {
-                    gpu_ids
-                } else {
-                    &[]
-                };
                 let _ = nccl::all_reduce_grad_vecs(&mut per_rank_grads, usable_ids, true)?;
             }
             #[cfg(not(feature = "cuda-dynamic"))]
@@ -4015,10 +4158,6 @@ impl TrainableCausalWeights {
                 }
             }
 
-            let step_loss =
-                (rank_losses.iter().map(|&v| v as f64).sum::<f64>() / (nranks as f64)) as f32;
-            loss_history.push(step_loss);
-
             let all_finite = loss_scaler.unscale_and_check_vecs(&mut per_rank_grads[0]);
             loss_scaler.update(!all_finite);
             if !all_finite {
@@ -4028,16 +4167,26 @@ impl TrainableCausalWeights {
                 clip_grad_vecs_inplace(&mut per_rank_grads[0], max_norm);
             }
             opt_step += 1;
-            self.apply_adamw_update_cpu(
-                config,
-                &per_rank_grads[0],
-                &mut opt_m,
-                &mut opt_v,
-                &mut master_weights,
-                step_lr,
-                opts.weight_decay,
-                opt_step,
-            );
+            if let Some(ref mut o8) = opt8 {
+                self.apply_adamw8bit_update_cpu(
+                    config,
+                    &per_rank_grads[0],
+                    o8,
+                    &mut master_weights,
+                    step_lr,
+                )?;
+            } else {
+                self.apply_adamw_update_cpu(
+                    config,
+                    &per_rank_grads[0],
+                    &mut opt_m,
+                    &mut opt_v,
+                    &mut master_weights,
+                    step_lr,
+                    opts.weight_decay,
+                    opt_step,
+                );
+            }
         }
 
         Ok(loss_history)
@@ -4109,15 +4258,32 @@ impl TrainableCausalWeights {
             let mut param_lens = Vec::with_capacity(n_params);
             let mut d_params = Vec::with_capacity(n_params);
             let mut d_grads = Vec::with_capacity(n_params);
-            let mut d_opt_m = Vec::with_capacity(n_params);
-            let mut d_opt_v = Vec::with_capacity(n_params);
+            let mut d_opt_m = Vec::with_capacity(if opts.optimizer_8bit { 0 } else { n_params });
+            let mut d_opt_v = Vec::with_capacity(if opts.optimizer_8bit { 0 } else { n_params });
+            let mut d_opt_m_q = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
+            let mut d_opt_v_q = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
+            let mut d_opt_m_sc = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
+            let mut d_opt_v_sc = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
             for p in params_host {
                 let len = p.data.len();
                 param_lens.push(len);
                 d_params.push(sess.upload_f32(&p.data)?);
                 d_grads.push(sess.alloc_zeros_f32(len)?);
-                d_opt_m.push(sess.alloc_zeros_f32(len)?);
-                d_opt_v.push(sess.alloc_zeros_f32(len)?);
+                if opts.optimizer_8bit {
+                    let num_blocks = len.div_ceil(256);
+                    // Zero-init quantized 8-bit states on GPU (4-byte padded) without host RAM.
+                    d_opt_m_q.push(sess.alloc_zeros_f32(len.div_ceil(4))?);
+                    d_opt_v_q.push(sess.alloc_zeros_f32(len.div_ceil(4))?);
+                    d_opt_m_sc.push(sess.alloc_zeros_f32(num_blocks)?);
+                    let v_sc = sess.alloc_f32(num_blocks)?;
+                    if num_blocks > 0 {
+                        sess.fill_f32(v_sc.ptr(), 1e-12, num_blocks)?;
+                    }
+                    d_opt_v_sc.push(v_sc);
+                } else {
+                    d_opt_m.push(sess.alloc_zeros_f32(len)?);
+                    d_opt_v.push(sess.alloc_zeros_f32(len)?);
+                }
             }
 
             let mut d_layer_x_in = Vec::with_capacity(num_layers);
@@ -4984,20 +5150,40 @@ impl TrainableCausalWeights {
                 }
 
                 opt_step += 1;
-                for i in 0..n_params {
-                    sess.adamw_step_dev_f32(
-                        d_params[i].ptr(),
-                        d_grads[i].ptr(),
-                        d_opt_m[i].ptr(),
-                        d_opt_v[i].ptr(),
-                        param_lens[i],
-                        step_lr,
-                        0.9,
-                        0.999,
-                        1e-8,
-                        opts.weight_decay,
-                        opt_step,
-                    )?;
+                if opts.optimizer_8bit {
+                    for i in 0..n_params {
+                        sess.adamw8bit_step_dev_f32(
+                            d_params[i].ptr(),
+                            d_grads[i].ptr(),
+                            d_opt_m_q[i].ptr(),
+                            d_opt_v_q[i].ptr(),
+                            d_opt_m_sc[i].ptr(),
+                            d_opt_v_sc[i].ptr(),
+                            param_lens[i],
+                            step_lr,
+                            0.9,
+                            0.999,
+                            1e-8,
+                            opts.weight_decay,
+                            opt_step,
+                        )?;
+                    }
+                } else {
+                    for i in 0..n_params {
+                        sess.adamw_step_dev_f32(
+                            d_params[i].ptr(),
+                            d_grads[i].ptr(),
+                            d_opt_m[i].ptr(),
+                            d_opt_v[i].ptr(),
+                            param_lens[i],
+                            step_lr,
+                            0.9,
+                            0.999,
+                            1e-8,
+                            opts.weight_decay,
+                            opt_step,
+                        )?;
+                    }
                 }
                 if config.tie_word_embeddings {
                     sess.copy_f32(
@@ -7993,8 +8179,20 @@ mod tests {
         let mut lm_full = base.clone();
         let mut lm_ckpt = base.clone();
         let mut lm_accum = base.clone();
-        let mut lm_ddp = base;
+        let mut lm_opt8 = base.clone();
+        let mut lm_ddp = base.clone();
+        let mut lm_zero2 = base;
         lm_ddp.device = DeviceType::MultiGpu(vec![0, 1]);
+        lm_zero2.device = DeviceType::MultiGpu(vec![0, 1]);
+
+        let opts_opt8 = TrainStepsOptions {
+            optimizer_8bit: true,
+            ..opts_full.clone()
+        };
+        let opts_zero2 = TrainStepsOptions {
+            zero_stage: 2,
+            ..opts_full.clone()
+        };
 
         let l_full = lm_full
             .train_steps_with_options(&input_ids, &targets, 2, 4, &opts_full)
@@ -8005,10 +8203,21 @@ mod tests {
         let l_accum = lm_accum
             .train_steps_with_options(&input_ids, &targets, 2, 4, &opts_accum)
             .unwrap();
+        let l_opt8 = lm_opt8
+            .train_steps_with_options(&input_ids, &targets, 2, 4, &opts_opt8)
+            .unwrap();
         let l_ddp = lm_ddp
             .train_steps_with_options(&input_ids, &targets, 2, 4, &opts_full)
             .unwrap();
+        let l_zero2 = lm_zero2
+            .train_steps_with_options(&input_ids, &targets, 2, 4, &opts_zero2)
+            .unwrap();
 
+        assert!(l_opt8.iter().all(|v| v.is_finite()));
+        assert!(
+            l_opt8[3] < l_opt8[0],
+            "optimizer_8bit loss did not decrease"
+        );
         for s in 0..4 {
             assert!(
                 (l_full[s] - l_ckpt[s]).abs() < 1e-5,
@@ -8027,6 +8236,12 @@ mod tests {
                 "ddp loss mismatch at step {s}: {} vs {}",
                 l_full[s],
                 l_ddp[s]
+            );
+            assert!(
+                (l_full[s] - l_zero2[s]).abs() < 1e-5,
+                "zero2 loss mismatch at step {s}: {} vs {}",
+                l_full[s],
+                l_zero2[s]
             );
         }
 
@@ -8058,6 +8273,7 @@ mod tests {
             grad_accum_steps: 2,
             chunk_tokens: 2,
             use_loss_scaler: true,
+            ..Default::default()
         };
         let l_tied = lm_tied
             .train_steps_with_options(&input_ids, &targets, 2, 4, &opts_tied)

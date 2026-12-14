@@ -5,6 +5,7 @@ pub mod attention;
 pub mod autograd;
 pub mod cnn;
 pub mod dataset;
+pub mod distributed;
 pub mod dtype;
 pub mod gemm_f32;
 pub mod gguf;

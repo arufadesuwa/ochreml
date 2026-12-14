@@ -369,6 +369,7 @@ struct NnPtxFuncs {
     quant_dequant_bf16: CuFunction,
     quant_dequant_f16: CuFunction,
     quant_dequant_q4_k: CuFunction,
+    adamw8bit_step: CuFunction,
 }
 
 const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 8192;
@@ -9249,6 +9250,197 @@ DQ_Q4K_SM_DONE:
 DQ_Q4K_EXIT:
     ret;
 }
+
+.visible .entry ochre_adamw8bit_step_f32(
+    .param .u64 p_param,
+    .param .u64 p_grad,
+    .param .u64 p_m_q,
+    .param .u64 p_v_q,
+    .param .u64 p_m_sc,
+    .param .u64 p_v_sc,
+    .param .u64 p_n,
+    .param .f32 p_lr,
+    .param .f32 p_beta1,
+    .param .f32 p_beta2,
+    .param .f32 p_eps,
+    .param .f32 p_wd,
+    .param .f32 p_inv_bc1,
+    .param .f32 p_inv_bc2
+)
+{
+    .shared .f32 smem_a8m[256];
+    .shared .f32 smem_a8v[256];
+    .reg .pred %p<3>;
+    .reg .u32 %r<8>;
+    .reg .s32 %rs<4>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<22>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    shl.b32 %r3, %r1, 8;
+    add.u32 %r3, %r3, %r2;
+    cvt.u64.u32 %rd1, %r3;          // idx
+    ld.param.u64 %rd2, [p_n];
+    setp.lt.u64 %p1, %rd1, %rd2;
+
+    mov.f32 %f10, 0f00000000;       // m_new
+    mov.f32 %f11, 0f00000000;       // sv_new
+    mov.f32 %f12, 0f00000000;       // abs(m_new)
+
+    @!%p1 bra A8_STORE_SMEM;
+
+    ld.param.u64 %rd3, [p_param];
+    ld.param.u64 %rd4, [p_grad];
+    ld.param.u64 %rd5, [p_m_q];
+    ld.param.u64 %rd6, [p_v_q];
+    ld.param.u64 %rd7, [p_m_sc];
+    ld.param.u64 %rd8, [p_v_sc];
+
+    cvt.u64.u32 %rd9, %r1;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd10, %rd7, %rd9;
+    add.u64 %rd11, %rd8, %rd9;
+    ld.global.f32 %f1, [%rd10];     // m_sc
+    ld.global.f32 %f2, [%rd11];     // v_sc
+
+    add.u64 %rd12, %rd5, %rd1;
+    add.u64 %rd13, %rd6, %rd1;
+    ld.global.s8 %rs1, [%rd12];
+    ld.global.u8 %r4, [%rd13];
+    cvt.rn.f32.s32 %f3, %rs1;
+    cvt.rn.f32.u32 %f4, %r4;
+    mul.f32 %f3, %f3, %f1;
+    mul.f32 %f3, %f3, 0f3BFE01FE;   // 1/127
+    mul.f32 %f4, %f4, %f2;
+    mul.f32 %f4, %f4, 0f3B808081;   // 1/255
+    mul.f32 %f4, %f4, %f4;          // v = sv^2
+
+    shl.b64 %rd14, %rd1, 2;
+    add.u64 %rd15, %rd3, %rd14;
+    add.u64 %rd14, %rd4, %rd14;
+    ld.global.f32 %f5, [%rd15];     // param
+    ld.global.f32 %f6, [%rd14];     // grad
+
+    ld.param.f32 %f7, [p_beta1];
+    ld.param.f32 %f8, [p_beta2];
+    mov.f32 %f9, 0f3F800000;        // 1.0
+    sub.f32 %f13, %f9, %f7;         // 1 - beta1
+    sub.f32 %f14, %f9, %f8;         // 1 - beta2
+
+    mul.f32 %f10, %f7, %f3;
+    fma.rn.f32 %f10, %f13, %f6, %f10;   // m_new
+    mul.f32 %f15, %f6, %f6;             // g^2
+    mul.f32 %f16, %f8, %f4;
+    fma.rn.f32 %f16, %f14, %f15, %f16;  // v_new
+    sqrt.approx.f32 %f11, %f16;         // sv_new
+    abs.f32 %f12, %f10;                 // abs(m_new)
+
+    ld.param.f32 %f17, [p_lr];
+    ld.param.f32 %f18, [p_wd];
+    ld.param.f32 %f19, [p_eps];
+    ld.param.f32 %f20, [p_inv_bc1];
+    ld.param.f32 %f21, [p_inv_bc2];
+
+    // Decoupled weight decay: p *= (1 - lr * wd)
+    mul.f32 %f18, %f17, %f18;
+    sub.f32 %f18, %f9, %f18;
+    mul.f32 %f5, %f5, %f18;
+
+    // p -= lr * (m_new * inv_bc1) / (sqrt(v_new * inv_bc2) + eps)
+    mul.f32 %f20, %f10, %f20;
+    mul.f32 %f21, %f16, %f21;
+    sqrt.approx.f32 %f21, %f21;
+    add.f32 %f21, %f21, %f19;
+    div.approx.f32 %f20, %f20, %f21;
+    mul.f32 %f20, %f17, %f20;
+    sub.f32 %f5, %f5, %f20;
+    st.global.f32 [%rd15], %f5;
+
+A8_STORE_SMEM:
+    cvt.u64.u32 %rd9, %r2;
+    shl.b64 %rd9, %rd9, 2;
+    mov.u64 %rd10, smem_a8m;
+    mov.u64 %rd11, smem_a8v;
+    add.u64 %rd10, %rd10, %rd9;
+    add.u64 %rd11, %rd11, %rd9;
+    st.shared.f32 [%rd10], %f12;
+    st.shared.f32 [%rd11], %f11;
+    bar.sync 0;
+
+    mov.u32 %r5, 128;
+A8_RED:
+    setp.eq.u32 %p2, %r5, 0;
+    @%p2 bra A8_RED_DONE;
+    setp.ge.u32 %p2, %r2, %r5;
+    @%p2 bra A8_SYNC;
+    add.u32 %r6, %r2, %r5;
+    cvt.u64.u32 %rd12, %r6;
+    shl.b64 %rd12, %rd12, 2;
+    mov.u64 %rd13, smem_a8m;
+    mov.u64 %rd14, smem_a8v;
+    add.u64 %rd13, %rd13, %rd12;
+    add.u64 %rd14, %rd14, %rd12;
+    ld.shared.f32 %f1, [%rd13];
+    ld.shared.f32 %f2, [%rd14];
+    max.f32 %f12, %f12, %f1;
+    max.f32 %f11, %f11, %f2;
+    st.shared.f32 [%rd10], %f12;
+    st.shared.f32 [%rd11], %f11;
+A8_SYNC:
+    bar.sync 0;
+    shr.u32 %r5, %r5, 1;
+    bra A8_RED;
+
+A8_RED_DONE:
+    mov.u64 %rd10, smem_a8m;
+    mov.u64 %rd11, smem_a8v;
+    ld.shared.f32 %f1, [%rd10];     // new_m_sc
+    ld.shared.f32 %f2, [%rd11];     // new_v_sc
+
+    setp.eq.u32 %p2, %r2, 0;
+    @!%p2 bra A8_QUANT;
+    ld.param.u64 %rd7, [p_m_sc];
+    ld.param.u64 %rd8, [p_v_sc];
+    cvt.u64.u32 %rd9, %r1;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd7, %rd7, %rd9;
+    add.u64 %rd8, %rd8, %rd9;
+    st.global.f32 [%rd7], %f1;
+    st.global.f32 [%rd8], %f2;
+
+A8_QUANT:
+    @!%p1 bra A8_EXIT;
+    ld.param.u64 %rd5, [p_m_q];
+    ld.param.u64 %rd6, [p_v_q];
+    add.u64 %rd5, %rd5, %rd1;
+    add.u64 %rd6, %rd6, %rd1;
+
+    mov.s32 %rs2, 0;
+    setp.gt.f32 %p2, %f1, 0f00000000;
+    @!%p2 bra A8_ST_M;
+    div.approx.f32 %f3, %f10, %f1;
+    mul.f32 %f3, %f3, 0f42FE0000;   // * 127.0
+    cvt.rni.s32.f32 %rs2, %f3;
+    min.s32 %rs2, %rs2, 127;
+    max.s32 %rs2, %rs2, -127;
+A8_ST_M:
+    st.global.s8 [%rd5], %rs2;
+
+    mov.u32 %r7, 0;
+    setp.gt.f32 %p2, %f2, 0f00000000;
+    @!%p2 bra A8_ST_V;
+    // Reload thread's own sv_new from %f16 (sqrt)
+    sqrt.approx.f32 %f4, %f16;
+    div.approx.f32 %f4, %f4, %f2;
+    mul.f32 %f4, %f4, 0f437F0000;   // * 255.0
+    cvt.rni.u32.f32 %r7, %f4;
+    min.u32 %r7, %r7, 255;
+A8_ST_V:
+    st.global.u8 [%rd6], %r7;
+A8_EXIT:
+    ret;
+}
 "#;
 
 fn load_cublas_library() -> Option<Library> {
@@ -9519,6 +9711,7 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         quant_dequant_bf16: get_fn("ochre_quant_dequant_bf16_to_f32")?,
         quant_dequant_f16: get_fn("ochre_quant_dequant_f16_to_f32")?,
         quant_dequant_q4_k: get_fn("ochre_quant_dequant_q4_k_to_f32")?,
+        adamw8bit_step: get_fn("ochre_adamw8bit_step_f32")?,
     })
 }
 
@@ -12096,6 +12289,51 @@ impl<'a> CudaVramSession<'a> {
             (&mut d_grad as *mut CuDevicePtr).cast(),
             (&mut d_m as *mut CuDevicePtr).cast(),
             (&mut d_v as *mut CuDevicePtr).cast(),
+            (&mut n_u64 as *mut u64).cast(),
+            (&mut lr as *mut f32).cast(),
+            (&mut beta1 as *mut f32).cast(),
+            (&mut beta2 as *mut f32).cast(),
+            (&mut eps as *mut f32).cast(),
+            (&mut weight_decay as *mut f32).cast(),
+            (&mut inv_bc1 as *mut f32).cast(),
+            (&mut inv_bc2 as *mut f32).cast(),
+        ];
+        launch_1d_async(self.rt, func, n, 256, &mut params)
+    }
+
+    /// Device-resident blockwise 8-bit AdamW update (block size 256, ~4x smaller optimizer VRAM) (*≧ω≦*).
+    /// Enables 7B from-scratch training on 1x A100 80 GB / G4 96 GB and 1B on T4 16 GB.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw8bit_step_dev_f32(
+        &self,
+        mut d_param: CuDevicePtr,
+        mut d_grad: CuDevicePtr,
+        mut d_m_q: CuDevicePtr,
+        mut d_v_q: CuDevicePtr,
+        mut d_m_scale: CuDevicePtr,
+        mut d_v_scale: CuDevicePtr,
+        n: usize,
+        mut lr: f32,
+        mut beta1: f32,
+        mut beta2: f32,
+        mut eps: f32,
+        mut weight_decay: f32,
+        step: usize,
+    ) -> OchreResult<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let func = self.ptx()?.adamw8bit_step;
+        let mut inv_bc1 = (1.0 / (1.0 - (beta1 as f64).powi(step as i32))) as f32;
+        let mut inv_bc2 = (1.0 / (1.0 - (beta2 as f64).powi(step as i32))) as f32;
+        let mut n_u64 = n as u64;
+        let mut params: [*mut c_void; 14] = [
+            (&mut d_param as *mut CuDevicePtr).cast(),
+            (&mut d_grad as *mut CuDevicePtr).cast(),
+            (&mut d_m_q as *mut CuDevicePtr).cast(),
+            (&mut d_v_q as *mut CuDevicePtr).cast(),
+            (&mut d_m_scale as *mut CuDevicePtr).cast(),
+            (&mut d_v_scale as *mut CuDevicePtr).cast(),
             (&mut n_u64 as *mut u64).cast(),
             (&mut lr as *mut f32).cast(),
             (&mut beta1 as *mut f32).cast(),
@@ -18399,6 +18637,7 @@ mod tests {
             "ochre_quant_dequant_bf16_to_f32",
             "ochre_quant_dequant_f16_to_f32",
             "ochre_quant_dequant_q4_k_to_f32",
+            "ochre_adamw8bit_step_f32",
         ];
         for entry in required_entries {
             assert!(

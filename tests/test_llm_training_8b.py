@@ -452,6 +452,26 @@ def test_causal_lm_train_steps_checkpoint_grad_accum_and_chunked_ce():
     assert np.allclose(l_plain, l_ckpt, atol=1e-4)
     assert np.allclose(l_plain, l_accum, atol=1e-4)
 
+    # 8-bit AdamW optimizer path reduces loss cleanly
+    lm_opt8 = _make_lm()
+    l_opt8 = lm_opt8.train_steps(
+        inputs,
+        targets,
+        steps=5,
+        lr=0.01,
+        grad_clip=1.0,
+        checkpoint=True,
+        chunk_tokens=2,
+        optimizer_8bit=True,
+        zero_stage=0,
+    )
+    assert all(math.isfinite(v) for v in l_opt8)
+    assert l_opt8[-1] < l_opt8[0]
+
+    # Invalid zero_stage rejected cleanly
+    with pytest.raises(ValueError, match="zero_stage"):
+        lm_opt8.train_steps(inputs, targets, steps=1, lr=0.01, zero_stage=1)
+
 
 # ---------------------------------------------------------------------------
 # 4. QLoRA on Compact (nf4, bf16, q4_k), TAG 102, generate() & SafeTensors
