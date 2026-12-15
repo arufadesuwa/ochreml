@@ -51,7 +51,7 @@ clf = SGDClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::sgd::SGDClassifier;
+use ochreml::sgd::SGDClassifier;
 
 // Public type: `SGDClassifier`
 
@@ -150,8 +150,8 @@ assert np.array_equal(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::sgd::SGDClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::sgd::SGDClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -29,7 +29,7 @@ DecisionTreeClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::decision_tree::DecisionTreeClassifier;
+use ochreml::decision_tree::DecisionTreeClassifier;
 
 // Constructor on `DecisionTreeClassifier`:
 pub fn new(
@@ -112,8 +112,8 @@ print("Accuracy:", acc)
 
 <RustOnly>
 ```rust
-use _ochreml::decision_tree::DecisionTreeClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::decision_tree::DecisionTreeClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

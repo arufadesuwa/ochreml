@@ -26,7 +26,7 @@ gru = nn.GRU(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::rnn::GRU;
+use ochreml::nn::rnn::GRU;
 
 // Constructor on `GRU`:
 pub fn new(
@@ -86,10 +86,10 @@ out, hn = gru(x)  # out: (8, 12, 64), hn: (4, 8, 32)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::rnn::GRU;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::rnn::GRU;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = GRU::new(4, 2, 2, true, false, DType::Float32, DeviceType::Cpu, 42)?;

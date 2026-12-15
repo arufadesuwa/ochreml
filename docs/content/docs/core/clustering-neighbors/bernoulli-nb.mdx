@@ -31,7 +31,7 @@ BernoulliNB(
 
 <RustOnly>
 ```rust
-use _ochreml::naive_bayes::BernoulliNB;
+use ochreml::naive_bayes::BernoulliNB;
 
 // Constructor on `BernoulliNB`:
 pub fn new(
@@ -119,8 +119,8 @@ print("Accuracy on train:", clf.score(X, y))
 
 <RustOnly>
 ```rust
-use _ochreml::naive_bayes::BernoulliNB;
-use _ochreml::matrix::Matrix;
+use ochreml::naive_bayes::BernoulliNB;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -44,7 +44,7 @@ model = GammaRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::glm::GammaRegressor;
+use ochreml::glm::GammaRegressor;
 
 // Constructor on `GammaRegressor`:
 pub fn new(
@@ -126,8 +126,8 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::glm::GammaRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::glm::GammaRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -49,7 +49,7 @@ model = Lasso(
 
 <RustOnly>
 ```rust
-use _ochreml::sparse_linear::Lasso;
+use ochreml::sparse_linear::Lasso;
 
 // Constructor on `Lasso`:
 pub fn new(
@@ -134,8 +134,8 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::sparse_linear::Lasso;
-use _ochreml::matrix::Matrix;
+use ochreml::sparse_linear::Lasso;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

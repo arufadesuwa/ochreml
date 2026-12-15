@@ -18,7 +18,7 @@ flat = nn.Flatten(start_dim=1)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Dropout;
+use ochreml::nn::layers::Dropout;
 
 // Constructor on `Dropout`:
 pub fn new(p: f32, seed: u64) -> OchreResult<Self>
@@ -60,10 +60,10 @@ h_eval = drop(flat)  # identity pass-through
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Dropout;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::layers::Dropout;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = Dropout::new(0.1, 42)?;

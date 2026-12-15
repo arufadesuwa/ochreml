@@ -38,7 +38,7 @@ imp = SimpleImputer(
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::impute::{SimpleImputer, MissingIndicator, KNNImputer};
+use ochreml::preprocessing::impute::{SimpleImputer, MissingIndicator, KNNImputer};
 
 // SimpleImputer constructor signature:
 // SimpleImputer::new(missing_values: CatValue, strategy: String, fill_value: Option<CatValue>, add_indicator: bool, keep_empty_features: bool, device: Option<String>) -> OchreResult<Self>
@@ -184,9 +184,9 @@ it_imp = IterativeImputer(
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::impute::SimpleImputer;
-use _ochreml::device::parse_device;
-use _ochreml::matrix::Matrix;
+use ochreml::preprocessing::impute::SimpleImputer;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _device = parse_device("auto")?;

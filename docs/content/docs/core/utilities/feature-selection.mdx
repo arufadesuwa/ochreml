@@ -36,7 +36,7 @@ f_stats, p_values = f_regression(X, y, center=True, force_finite=True)
 
 <RustOnly>
 ```rust
-use _ochreml::logistic_regression::LogisticRegression;
+use ochreml::logistic_regression::LogisticRegression;
 
 // Public type: `LogisticRegression`
 
@@ -220,8 +220,8 @@ X_sel = sfm.fit_transform(X, y)
 
 <RustOnly>
 ```rust
-use _ochreml::logistic_regression::LogisticRegression;
-use _ochreml::matrix::Matrix;
+use ochreml::logistic_regression::LogisticRegression;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

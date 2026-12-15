@@ -33,7 +33,7 @@ KMeans(
 
 <RustOnly>
 ```rust
-use _ochreml::cluster::KMeans;
+use ochreml::cluster::KMeans;
 
 // Constructor on `KMeans`:
 pub fn new(
@@ -121,8 +121,8 @@ print("Distances to centers:\n", km.transform(np.array([[1.0, 1.9], [8.1, 9.0]])
 
 <RustOnly>
 ```rust
-use _ochreml::cluster::KMeans;
-use _ochreml::matrix::Matrix;
+use ochreml::cluster::KMeans;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

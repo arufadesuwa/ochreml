@@ -34,7 +34,7 @@ SpectralClustering(
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::SpectralClustering;
+use ochreml::cluster_advanced::SpectralClustering;
 
 // Constructor on `SpectralClustering`:
 pub fn new(
@@ -111,8 +111,8 @@ print("Affinity matrix shape:", sc.affinity_matrix_.shape)
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::SpectralClustering;
-use _ochreml::matrix::Matrix;
+use ochreml::cluster_advanced::SpectralClustering;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

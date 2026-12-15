@@ -49,7 +49,7 @@ MLPClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::neural_network::MLPClassifier;
+use ochreml::neural_network::MLPClassifier;
 
 // Constructor on `MLPClassifier`:
 pub fn new(
@@ -175,8 +175,8 @@ print("Online accuracy:", online_clf.score(X, y))
 
 <RustOnly>
 ```rust
-use _ochreml::neural_network::MLPClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::neural_network::MLPClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

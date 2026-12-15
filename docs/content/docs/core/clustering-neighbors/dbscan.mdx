@@ -31,7 +31,7 @@ DBSCAN(
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::DBSCAN;
+use ochreml::cluster_advanced::DBSCAN;
 
 // Constructor on `DBSCAN`:
 pub fn new(
@@ -104,8 +104,8 @@ print("Core indices:", model.core_sample_indices_)
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::DBSCAN;
-use _ochreml::matrix::Matrix;
+use ochreml::cluster_advanced::DBSCAN;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

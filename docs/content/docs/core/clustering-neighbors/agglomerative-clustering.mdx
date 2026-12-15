@@ -31,7 +31,7 @@ AgglomerativeClustering(
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::AgglomerativeClustering;
+use ochreml::cluster_advanced::AgglomerativeClustering;
 
 // Constructor on `AgglomerativeClustering`:
 pub fn new(
@@ -105,8 +105,8 @@ print("Merge tree (children_):\n", agg.children_)
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::AgglomerativeClustering;
-use _ochreml::matrix::Matrix;
+use ochreml::cluster_advanced::AgglomerativeClustering;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

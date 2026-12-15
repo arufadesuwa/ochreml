@@ -33,7 +33,7 @@ KernelRidge(
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::KernelRidge;
+use ochreml::kernel_models::KernelRidge;
 
 // Constructor on `KernelRidge`:
 pub fn new(
@@ -110,8 +110,8 @@ print("dual_coef_ shape:", model.dual_coef_.shape)
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::KernelRidge;
-use _ochreml::matrix::Matrix;
+use ochreml::kernel_models::KernelRidge;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

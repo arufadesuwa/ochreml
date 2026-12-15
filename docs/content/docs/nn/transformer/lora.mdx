@@ -29,7 +29,7 @@ lora = nn.LoRALinear.from_linear(linear, rank=4, alpha=8.0, seed=42)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Linear;
+use ochreml::nn::layers::Linear;
 
 // Constructor on `Linear`:
 pub fn new(
@@ -99,11 +99,11 @@ out = lora(x)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Linear;
-use _ochreml::nn::lora::{LoRAAdapterState, LoRALinear};
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::layers::Linear;
+use ochreml::nn::lora::{LoRAAdapterState, LoRALinear};
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base = Linear::new(64, 64, true, DType::Float32, DeviceType::Cpu, 42)?;

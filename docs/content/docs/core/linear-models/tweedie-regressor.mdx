@@ -52,7 +52,7 @@ model = TweedieRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::glm::TweedieRegressor;
+use ochreml::glm::TweedieRegressor;
 
 // Constructor on `TweedieRegressor`:
 pub fn new(
@@ -138,8 +138,8 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::glm::TweedieRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::glm::TweedieRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

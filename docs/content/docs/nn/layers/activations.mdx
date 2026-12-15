@@ -37,7 +37,7 @@ probs = model(x)  # shape: (4, 1), values in (0, 1)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::{ReLU, Sigmoid, Tanh, GELU};
+use ochreml::nn::layers::{ReLU, Sigmoid, Tanh, GELU};
 
 // ReLU constructor signature:
 // ReLU::new(p: f32, seed: u64) -> OchreResult<Self>

@@ -17,7 +17,7 @@ buf = rl.ReplayBuffer(capacity=10_000, obs_dim=4, act_dim=1, is_discrete=True, s
 
 <RustOnly>
 ```rust
-use _ochreml::rl::buffers::ReplayBuffer;
+use ochreml::rl::buffers::ReplayBuffer;
 
 pub fn new(capacity: usize, obs_dim: usize, act_dim: usize, is_discrete: bool, seed: u64) -> OchreResult<Self>
 ```

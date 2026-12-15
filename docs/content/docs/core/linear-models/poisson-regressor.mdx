@@ -44,7 +44,7 @@ model = PoissonRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::glm::PoissonRegressor;
+use ochreml::glm::PoissonRegressor;
 
 // Constructor on `PoissonRegressor`:
 pub fn new(
@@ -125,8 +125,8 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::glm::PoissonRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::glm::PoissonRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

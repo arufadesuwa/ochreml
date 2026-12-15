@@ -45,7 +45,7 @@ X_gauss_once = power_transform(X, method="yeo-johnson", standardize=True, copy=T
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Linear;
+use ochreml::nn::layers::Linear;
 
 // Constructor on `Linear`:
 pub fn new(
@@ -343,10 +343,10 @@ X_rff = rbf.fit_transform(X)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Linear;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::layers::Linear;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = Linear::new(4, 2, true, DType::Float32, DeviceType::Cpu, 42)?;

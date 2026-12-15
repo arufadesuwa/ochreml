@@ -47,7 +47,7 @@ quick_pipe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::preprocessing::scalers::StandardScaler;
 
 // Constructor on `StandardScaler`:
 pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
@@ -280,8 +280,8 @@ stack = StackingClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::StandardScaler;
-use _ochreml::matrix::Matrix;
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

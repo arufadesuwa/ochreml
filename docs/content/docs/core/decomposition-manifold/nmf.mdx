@@ -23,7 +23,7 @@ from ochreml import NMF
 
 <RustOnly>
 ```rust
-use _ochreml::cross_decomposition::NMF;
+use ochreml::cross_decomposition::NMF;
 
 // Constructor on `NMF`:
 pub fn new(
@@ -133,8 +133,8 @@ assert np.allclose(W, loaded.transform(X), atol=1e-4)
 
 <RustOnly>
 ```rust
-use _ochreml::cross_decomposition::NMF;
-use _ochreml::matrix::Matrix;
+use ochreml::cross_decomposition::NMF;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

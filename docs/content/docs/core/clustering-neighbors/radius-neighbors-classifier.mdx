@@ -33,7 +33,7 @@ RadiusNeighborsClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::RadiusNeighborsClassifier;
+use ochreml::neighbors::RadiusNeighborsClassifier;
 
 // Constructor on `RadiusNeighborsClassifier`:
 pub fn new(
@@ -116,8 +116,8 @@ print("Neighbor indices per query:", idxs)
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::RadiusNeighborsClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::neighbors::RadiusNeighborsClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

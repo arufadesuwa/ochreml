@@ -21,7 +21,7 @@ model = nn.Sequential(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::sequential::Sequential;
+use ochreml::nn::sequential::Sequential;
 
 // Constructor on `Sequential`:
 pub fn new(layers: Vec<SequentialLayer>, dtype: DType, device: DeviceType) -> Self
@@ -81,10 +81,10 @@ loaded = nn.Sequential.load("seq_mlp.dit", device="cpu")
 
 <RustOnly>
 ```rust
-use _ochreml::nn::sequential::Sequential;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::sequential::Sequential;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut layer = Sequential::new(vec![], DType::Float32, DeviceType::Cpu);

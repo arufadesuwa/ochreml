@@ -1,9 +1,9 @@
 # OchreML (*≧ω≦*)
 
 **Heavyweight ML, without the weight.**  
-*63 Scikit-Learn compatible estimators, Rust autograd in `ochreml.nn`, a zero-Python CLI, and a pure-stdlib MCP server — compiled into one ~21.8 MB wheel with zero required Python dependencies.*
+*63 Scikit-Learn compatible estimators, native Sparse (`CSR`/`CSC`) & DataFrame ingest, Rust autograd & LLM/QLoRA in `ochreml.nn`, Reinforcement Learning in `ochreml.rl`, pure-Rust `crates.io` crate, Edge C FFI / TinyML / ONNX exporters, CLI, and MCP server — with zero required Python dependencies.*
 
-[Documentation](https://ochreml.takataka.tech) · [Benchmarks](https://ochreml.takataka.tech/docs/core/explanation/benchmarks) · [CLI Guide](https://ochreml.takataka.tech/docs/cli) · [MCP Server](https://ochreml.takataka.tech/docs/mcp) · [Support on Trakteer](https://trakteer.id/arufafa/tip)
+[Documentation](https://ochreml.takataka.tech) · [Rust Crate](https://crates.io/crates/ochreml) · [Benchmarks](https://ochreml.takataka.tech/docs/core/explanation/benchmarks) · [CLI Guide](https://ochreml.takataka.tech/docs/cli) · [MCP Server](https://ochreml.takataka.tech/docs/mcp) · [Support on Trakteer](https://trakteer.id/arufafa/tip)
 
 ---
 
@@ -16,18 +16,24 @@
   - **NVIDIA CUDA + cuBLAS (`cuda:0`, `cuda:all`)** — dynamically loaded (`libloading`), native FP64, multi-GPU sharding
   - **Cross-Platform GPU (`wgpu`)** — Vulkan, Metal (Apple Silicon), and DirectX 12 with zero SDK installs
   - **Google Cloud TPU (`tpu:0`)** — dynamically loaded OpenXLA PJRT C API + StableHLO MLIR
-- **Safe `.dit` Binary Persistence (`DIT\x01`):** 102 additive model tags, cross-device save/load, and **zero `pickle` arbitrary code execution (RCE) surface**.
+- **Safe `.dit` Binary Persistence (`DIT\x01` + `OMFN`):** Additive model tags, `feature_names_in_` metadata preservation, cross-device save/load, and **zero `pickle` arbitrary code execution (RCE) surface**.
+- **Edge & Production Interop:** Pure-Rust `crates.io` library (`use ochreml::...`, zero `pyo3`), C FFI runtime (`libochreml_ffi` + `include/ochreml.h`), zero-heap TinyML C99 & `#![no_std]` Rust codegen, and pure-Rust ONNX opset 15+ export.
 
 ---
 
 ## Installation (o´∀｀o)
 
 ```bash
-# Recommended (uv)
+# Python — Recommended (uv)
 uv add ochreml
 
-# Or pip
+# Python — pip
 pip install ochreml
+
+# Rust — pure-Rust crate (zero Python / PyO3 dependencies)
+cargo add ochreml
+# Or CPU-only / selective backend:
+cargo add ochreml --no-default-features --features wgpu
 ```
 
 Requires Python `>= 3.9`. Prebuilt wheels are published for Linux (`x86_64`, `aarch64`), Windows (`x64`), and macOS (`x86_64`, `arm64`).
@@ -47,7 +53,7 @@ preds = model.predict(X_test)
 ochreml.save(model, "ridge.dit")
 ```
 
-Supports Python lists, NumPy arrays, Pandas DataFrames, and Polars DataFrames via the zero-copy Python Buffer Protocol, plus out-of-core `partial_fit` streaming up to 100M rows in constant RAM.
+Supports Python lists, NumPy arrays, `scipy.sparse` (`CSR`/`CSC`) matrices without densification, and native **Pandas**, **Polars**, and **PyArrow** DataFrames/Tables (with automatic `feature_names_in_` tracking & validation), plus out-of-core `partial_fit` streaming up to 100M rows in constant RAM.
 
 ### 2. Deep Learning — `ochreml.nn` (Zero-GIL Rust Autograd)
 
@@ -73,6 +79,14 @@ ochreml info
 # Run cross-validated AutoML on CSV/Parquet and save winner to .dit
 ochreml compare housing.csv --target price --out best.dit
 
+# Explain feature importances/coefficients, diff two models, browse catalog, or export to ONNX / C99 / no_std Rust
+ochreml explain best.dit --top-k 10
+ochreml diff model_a.dit model_b.dit --data val.csv --target price
+ochreml catalog --category classical --search ridge
+ochreml export best.dit --format onnx --out best.onnx
+ochreml export best.dit --format c-header --out model.h
+ochreml export best.dit --format rust-nostd --out model.rs
+
 # Verify .dit integrity and serve lightweight HTTP /predict
 ochreml verify best.dit
 ochreml serve best.dit --port 8080
@@ -88,7 +102,23 @@ ochreml mcp --root ./workspace
 uvx --from ochreml ochreml mcp --root ./workspace
 ```
 
-Exposes **9 ML tools** (`ochreml_device_info`, `ochreml_dataset_profile`, `ochreml_compare`, `ochreml_train`, `ochreml_predict`, `ochreml_eval`, `ochreml_inspect_dit`, `ochreml_verify_dit`, `ochreml_bench`) and **2 live API catalogs** (`ochreml://catalog/estimators`, `ochreml://catalog/nn`) with strict `--root` path containment.
+Exposes **14 ML tools** (`ochreml_device_info`, `ochreml_dataset_profile`, `ochreml_compare`, `ochreml_train`, `ochreml_predict`, `ochreml_eval`, `ochreml_inspect_dit`, `ochreml_verify_dit`, `ochreml_explain`, `ochreml_diff_dit`, `ochreml_export`, `ochreml_bench`, plus LLM tools) and live API catalogs (`ochreml://catalog/estimators`, `ochreml://catalog/nn`, `ochreml://catalog/rl`) with strict `--root` path containment and zero-stdout purity.
+
+### 5. Pure-Rust Crate & Edge Deployment
+
+```rust
+use ochreml::matrix::Matrix;
+use ochreml::ridge::Ridge;
+
+let x = Matrix::from_2d(&[vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]])?;
+let y = vec![3.0, 7.0, 11.0];
+let mut model = Ridge::new(1.0, true, Some("cpu"))?;
+model.fit(&x, &y)?;
+let preds = model.predict(&x)?;
+```
+
+- **C / C++ / Go / Mobile FFI:** `cargo build -p ochreml-ffi --release` produces `libochreml_ffi` with [`include/ochreml.h`](include/ochreml.h) for loading `.dit` models without Python.
+- **TinyML & ONNX:** `ochreml.export_edge_c()`, `ochreml.export_edge_rust()`, and `ochreml.export_onnx()`.
 
 ---
 

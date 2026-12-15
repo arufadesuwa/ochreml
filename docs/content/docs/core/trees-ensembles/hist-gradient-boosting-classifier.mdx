@@ -34,7 +34,7 @@ HistGradientBoostingClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
+use ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
 
 // Constructor on `HistGradientBoostingClassifier`:
 pub fn new(
@@ -132,8 +132,8 @@ print("Probabilities (first 3):\n", clf.predict_proba(X[:3]))
 
 <RustOnly>
 ```rust
-use _ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::hist_gradient_boosting::HistGradientBoostingClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

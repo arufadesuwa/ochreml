@@ -29,7 +29,7 @@ GaussianNB(
 
 <RustOnly>
 ```rust
-use _ochreml::naive_bayes::GaussianNB;
+use ochreml::naive_bayes::GaussianNB;
 
 // Constructor on `GaussianNB`:
 pub fn new(
@@ -111,8 +111,8 @@ print("Probabilities:\n", clf.predict_proba(np.array([[-1.5, -1.0], [1.5, 1.2]])
 
 <RustOnly>
 ```rust
-use _ochreml::naive_bayes::GaussianNB;
-use _ochreml::matrix::Matrix;
+use ochreml::naive_bayes::GaussianNB;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

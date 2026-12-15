@@ -33,7 +33,7 @@ OPTICS(
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::OPTICS;
+use ochreml::cluster_advanced::OPTICS;
 
 // Constructor on `OPTICS`:
 pub fn new(
@@ -112,8 +112,8 @@ print("Reachability (first 5):", optics.reachability_[:5])
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::OPTICS;
-use _ochreml::matrix::Matrix;
+use ochreml::cluster_advanced::OPTICS;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

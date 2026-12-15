@@ -34,7 +34,7 @@ ExtraTreesRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::forest::ExtraTreesRegressor;
+use ochreml::forest::ExtraTreesRegressor;
 
 // Constructor on `ExtraTreesRegressor`:
 pub fn new(
@@ -122,8 +122,8 @@ print("Sample predictions:", reg.predict(X[:4]))
 
 <RustOnly>
 ```rust
-use _ochreml::forest::ExtraTreesRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::forest::ExtraTreesRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -52,7 +52,7 @@ lm = nn.CausalLM.from_gguf(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::transformer::CausalLM;
+use ochreml::nn::transformer::CausalLM;
 
 // Constructor on `CausalLM`:
 pub fn new(config: CausalLMConfig, device: DeviceType, seed: u64) -> OchreResult<Self>
@@ -177,8 +177,8 @@ reloaded = nn.CausalLM.load("causal_lm.dit", device="cpu")
 
 <RustOnly>
 ```rust
-use _ochreml::nn::transformer::CausalLM;
-use _ochreml::device::DeviceType;
+use ochreml::nn::transformer::CausalLM;
+use ochreml::device::DeviceType;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = CausalLM::new(Default::default(), DeviceType::Cpu, 42)?;

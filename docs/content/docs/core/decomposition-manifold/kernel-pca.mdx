@@ -22,7 +22,7 @@ from ochreml import KernelPCA
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::KernelPCA;
+use ochreml::kernel_models::KernelPCA;
 
 // Constructor on `KernelPCA`:
 pub fn new(
@@ -134,8 +134,8 @@ assert np.allclose(X_proj, loaded.transform(X))
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::KernelPCA;
-use _ochreml::matrix::Matrix;
+use ochreml::kernel_models::KernelPCA;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

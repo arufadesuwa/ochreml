@@ -34,7 +34,7 @@ RandomForestRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::forest::RandomForestRegressor;
+use ochreml::forest::RandomForestRegressor;
 
 // Constructor on `RandomForestRegressor`:
 pub fn new(
@@ -123,8 +123,8 @@ print("Sample predictions:", preds)
 
 <RustOnly>
 ```rust
-use _ochreml::forest::RandomForestRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::forest::RandomForestRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

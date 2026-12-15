@@ -22,7 +22,7 @@ from ochreml import LinearDiscriminantAnalysis
 
 <RustOnly>
 ```rust
-use _ochreml::discriminant::LinearDiscriminantAnalysis;
+use ochreml::discriminant::LinearDiscriminantAnalysis;
 
 // Constructor on `LinearDiscriminantAnalysis`:
 pub fn new(
@@ -135,8 +135,8 @@ assert np.array_equal(lda.predict(X), loaded.predict(X))
 
 <RustOnly>
 ```rust
-use _ochreml::discriminant::LinearDiscriminantAnalysis;
-use _ochreml::matrix::Matrix;
+use ochreml::discriminant::LinearDiscriminantAnalysis;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -46,21 +46,21 @@ Or add it directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ochreml = "0.3.7"
+ochreml = "1.0"
 ```
 
 <Callout type="info">
-  **Cargo Feature Flags:** Default features (`cuda-dynamic`, `wgpu-backend`, `tpu-pjrt`) compile on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU runtimes are loaded dynamically at runtime. For a minimal CPU-only build, use `default-features = false`.
+  **Pure-Rust Crate & Feature Flags:** `ochreml` has **zero `pyo3` or Python dependencies** in its default features (`cuda`, `wgpu`, `tpu`). It compiles on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU runtimes are loaded dynamically at runtime. For a minimal CPU-only build, use `default-features = false`.
 </Callout>
 
 ```toml
 # CPU-only minimal build (zero GPU/TPU runtime loaders)
 [dependencies]
-ochreml = { version = "0.3.7", default-features = false }
+ochreml = { version = "1.0", default-features = false }
 ```
 </RustOnly>
 
-Default Cargo features (`cuda-dynamic`, `wgpu-backend`, `tpu-pjrt`) compile on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU libraries are loaded dynamically at runtime.
+Default Cargo features (`cuda`, `wgpu`, `tpu`) compile on any standard machine without CUDA or TPU SDKs installed because CUDA and TPU libraries are loaded dynamically at runtime.
 
 ## Quickstart
 
@@ -80,7 +80,7 @@ print("Hardware info:", ochreml.get_device_info())
 
 <RustOnly>
 ```rust
-use _ochreml::device::{parse_device, SystemCapabilities};
+use ochreml::device::{parse_device, SystemCapabilities};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let caps = SystemCapabilities::probe();
@@ -118,9 +118,9 @@ print("R2:", r2_score(y_test, preds))
 
 <RustOnly>
 ```rust
-use _ochreml::device::parse_device;
-use _ochreml::matrix::Matrix;
-use _ochreml::ridge::Ridge;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
+use ochreml::ridge::Ridge;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(
@@ -168,9 +168,9 @@ preds = loaded.predict(X_test)
 
 <RustOnly>
 ```rust
-use _ochreml::dit_io;
-use _ochreml::matrix::Matrix;
-use _ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::dit_io;
+use ochreml::matrix::Matrix;
+use ochreml::preprocessing::scalers::StandardScaler;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0])?;

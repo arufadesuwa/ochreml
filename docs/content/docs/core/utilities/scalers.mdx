@@ -38,7 +38,7 @@ scaler = StandardScaler(
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::{StandardScaler, MinMaxScaler, MaxAbsScaler, RobustScaler};
+use ochreml::preprocessing::scalers::{StandardScaler, MinMaxScaler, MaxAbsScaler, RobustScaler};
 
 // StandardScaler constructor signature:
 // StandardScaler::new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
@@ -220,9 +220,9 @@ X_l2, norms = normalize(X, norm="l2", axis=1, copy=True, return_norm=True, devic
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::StandardScaler;
-use _ochreml::device::parse_device;
-use _ochreml::matrix::Matrix;
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _device = parse_device("auto")?;

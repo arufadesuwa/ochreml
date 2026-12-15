@@ -38,9 +38,9 @@ reloaded = ochreml.load("ppo_cartpole.dit", device="cpu")
 
 <RustOnly>
 ```rust
-use _ochreml::device::DeviceType;
-use _ochreml::rl::envs::CartPole;
-use _ochreml::rl::policy_gradient::PPO;
+use ochreml::device::DeviceType;
+use ochreml::rl::envs::CartPole;
+use ochreml::rl::policy_gradient::PPO;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut env = CartPole::new(500, 1, 42)?;

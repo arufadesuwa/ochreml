@@ -124,9 +124,9 @@ print()
 
 <RustOnly>
 ```rust
-use _ochreml::nn::attention::{KVCache, KVCacheDType};
-use _ochreml::nn::transformer::CausalLM;
-use _ochreml::device::DeviceType;
+use ochreml::nn::attention::{KVCache, KVCacheDType};
+use ochreml::nn::transformer::CausalLM;
+use ochreml::device::DeviceType;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lm = CausalLM::new(Default::default(), DeviceType::Cpu, 42)?;

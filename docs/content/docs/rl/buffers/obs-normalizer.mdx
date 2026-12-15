@@ -17,7 +17,7 @@ norm = rl.ObsNormalizer(obs_dim=4, clip_obs=10.0, eps=1e-8)
 
 <RustOnly>
 ```rust
-use _ochreml::rl::networks::ObsNormalizer;
+use ochreml::rl::networks::ObsNormalizer;
 
 pub fn new(obs_dim: usize, clip_obs: f32, eps: f32) -> OchreResult<Self>
 ```

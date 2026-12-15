@@ -34,7 +34,7 @@ print(ochreml.get_device_info())
 
 <RustOnly>
 ```rust
-use _ochreml::ridge::Ridge;
+use ochreml::ridge::Ridge;
 
 // Constructor on `Ridge`:
 pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
@@ -113,8 +113,8 @@ model.fit(X_train, y_train)
 
 <RustOnly>
 ```rust
-use _ochreml::ridge::Ridge;
-use _ochreml::matrix::Matrix;
+use ochreml::ridge::Ridge;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -34,7 +34,7 @@ ExtraTreesClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::forest::ExtraTreesClassifier;
+use ochreml::forest::ExtraTreesClassifier;
 
 // Constructor on `ExtraTreesClassifier`:
 pub fn new(
@@ -127,8 +127,8 @@ print("Predicted probabilities (first 3):\n", clf.predict_proba(X[:3]))
 
 <RustOnly>
 ```rust
-use _ochreml::forest::ExtraTreesClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::forest::ExtraTreesClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

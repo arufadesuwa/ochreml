@@ -40,7 +40,7 @@ clf = RidgeClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::ridge::RidgeClassifier;
+use ochreml::ridge::RidgeClassifier;
 
 // Constructor on `RidgeClassifier`:
 pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
@@ -116,8 +116,8 @@ assert np.array_equal(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::ridge::RidgeClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::ridge::RidgeClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

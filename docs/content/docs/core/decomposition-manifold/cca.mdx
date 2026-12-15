@@ -22,7 +22,7 @@ from ochreml import CCA
 
 <RustOnly>
 ```rust
-use _ochreml::cross_decomposition::CCA;
+use ochreml::cross_decomposition::CCA;
 
 // Constructor on `CCA`:
 pub fn new(
@@ -126,8 +126,8 @@ assert np.allclose(cca.predict(X), loaded.predict(X))
 
 <RustOnly>
 ```rust
-use _ochreml::cross_decomposition::CCA;
-use _ochreml::matrix::Matrix;
+use ochreml::cross_decomposition::CCA;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

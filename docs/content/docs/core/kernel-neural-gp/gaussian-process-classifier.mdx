@@ -38,7 +38,7 @@ GaussianProcessClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::gaussian_process::GaussianProcessClassifier;
+use ochreml::gaussian_process::GaussianProcessClassifier;
 
 // Constructor on `GaussianProcessClassifier`:
 pub fn new(
@@ -138,8 +138,8 @@ print("LML:", gpc.log_marginal_likelihood())
 
 <RustOnly>
 ```rust
-use _ochreml::gaussian_process::GaussianProcessClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::gaussian_process::GaussianProcessClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

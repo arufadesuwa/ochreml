@@ -34,7 +34,7 @@ RandomForestClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::forest::RandomForestClassifier;
+use ochreml::forest::RandomForestClassifier;
 
 // Constructor on `RandomForestClassifier`:
 pub fn new(
@@ -129,8 +129,8 @@ print("Sample probabilities:\n", proba)
 
 <RustOnly>
 ```rust
-use _ochreml::forest::RandomForestClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::forest::RandomForestClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

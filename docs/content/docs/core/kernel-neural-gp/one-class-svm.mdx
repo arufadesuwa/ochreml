@@ -35,7 +35,7 @@ OneClassSVM(
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::OneClassSVM;
+use ochreml::kernel_models::OneClassSVM;
 
 // Constructor on `OneClassSVM`:
 pub fn new(
@@ -126,8 +126,8 @@ print("Offset:", detector.offset_)
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::OneClassSVM;
-use _ochreml::matrix::Matrix;
+use ochreml::kernel_models::OneClassSVM;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

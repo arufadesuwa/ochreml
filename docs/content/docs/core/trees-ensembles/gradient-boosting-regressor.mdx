@@ -34,7 +34,7 @@ GradientBoostingRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::GradientBoostingRegressor;
+use ochreml::boosting::GradientBoostingRegressor;
 
 // Constructor on `GradientBoostingRegressor`:
 pub fn new(
@@ -129,8 +129,8 @@ print("Final predictions (first 3):", staged[-1])
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::GradientBoostingRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::boosting::GradientBoostingRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

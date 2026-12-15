@@ -50,7 +50,7 @@ model = QuantileRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::glm::QuantileRegressor;
+use ochreml::glm::QuantileRegressor;
 
 // Constructor on `QuantileRegressor`:
 pub fn new(
@@ -133,8 +133,8 @@ assert np.allclose(preds_50, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::glm::QuantileRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::glm::QuantileRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

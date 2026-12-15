@@ -65,7 +65,7 @@ ochreml.save(clf, "gnb_stream.dit")
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::preprocessing::scalers::StandardScaler;
 
 // Constructor on `StandardScaler`:
 pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
@@ -112,8 +112,8 @@ for X_chunk, y_chunk in iter_chunks("telemetry.csv", chunk_size=2048):
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::StandardScaler;
-use _ochreml::matrix::Matrix;
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

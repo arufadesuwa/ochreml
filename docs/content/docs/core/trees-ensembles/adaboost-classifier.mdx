@@ -30,7 +30,7 @@ AdaBoostClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::AdaBoostClassifier;
+use ochreml::boosting::AdaBoostClassifier;
 
 // Constructor on `AdaBoostClassifier`:
 pub fn new(
@@ -119,8 +119,8 @@ print("First 3 stage errors:", ada.estimator_errors_[:3])
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::AdaBoostClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::boosting::AdaBoostClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

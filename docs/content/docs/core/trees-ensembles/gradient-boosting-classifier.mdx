@@ -33,7 +33,7 @@ GradientBoostingClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::GradientBoostingClassifier;
+use ochreml::boosting::GradientBoostingClassifier;
 
 // Constructor on `GradientBoostingClassifier`:
 pub fn new(
@@ -129,8 +129,8 @@ print("Probabilities (first 4):\n", gb.predict_proba(X[:4]))
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::GradientBoostingClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::boosting::GradientBoostingClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

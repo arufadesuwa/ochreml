@@ -35,7 +35,7 @@ LocalOutlierFactor(
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::LocalOutlierFactor;
+use ochreml::cluster_advanced::LocalOutlierFactor;
 
 // Constructor on `LocalOutlierFactor`:
 pub fn new(
@@ -117,8 +117,8 @@ print("Decision scores:", lof.decision_function(X_test))
 
 <RustOnly>
 ```rust
-use _ochreml::cluster_advanced::LocalOutlierFactor;
-use _ochreml::matrix::Matrix;
+use ochreml::cluster_advanced::LocalOutlierFactor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -32,7 +32,7 @@ KNeighborsRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::KNeighborsRegressor;
+use ochreml::neighbors::KNeighborsRegressor;
 
 // Constructor on `KNeighborsRegressor`:
 pub fn new(
@@ -108,8 +108,8 @@ print("R^2 on train:", reg.score(X, y))
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::KNeighborsRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::neighbors::KNeighborsRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

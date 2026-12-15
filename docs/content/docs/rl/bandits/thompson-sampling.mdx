@@ -17,7 +17,7 @@ agent = rl.ThompsonSampling(n_arms=4, mode="bernoulli", seed=42)
 
 <RustOnly>
 ```rust
-use _ochreml::rl::bandits::ThompsonSampling;
+use ochreml::rl::bandits::ThompsonSampling;
 
 pub fn new(n_arms: usize, mode: &str, seed: u64) -> OchreResult<Self>
 ```

@@ -29,7 +29,7 @@ DecisionTreeRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::decision_tree::DecisionTreeRegressor;
+use ochreml::decision_tree::DecisionTreeRegressor;
 
 // Constructor on `DecisionTreeRegressor`:
 pub fn new(
@@ -99,8 +99,8 @@ print("R^2 score:", r2)
 
 <RustOnly>
 ```rust
-use _ochreml::decision_tree::DecisionTreeRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::decision_tree::DecisionTreeRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

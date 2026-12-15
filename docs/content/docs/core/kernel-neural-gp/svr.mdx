@@ -36,7 +36,7 @@ SVR(
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::SVR;
+use ochreml::kernel_models::SVR;
 
 // Constructor on `SVR`:
 pub fn new(
@@ -123,8 +123,8 @@ print("Number of support vectors:", len(reg.support_))
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::SVR;
-use _ochreml::matrix::Matrix;
+use ochreml::kernel_models::SVR;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

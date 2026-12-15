@@ -32,7 +32,7 @@ KNeighborsClassifier(
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::KNeighborsClassifier;
+use ochreml::neighbors::KNeighborsClassifier;
 
 // Constructor on `KNeighborsClassifier`:
 pub fn new(
@@ -112,8 +112,8 @@ print("Neighbor indices:\n", idxs)
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::KNeighborsClassifier;
-use _ochreml::matrix::Matrix;
+use ochreml::neighbors::KNeighborsClassifier;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

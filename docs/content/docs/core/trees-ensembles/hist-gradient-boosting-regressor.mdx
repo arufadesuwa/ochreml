@@ -35,7 +35,7 @@ HistGradientBoostingRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::hist_gradient_boosting::HistGradientBoostingRegressor;
+use ochreml::hist_gradient_boosting::HistGradientBoostingRegressor;
 
 // Constructor on `HistGradientBoostingRegressor`:
 pub fn new(
@@ -129,8 +129,8 @@ print("Sample predictions:", reg.predict(X[:4]))
 
 <RustOnly>
 ```rust
-use _ochreml::hist_gradient_boosting::HistGradientBoostingRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::hist_gradient_boosting::HistGradientBoostingRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

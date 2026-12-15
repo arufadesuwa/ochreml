@@ -17,7 +17,7 @@ agent = rl.UCB1(n_arms=4, c=1.41421356237)
 
 <RustOnly>
 ```rust
-use _ochreml::rl::bandits::UCB1;
+use ochreml::rl::bandits::UCB1;
 
 pub fn new(n_arms: usize, c: f64) -> OchreResult<Self>
 pub fn with_default_c(n_arms: usize) -> OchreResult<Self>

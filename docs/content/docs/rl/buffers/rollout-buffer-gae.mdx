@@ -17,7 +17,7 @@ buf = rl.RolloutBuffer(capacity=128, obs_dim=4, act_dim=1, seed=42)
 
 <RustOnly>
 ```rust
-use _ochreml::rl::buffers::RolloutBuffer;
+use ochreml::rl::buffers::RolloutBuffer;
 
 pub fn new(capacity: usize, obs_dim: usize, act_dim: usize) -> OchreResult<Self>
 pub fn compute_returns_and_advantages(

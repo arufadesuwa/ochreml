@@ -22,7 +22,7 @@ from ochreml import TruncatedSVD
 
 <RustOnly>
 ```rust
-use _ochreml::decomposition::TruncatedSVD;
+use ochreml::decomposition::TruncatedSVD;
 
 // Constructor on `TruncatedSVD`:
 pub fn new(
@@ -124,8 +124,8 @@ assert np.allclose(X_proj, loaded.transform(X))
 
 <RustOnly>
 ```rust
-use _ochreml::decomposition::TruncatedSVD;
-use _ochreml::matrix::Matrix;
+use ochreml::decomposition::TruncatedSVD;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

@@ -22,7 +22,7 @@ from ochreml import PLSRegression
 
 <RustOnly>
 ```rust
-use _ochreml::cross_decomposition::PLSRegression;
+use ochreml::cross_decomposition::PLSRegression;
 
 // Constructor on `PLSRegression`:
 pub fn new(
@@ -130,8 +130,8 @@ assert np.allclose(Y_pred, loaded.predict(X))
 
 <RustOnly>
 ```rust
-use _ochreml::cross_decomposition::PLSRegression;
-use _ochreml::matrix::Matrix;
+use ochreml::cross_decomposition::PLSRegression;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

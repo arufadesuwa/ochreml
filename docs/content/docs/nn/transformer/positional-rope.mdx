@@ -21,7 +21,7 @@ rope = nn.RoPE(head_dim, max_seq_len=2048, theta=10000.0)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::tensor::Tensor;
 
 // Constructor on `Tensor`:
 pub fn new(
@@ -76,9 +76,9 @@ q_rot = rope(q, offset=0)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::tensor::Tensor;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;

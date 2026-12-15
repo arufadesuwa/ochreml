@@ -37,7 +37,7 @@ SVC(
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::SVC;
+use ochreml::kernel_models::SVC;
 
 // Constructor on `SVC`:
 pub fn new(
@@ -139,8 +139,8 @@ print("Support vectors:", clf.n_support_)
 
 <RustOnly>
 ```rust
-use _ochreml::kernel_models::SVC;
-use _ochreml::matrix::Matrix;
+use ochreml::kernel_models::SVC;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

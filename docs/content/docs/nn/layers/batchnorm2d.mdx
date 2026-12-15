@@ -24,7 +24,7 @@ bn = nn.BatchNorm2d(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::cnn::BatchNorm2d;
+use ochreml::nn::cnn::BatchNorm2d;
 
 // Constructor on `BatchNorm2d`:
 pub fn new(
@@ -85,10 +85,10 @@ with nn.no_grad():
 
 <RustOnly>
 ```rust
-use _ochreml::nn::cnn::BatchNorm2d;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::cnn::BatchNorm2d;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = BatchNorm2d::new(2, 1e-5, 1.0, false, DType::Float32, DeviceType::Cpu)?;

@@ -43,7 +43,7 @@ enc = OneHotEncoder(
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::encoders::{OneHotEncoder, OrdinalEncoder, TargetEncoder, LabelEncoder};
+use ochreml::preprocessing::encoders::{OneHotEncoder, OrdinalEncoder, TargetEncoder, LabelEncoder};
 
 // OneHotEncoder constructor signature:
 // OneHotEncoder::new(handle_unknown: String, drop_mode: Option<String>, min_frequency: Option<f64>, max_categories: Option<usize>, device: Option<String>) -> OchreResult<Self>
@@ -222,9 +222,9 @@ tags_back = mlb.inverse_transform(Y)
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::encoders::OneHotEncoder;
-use _ochreml::device::parse_device;
-use _ochreml::matrix::Matrix;
+use ochreml::preprocessing::encoders::OneHotEncoder;
+use ochreml::device::parse_device;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _device = parse_device("auto")?;

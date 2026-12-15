@@ -27,7 +27,7 @@ rnn = nn.RNN(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::rnn::RNN;
+use ochreml::nn::rnn::RNN;
 
 // Constructor on `RNN`:
 pub fn new(
@@ -89,10 +89,10 @@ out, hn = rnn(x)  # out: (8, 12, 32), hn: (2, 8, 32)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::rnn::RNN;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::rnn::RNN;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = RNN::new(

@@ -22,7 +22,7 @@ from ochreml import MDS
 
 <RustOnly>
 ```rust
-use _ochreml::manifold::MDS;
+use ochreml::manifold::MDS;
 
 // Constructor on `MDS`:
 pub fn new(
@@ -135,8 +135,8 @@ assert np.allclose(embedding, loaded.embedding_)
 
 <RustOnly>
 ```rust
-use _ochreml::manifold::MDS;
-use _ochreml::matrix::Matrix;
+use ochreml::manifold::MDS;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

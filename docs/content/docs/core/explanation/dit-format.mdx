@@ -39,7 +39,7 @@ preds = cpu_model.predict(X_test)
 
 <RustOnly>
 ```rust
-use _ochreml::ridge::Ridge;
+use ochreml::ridge::Ridge;
 
 // Constructor on `Ridge`:
 pub fn new(alpha: f64, fit_intercept: bool, device: Option<String>) -> OchreResult<Self>

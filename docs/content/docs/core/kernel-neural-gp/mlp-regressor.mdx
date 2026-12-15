@@ -49,7 +49,7 @@ MLPRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::neural_network::MLPRegressor;
+use ochreml::neural_network::MLPRegressor;
 
 // Constructor on `MLPRegressor`:
 pub fn new(
@@ -169,8 +169,8 @@ print("Online predictions (first 3):", online_reg.predict(X[:3]))
 
 <RustOnly>
 ```rust
-use _ochreml::neural_network::MLPRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::neural_network::MLPRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

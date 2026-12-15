@@ -39,7 +39,7 @@ GaussianProcessRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::gaussian_process::GaussianProcessRegressor;
+use ochreml::gaussian_process::GaussianProcessRegressor;
 
 // Constructor on `GaussianProcessRegressor`:
 pub fn new(
@@ -148,8 +148,8 @@ print("Optimized length_scale_:", gpr.length_scale_)
 
 <RustOnly>
 ```rust
-use _ochreml::gaussian_process::GaussianProcessRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::gaussian_process::GaussianProcessRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

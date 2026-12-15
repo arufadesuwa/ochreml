@@ -32,7 +32,7 @@ RadiusNeighborsRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::RadiusNeighborsRegressor;
+use ochreml::neighbors::RadiusNeighborsRegressor;
 
 // Constructor on `RadiusNeighborsRegressor`:
 pub fn new(
@@ -107,8 +107,8 @@ print("Predictions (last is NaN):", reg.predict(X_test))
 
 <RustOnly>
 ```rust
-use _ochreml::neighbors::RadiusNeighborsRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::neighbors::RadiusNeighborsRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

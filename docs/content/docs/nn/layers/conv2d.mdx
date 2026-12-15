@@ -29,7 +29,7 @@ conv = nn.Conv2d(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::cnn::Conv2d;
+use ochreml::nn::cnn::Conv2d;
 
 // Public type: `Conv2d`
 
@@ -75,10 +75,10 @@ out = conv(x)  # shape: (4, 16, 32, 32)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::cnn::Conv2d;
+use ochreml::nn::cnn::Conv2d;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("Using Conv2d from _ochreml::nn::cnn::Conv2d");
+    println!("Using Conv2d from ochreml::nn::cnn::Conv2d");
     Ok(())
 }
 ```

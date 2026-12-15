@@ -35,7 +35,7 @@ GaussianMixture(
 
 <RustOnly>
 ```rust
-use _ochreml::mixture::GaussianMixture;
+use ochreml::mixture::GaussianMixture;
 
 // Constructor on `GaussianMixture`:
 pub fn new(
@@ -135,8 +135,8 @@ print("Generated samples shape:", X_gen.shape, "Components:", y_gen)
 
 <RustOnly>
 ```rust
-use _ochreml::mixture::GaussianMixture;
-use _ochreml::matrix::Matrix;
+use ochreml::mixture::GaussianMixture;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

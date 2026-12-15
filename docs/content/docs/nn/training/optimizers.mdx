@@ -33,7 +33,7 @@ pre_clip_norm = nn.clip_grad_norm_(parameters, max_norm, grads=None)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::optim::{AdamW, AdamW8bit, DynamicLossScaler, Muon};
+use ochreml::nn::optim::{AdamW, AdamW8bit, DynamicLossScaler, Muon};
 
 // Constructors in `src/nn/optim.rs`:
 let adamw8 = AdamW8bit::new(1e-3, 0.9, 0.999, 1e-8, 0.01)?;
@@ -94,10 +94,10 @@ optimizer.step()
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Linear;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::layers::Linear;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = Linear::new(4, 2, true, DType::Float32, DeviceType::Cpu, 42)?;

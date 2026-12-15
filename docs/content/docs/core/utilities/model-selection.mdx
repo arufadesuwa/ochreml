@@ -42,7 +42,7 @@ X_train, X_test, y_train, y_test = train_test_split(
 
 <RustOnly>
 ```rust
-use _ochreml::logistic_regression::LogisticRegression;
+use ochreml::logistic_regression::LogisticRegression;
 
 // Public type: `LogisticRegression`
 
@@ -253,8 +253,8 @@ search.fit(X, y)
 
 <RustOnly>
 ```rust
-use _ochreml::logistic_regression::LogisticRegression;
-use _ochreml::matrix::Matrix;
+use ochreml::logistic_regression::LogisticRegression;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

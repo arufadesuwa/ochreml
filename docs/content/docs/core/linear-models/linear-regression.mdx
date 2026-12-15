@@ -46,7 +46,7 @@ model = LinearRegression(
 
 <RustOnly>
 ```rust
-use _ochreml::linear_regression::LinearRegression;
+use ochreml::linear_regression::LinearRegression;
 
 // Constructor on `LinearRegression`:
 pub fn new(fit_intercept: bool, device: Option<String>) -> OchreResult<Self>
@@ -119,8 +119,8 @@ assert np.allclose(preds, loaded.predict(X[:5]))
 
 <RustOnly>
 ```rust
-use _ochreml::linear_regression::LinearRegression;
-use _ochreml::matrix::Matrix;
+use ochreml::linear_regression::LinearRegression;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

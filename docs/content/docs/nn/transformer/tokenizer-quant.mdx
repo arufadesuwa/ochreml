@@ -44,8 +44,8 @@ decoder = nn.StreamDecoder(tok, skip_special_tokens=True)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::attention::{KVCache, KVCacheDType};
-use _ochreml::device::DeviceType;
+use ochreml::nn::attention::{KVCache, KVCacheDType};
+use ochreml::device::DeviceType;
 
 // Quantized KV-Cache constructor in Rust (`src/nn/attention.rs`)
 let cache = KVCache::new_with_dtype(

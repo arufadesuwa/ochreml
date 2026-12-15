@@ -36,7 +36,7 @@ mha = nn.MultiHeadAttention(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::tensor::Tensor;
 
 // Constructor on `Tensor`:
 pub fn new(
@@ -94,9 +94,9 @@ print("Cached tokens:", cache.cur_len())  # 10
 
 <RustOnly>
 ```rust
-use _ochreml::nn::tensor::Tensor;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;

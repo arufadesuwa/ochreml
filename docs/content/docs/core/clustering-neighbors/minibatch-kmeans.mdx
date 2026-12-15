@@ -36,7 +36,7 @@ MiniBatchKMeans(
 
 <RustOnly>
 ```rust
-use _ochreml::cluster::MiniBatchKMeans;
+use ochreml::cluster::MiniBatchKMeans;
 
 // Constructor on `MiniBatchKMeans`:
 pub fn new(
@@ -131,8 +131,8 @@ print("Predictions:", mbk.predict(np.array([[0.1, -0.1], [5.1, 4.9]])))
 
 <RustOnly>
 ```rust
-use _ochreml::cluster::MiniBatchKMeans;
-use _ochreml::matrix::Matrix;
+use ochreml::cluster::MiniBatchKMeans;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

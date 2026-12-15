@@ -31,7 +31,7 @@ from ochreml.metrics import accuracy_score, f1_score, classification_report
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::preprocessing::scalers::StandardScaler;
 
 // Constructor on `StandardScaler`:
 pub fn new(with_mean: bool, with_std: bool, device: Option<String>) -> OchreResult<Self>
@@ -121,8 +121,8 @@ model = ochreml.load("model.dit", device="cpu")
 
 <RustOnly>
 ```rust
-use _ochreml::preprocessing::scalers::StandardScaler;
-use _ochreml::matrix::Matrix;
+use ochreml::preprocessing::scalers::StandardScaler;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

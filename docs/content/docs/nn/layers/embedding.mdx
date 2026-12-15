@@ -23,7 +23,7 @@ emb = nn.Embedding(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Embedding;
+use ochreml::nn::layers::Embedding;
 
 // Constructor on `Embedding`:
 pub fn new(
@@ -70,10 +70,10 @@ vectors = emb(token_ids)  # shape: (2, 4, 64)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::layers::Embedding;
-use _ochreml::device::DeviceType;
-use _ochreml::nn::dtype::DType;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::layers::Embedding;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
+use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let layer = Embedding::new(64, 8, DType::Float32, DeviceType::Cpu, 42)?;

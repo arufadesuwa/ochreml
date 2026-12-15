@@ -32,7 +32,7 @@ IsolationForest(
 
 <RustOnly>
 ```rust
-use _ochreml::forest::IsolationForest;
+use ochreml::forest::IsolationForest;
 
 // Constructor on `IsolationForest`:
 pub fn new(
@@ -122,8 +122,8 @@ print("Effective max_samples_:", iso.max_samples_)
 
 <RustOnly>
 ```rust
-use _ochreml::forest::IsolationForest;
-use _ochreml::matrix::Matrix;
+use ochreml::forest::IsolationForest;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![

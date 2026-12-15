@@ -29,7 +29,7 @@ decoder = nn.TransformerDecoder(
 
 <RustOnly>
 ```rust
-use _ochreml::nn::transformer::{TransformerEncoder, TransformerDecoder, TransformerEncoderLayer, TransformerDecoderLayer};
+use ochreml::nn::transformer::{TransformerEncoder, TransformerDecoder, TransformerEncoderLayer, TransformerDecoderLayer};
 
 // TransformerEncoder constructor signature:
 // TransformerEncoder::new(num_layers: usize, d_model: usize, num_heads: usize, d_ff: usize, eps: f32, pre_norm: bool, use_bias: bool, dtype: DType, device: DeviceType, seed: u64) -> OchreResult<Self>
@@ -66,8 +66,8 @@ out = decoder(tgt, memory=memory)      # shape: (2, 8, 64)
 
 <RustOnly>
 ```rust
-use _ochreml::nn::transformer::TransformerEncoder;
-use _ochreml::nn::tensor::Tensor;
+use ochreml::nn::transformer::TransformerEncoder;
+use ochreml::nn::tensor::Tensor;
 
 // Instantiate `TransformerEncoder` in Rust and run forward/training passes on `Tensor`.
 let x = Tensor::zeros(vec![4, 16]);

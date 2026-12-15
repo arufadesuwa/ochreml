@@ -31,7 +31,7 @@ AdaBoostRegressor(
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::AdaBoostRegressor;
+use ochreml::boosting::AdaBoostRegressor;
 
 // Constructor on `AdaBoostRegressor`:
 pub fn new(
@@ -116,8 +116,8 @@ print("Sample predictions:", ada.predict(X[:4]))
 
 <RustOnly>
 ```rust
-use _ochreml::boosting::AdaBoostRegressor;
-use _ochreml::matrix::Matrix;
+use ochreml::boosting::AdaBoostRegressor;
+use ochreml::matrix::Matrix;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![
