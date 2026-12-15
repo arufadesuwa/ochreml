@@ -4,14 +4,14 @@ build-backend = "maturin"
 
 [project]
 name = "ochreml"
-version = "1.0.0rc2"
+version = "1.0.0"
 description = "Fast Rust Machine Learning & Deep Learning library for Python with zero-dependency CLI & MCP server (*^▽^*)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT OR Apache-2.0" }
 keywords = ["machine-learning", "deep-learning", "scikit-learn", "rust", "pyo3", "cuda", "wgpu", "tpu", "cli", "mcp"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Rust",
