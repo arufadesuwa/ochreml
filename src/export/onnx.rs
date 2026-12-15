@@ -73,6 +73,17 @@ fn build_tensor_f32(name: &str, dims: &[i64], data: &[f32]) -> ProtoWriter {
     t
 }
 
+fn build_tensor_i64(name: &str, dims: &[i64], data: &[i64]) -> ProtoWriter {
+    let mut t = ProtoWriter::new();
+    for &d in dims {
+        t.write_int64(1, d);
+    }
+    t.write_int32(2, ONNX_TENSOR_INT64);
+    t.write_string(8, name);
+    t.write_i64_raw_bytes(9, data);
+    t
+}
+
 fn attr_int(name: &str, val: i64) -> ProtoWriter {
     let mut a = ProtoWriter::new();
     a.write_string(1, name);
@@ -661,12 +672,25 @@ fn emit_tree_classifier_graph(
     arr: &OnnxTreeArrays,
     opset: i64,
 ) -> OnnxExportReport {
+    // Emit TreeEnsembleRegressor(n_targets = n_classes, SUM, NONE) -> ArgMax -> Gather
+    // instead of deprecated TreeEnsembleClassifier so binary & multiclass probability
+    // aggregation + label selection are 100% deterministic across all ONNX Runtime versions
+    // (avoids ONNX Runtime 1.26 binary TreeEnsembleClassifier regression #28557).
     let mut gb = GraphBuilder::new(name);
     gb.uses_ml_domain = true;
     gb.add_input("X", ONNX_TENSOR_FLOAT, &[None, Some(n_features as i64)]);
 
     let class_i64: Vec<i64> = classes.iter().map(|&c| c.round() as i64).collect();
+    gb.initializers.push(build_tensor_i64(
+        "classes",
+        &[class_i64.len() as i64],
+        &class_i64,
+    ));
+
     let attrs = [
+        attr_int("n_targets", classes.len() as i64),
+        attr_string("aggregate_function", "SUM"),
+        attr_string("post_transform", "NONE"),
         attr_ints("nodes_treeids", &arr.treeids),
         attr_ints("nodes_nodeids", &arr.nodeids),
         attr_ints("nodes_featureids", &arr.featureids),
@@ -674,20 +698,36 @@ fn emit_tree_classifier_graph(
         attr_strings("nodes_modes", &arr.modes),
         attr_ints("nodes_truenodeids", &arr.truenodeids),
         attr_ints("nodes_falsenodeids", &arr.falsenodeids),
-        attr_ints("class_treeids", &arr.leaf_treeids),
-        attr_ints("class_nodeids", &arr.leaf_nodeids),
-        attr_ints("class_ids", &arr.leaf_ids),
-        attr_floats("class_weights", &arr.leaf_weights),
-        attr_ints("classlabels_int64s", &class_i64),
-        attr_string("post_transform", "NONE"),
+        attr_ints("target_treeids", &arr.leaf_treeids),
+        attr_ints("target_nodeids", &arr.leaf_nodeids),
+        attr_ints("target_ids", &arr.leaf_ids),
+        attr_floats("target_weights", &arr.leaf_weights),
     ];
     gb.nodes.push(build_node(
-        "TreeEnsembleClassifier",
-        "tree_ensemble_clf",
+        "TreeEnsembleRegressor",
+        "tree_ensemble_probs",
         "ai.onnx.ml",
         &["X"],
-        &["label", "probabilities"],
+        &["probabilities"],
         &attrs,
+    ));
+    let argmax_attrs = [attr_int("axis", 1), attr_int("keepdims", 0)];
+    gb.nodes.push(build_node(
+        "ArgMax",
+        "pred_argmax",
+        "",
+        &["probabilities"],
+        &["pred_idx"],
+        &argmax_attrs,
+    ));
+    let gather_attrs = [attr_int("axis", 0)];
+    gb.nodes.push(build_node(
+        "Gather",
+        "pred_label_gather",
+        "",
+        &["classes", "pred_idx"],
+        &["label"],
+        &gather_attrs,
     ));
     gb.add_output("label", ONNX_TENSOR_INT64, &[None]);
     gb.add_output(

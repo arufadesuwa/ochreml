@@ -518,7 +518,7 @@ def test_pure_rust_onnx_export_structural_and_numerical_parity(tmp_path: Path):
     rf = RandomForestClassifier(n_estimators=5, max_depth=3, random_state=1, device="cpu").fit(X, y_cls)
     rep_rf = ochreml.export_onnx(rf, str(tmp_path / "rf.onnx"), opset=15)
     assert rep_rf["uses_ml_domain"] is True
-    assert rep_rf["nodes"] == 1
+    assert rep_rf["nodes"] == 3  # TreeEnsembleRegressor -> ArgMax -> Gather
 
     log = LogisticRegression(C=1.0, device="cpu").fit(X, y_cls)
     rep_log = ochreml.export_onnx(log, str(tmp_path / "log.onnx"), opset=15)

@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "ochreml"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "bytemuck",
  "libloading",
@@ -547,14 +547,14 @@ dependencies = [
 
 [[package]]
 name = "ochreml-ffi"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "ochreml",
 ]
 
 [[package]]
 name = "ochreml-py"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 dependencies = [
  "ochreml",
  "pyo3",
