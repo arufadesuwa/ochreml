@@ -1,8 +1,12 @@
+[workspace]
+members = [".", "crates/ochreml-py", "crates/ochreml-ffi"]
+resolver = "2"
+
 [package]
 name = "ochreml"
-version = "0.3.8-beta.14"
+version = "1.0.0-rc.1"
 edition = "2024"
-description = "Fast Rust Machine Learning & Deep Learning library for Python with CLI & MCP Server (*^▽^*)"
+description = "Fast Pure-Rust Machine Learning, Deep Learning & RL library with CUDA/wgpu/TPU acceleration (*^▽^*)"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 homepage = "https://ochreml.takataka.tech"
@@ -11,8 +15,11 @@ documentation = "https://ochreml.takataka.tech/docs/core"
 keywords = ["machine-learning", "deep-learning", "cuda", "wgpu", "tpu"]
 categories = ["science", "algorithms"]
 exclude = [
+    "crates/",
+    "include/",
     "docs/",
     "python/",
+    "pyproject.toml",
     "tests/",
     "benchmark_charts/",
     "graphify-out/",
@@ -20,17 +27,24 @@ exclude = [
     "*.dit",
     "uv.lock",
     ".github/",
+    "AGENTS.md",
+    "ROADMAP.md",
+    "main.py",
+    "demo.py",
+    "benchmark_sklearn.py",
+    "generate_notebook.py",
+    "artikel_uv_python.md",
 ]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["cuda", "wgpu", "tpu"]
 
 [lib]
-name = "_ochreml"
-crate-type = ["cdylib", "rlib"]
+name = "ochreml"
+crate-type = ["rlib"]
 
 [dependencies]
-pyo3 = { version = "0.29.3", features = ["extension-module"], optional = true }
+pyo3 = { version = "0.29.3", optional = true }
 rayon = "1.10"
 thiserror = "2.0"
 libloading = "0.8"
@@ -39,11 +53,14 @@ pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1.21", features = ["derive"], optional = true }
 
 [features]
-default = ["python", "cuda-dynamic", "wgpu-backend", "tpu-pjrt"]
-python = ["dep:pyo3"]
+default = ["cuda", "wgpu", "tpu"]
+cuda = ["cuda-dynamic"]
+wgpu = ["wgpu-backend"]
+tpu = ["tpu-pjrt"]
 cuda-dynamic = []
 wgpu-backend = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 tpu-pjrt = []
+python = ["dep:pyo3"]
 
 [profile.release]
 lto = true

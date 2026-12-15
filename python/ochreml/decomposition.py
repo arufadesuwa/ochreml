@@ -17,7 +17,16 @@ from ._ochreml import (
     TruncatedSVD as _RustTruncatedSVD,
 )
 from ._preproc_utils import bytes_to_f64_2d, validate_dit_path
-from ._utils import process_features, to_feature_matrix
+from ._utils import (
+    attach_feature_names,
+    extract_sparse_csr,
+    is_sparse_matrix,
+    process_features,
+    read_dit_stripped,
+    record_feature_names,
+    save_dit_with_metadata,
+    to_feature_matrix,
+)
 
 
 def _resolve_device(device: Optional[str]) -> str:
@@ -28,8 +37,8 @@ def _resolve_device(device: Optional[str]) -> str:
     return get_default_device()
 
 
-def _to_f64_array(X: Any) -> Any:
-    is_buf, X_data = process_features(X)
+def _to_f64_array(X: Any, estimator: Any = None, reset: bool = False) -> Any:
+    is_buf, X_data = process_features(X, estimator=estimator, reset=reset)
     if is_buf:
         return X_data
     if np is not None:
@@ -326,20 +335,36 @@ class TruncatedSVD:
         return inst
 
     def fit(self, X: Any, y: Optional[Any] = None) -> "TruncatedSVD":
-        """Fit model on training data X (o´∀｀o)."""
-        X_data = _to_f64_array(X)
+        """Fit model on dense or sparse CSR/CSC training data X (o´∀｀o)."""
+        if is_sparse_matrix(X):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols)
+            return self
+        X_data = _to_f64_array(X, estimator=self, reset=True)
         self._model.fit_buffer(X_data)
         return self
 
     def transform(self, X: Any) -> Any:
-        """Perform dimensionality reduction on X (*≧ω≦*)."""
-        X_data = _to_f64_array(X)
+        """Perform dimensionality reduction on dense or sparse CSR/CSC X (*≧ω≦*)."""
+        if is_sparse_matrix(X):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            rows, cols, raw = self._model.transform_sparse(data, indices, indptr, n_rows, n_cols)
+            return bytes_to_f64_2d(rows, cols, raw)
+        X_data = _to_f64_array(X, estimator=self, reset=False)
         rows, cols, raw = self._model.transform_buffer(X_data)
         return bytes_to_f64_2d(rows, cols, raw)
 
     def fit_transform(self, X: Any, y: Optional[Any] = None) -> Any:
         """Fit model to X and perform dimensionality reduction on X (＾▽＾)."""
-        X_data = _to_f64_array(X)
+        if is_sparse_matrix(X):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            rows, cols, raw = self._model.fit_transform_sparse(
+                data, indices, indptr, n_rows, n_cols
+            )
+            return bytes_to_f64_2d(rows, cols, raw)
+        X_data = _to_f64_array(X, estimator=self, reset=True)
         rows, cols, raw = self._model.fit_transform_buffer(X_data)
         return bytes_to_f64_2d(rows, cols, raw)
 
@@ -351,14 +376,15 @@ class TruncatedSVD:
 
     def save(self, path: str) -> None:
         """Save fitted TruncatedSVD model to a binary '.dit' file (＾▽＾)."""
-        self._model.save(validate_dit_path(path))
+        save_dit_with_metadata(validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> "TruncatedSVD":
         """Load TruncatedSVD model from a binary '.dit' file (*≧ω≦*)."""
         target_dev = _resolve_device(device)
-        rust_obj = cls._rust_cls.load(validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_obj, target_dev)
+        raw, feature_names = read_dit_stripped(validate_dit_path(path))
+        rust_obj = cls._rust_cls.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_obj, target_dev), feature_names)
 
     def to(self, device: str) -> "TruncatedSVD":
         """Move TruncatedSVD execution target to a new hardware device (o´∀｀o)."""

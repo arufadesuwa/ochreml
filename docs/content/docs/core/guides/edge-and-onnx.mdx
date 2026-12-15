@@ -1,0 +1,60 @@
+---
+title: Edge Deployment, C FFI, TinyML & ONNX
+description: Deploy OchreML .dit models to C/C++/Go/Android/iOS via C FFI, microcontrollers via zero-heap C99/#![no_std] Rust, standard ONNX runtimes, and wgpu edge GPUs.
+---
+
+OchreML provides four zero-dependency deployment paths for running trained `.dit` models outside Python. `(*≧ω≦*)`
+
+## 1. C FFI Inference Runtime (`crates/ochreml-ffi` + `include/ochreml.h`)
+
+Build a native shared or static library (`libochreml_ffi.so` / `libochreml_ffi.a`) for C, C++, Go (`cgo`), Android NDK, iOS, and ARM64 Edge Linux:
+
+```bash
+cargo build --release -p ochreml-ffi
+```
+
+```c
+#include "ochreml.h"
+#include <stdio.h>
+
+int main(void) {
+    OchreModel *m = ochreml_load_dit("model.dit", "cpu");
+    if (!m) {
+        fprintf(stderr, "Load error: %s\n", ochreml_last_error());
+        return 1;
+    }
+    double x[3] = {1.0, 2.0, 0.5};
+    double out[1] = {0.0};
+    if (ochreml_predict_f64(m, x, 1, 3, out, 1) == OCHREML_OK) {
+        printf("Prediction: %f\n", out[0]);
+    }
+    ochreml_free_model(m);
+    return 0;
+}
+```
+
+## 2. TinyML Zero-Heap Codegen (ESP32 / STM32 / Arduino)
+
+Export `LinearRegression`, `Ridge`, `RidgeClassifier`, `LogisticRegression`, `DecisionTree*`, `RandomForest*`, `MLP*`, and `nn.Sequential` models into a single standalone C99 header (`model.h`) or `#![no_std]` Rust file (`model.rs`) with zero heap allocation (`malloc`/`Vec`-free, zero `libm` dependency):
+
+```python
+import ochreml
+
+ochreml.export_edge_c("model.dit", out_path="model.h", prefix="sensor")
+ochreml.export_edge_rust("model.dit", out_path="model.rs")
+```
+
+## 3. Pure-Rust ONNX Export (Opset 15+ & `ai.onnx.ml` Opset 3)
+
+Export fitted Classical ML and `nn.Sequential` models to standard `.onnx` protobuf files without installing `onnx` or `protobuf` Python packages:
+
+```python
+import ochreml
+
+report = ochreml.export_onnx("model.dit", "model.onnx", opset=15)
+print(report)
+```
+
+## 4. Edge GPU LLM Inference via `wgpu`
+
+`CausalLM` supports quantized `Q4_0`, `Q4_K`, and `NF4` matrix-vector decoding on AMD, Intel, and Apple Silicon GPUs via pure-Rust `wgpu` WGSL compute shaders with a bounded LRU + `Drop`-evicted GPU buffer cache (configurable via `OCHREML_WGPU_CACHE_MB`, default `512` MiB), falling back cleanly to AVX2/NEON Rayon CPU whenever no hardware GPU adapter is available. `(o´∀｀o)`

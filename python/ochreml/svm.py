@@ -17,7 +17,17 @@ from ._ochreml import (
     LinearSVR as _RustLinearSVR,
 )
 from ._preproc_utils import bytes_to_f64_2d, validate_dit_path
-from ._utils import process_features, process_sample_weight, process_target
+from ._utils import (
+    attach_feature_names,
+    extract_sparse_csr,
+    is_sparse_matrix,
+    process_features,
+    process_sample_weight,
+    process_target,
+    read_dit_stripped,
+    record_feature_names,
+    save_dit_with_metadata,
+)
 
 
 def _resolve_device(device: Optional[str]) -> str:
@@ -28,8 +38,8 @@ def _resolve_device(device: Optional[str]) -> str:
     return get_default_device()
 
 
-def _to_f64_2d(X: Any) -> Any:
-    is_buf, X_data = process_features(X)
+def _to_f64_2d(X: Any, estimator: Any = None, reset: bool = False) -> Any:
+    is_buf, X_data = process_features(X, estimator=estimator, reset=reset)
     if not is_buf:
         X_data = np.asarray(X_data, dtype=np.float64)
     return X_data
@@ -211,7 +221,15 @@ class LinearSVC:
         self : LinearSVC
             An instance of the estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            sw_data = _to_sample_weight_1d(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            return self
+
+        X_data = _to_f64_2d(X, estimator=self, reset=True)
         y_data = _to_f64_1d(y)
         sw_data = _to_sample_weight_1d(sample_weight)
 
@@ -255,7 +273,17 @@ class LinearSVC:
         scores : numpy.ndarray of shape (n_samples,) or (n_samples, n_classes)
             Confidence scores per (n_samples, n_classes) combination.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            rows, cols, raw = self._model.decision_function_sparse(
+                data, indices, indptr, n_rows, n_cols
+            )
+            arr = bytes_to_f64_2d(rows, cols, raw)
+            if cols == 1:
+                return arr.ravel()
+            return arr
+
+        X_data = _to_f64_2d(X, estimator=self, reset=False)
         rows, cols, raw = self._model.decision_function_buffer(X_data)
         arr = bytes_to_f64_2d(rows, cols, raw)
         if cols == 1:
@@ -276,7 +304,12 @@ class LinearSVC:
         y_pred : numpy.ndarray of shape (n_samples,)
             Vector containing the class labels for each sample.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            raw = self._model.predict_sparse(data, indices, indptr, n_rows, n_cols)
+            return np.frombuffer(raw, dtype=np.float64).copy()
+
+        X_data = _to_f64_2d(X, estimator=self, reset=False)
         raw = self._model.predict_buffer(X_data)
         return np.frombuffer(raw, dtype=np.float64).copy()
 
@@ -296,20 +329,26 @@ class LinearSVC:
         score : float
             Mean accuracy of ``self.predict(X)`` w.r.t. ``y``.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            preds = self.predict(X)
+            y_data = _to_f64_1d(y)
+            return float(np.mean(np.abs(preds - y_data) < 1e-9))
+
+        X_data = _to_f64_2d(X, estimator=self, reset=False)
         y_data = _to_f64_1d(y)
         return float(self._model.score_buffer(X_data, y_data))
 
     def save(self, path: str) -> None:
         """Save fitted LinearSVC model to a binary '.dit' file (＾▽＾)."""
-        self._model.save(validate_dit_path(path))
+        save_dit_with_metadata(validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> "LinearSVC":
         """Load LinearSVC model from a binary '.dit' file (*≧ω≦*)."""
         target_dev = _resolve_device(device)
-        rust_obj = cls._rust_cls.load(validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_obj, target_dev)
+        raw, feature_names = read_dit_stripped(validate_dit_path(path))
+        rust_obj = cls._rust_cls.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_obj, target_dev), feature_names)
 
     def to(self, device: str) -> "LinearSVC":
         """Move estimator execution target to a new hardware device (o´∀｀o)."""
@@ -492,7 +531,15 @@ class LinearSVR:
         self : LinearSVR
             An instance of the estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            sw_data = _to_sample_weight_1d(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            return self
+
+        X_data = _to_f64_2d(X, estimator=self, reset=True)
         y_data = _to_f64_1d(y)
         sw_data = _to_sample_weight_1d(sample_weight)
 

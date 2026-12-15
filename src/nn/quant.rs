@@ -9,6 +9,14 @@ use crate::nn::dtype::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 use crate::nn::gemm_f32::sgemm_serial;
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_WGPU_QUANT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_wgpu_quant_id() -> u64 {
+    NEXT_WGPU_QUANT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 thread_local! {
     static QUANT_PREFILL_TILE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
@@ -203,15 +211,52 @@ pub fn resolve_tensor_quant(requested: QuantType, cols: usize) -> QuantType {
 }
 
 /// Row-major quantized weight matrix `[rows, cols]` with GGML block layout (＾▽＾).
-#[derive(Clone, Debug, PartialEq)]
+/// Uses a manual `Clone` allocating a fresh `wgpu_id` and `Drop` eviction so cloned instances
+/// never evict the original instance's cached `wgpu` GPU buffer.
+#[derive(Debug)]
 pub struct QuantizedMatrix {
     pub rows: usize,
     pub cols: usize,
     pub qtype: QuantType,
     pub data: Vec<u8>,
+    wgpu_id: u64,
+}
+
+impl Clone for QuantizedMatrix {
+    fn clone(&self) -> Self {
+        Self {
+            rows: self.rows,
+            cols: self.cols,
+            qtype: self.qtype,
+            data: self.data.clone(),
+            wgpu_id: next_wgpu_quant_id(),
+        }
+    }
+}
+
+impl PartialEq for QuantizedMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+            && self.cols == other.cols
+            && self.qtype == other.qtype
+            && self.data == other.data
+    }
+}
+
+impl Drop for QuantizedMatrix {
+    fn drop(&mut self) {
+        #[cfg(feature = "wgpu-backend")]
+        crate::backends::wgpu_gpu::evict_wgpu_quant_buffer(self.wgpu_id);
+    }
 }
 
 impl QuantizedMatrix {
+    /// Returns the monotonic cache ID used by the `wgpu` quantized buffer cache.
+    #[inline]
+    pub fn wgpu_cache_id(&self) -> u64 {
+        self.wgpu_id
+    }
+
     /// Wraps pre-packed quantized bytes after validating alignment and exact byte length.
     pub fn from_raw(
         rows: usize,
@@ -234,6 +279,7 @@ impl QuantizedMatrix {
             cols,
             qtype,
             data,
+            wgpu_id: next_wgpu_quant_id(),
         })
     }
 
@@ -280,6 +326,7 @@ impl QuantizedMatrix {
             cols,
             qtype,
             data: packed,
+            wgpu_id: next_wgpu_quant_id(),
         })
     }
 
@@ -394,6 +441,20 @@ impl QuantizedMatrix {
             ) {
                 return res;
             }
+        }
+        #[cfg(feature = "wgpu-backend")]
+        if matches!(device, DeviceType::Wgpu)
+            && let Some(res) = crate::backends::wgpu_gpu::wgpu_quant_matvec_f32(
+                self.wgpu_id,
+                &self.data,
+                self.rows,
+                self.cols,
+                self.qtype,
+                x,
+                out,
+            )
+        {
+            return res;
         }
         let _ = device;
 
@@ -3406,11 +3467,16 @@ mod tests {
             let mut out_simd = vec![0.0f32; rows];
             qm.matvec_f32(&x, &mut out_simd, &DeviceType::Cpu).unwrap();
 
-            // Also test fallback device paths (Wgpu/Gpu) route cleanly to CPU SIMD+Rayon
-            let mut out_gpu_fallback = vec![0.0f32; rows];
-            qm.matvec_f32(&x, &mut out_gpu_fallback, &DeviceType::Wgpu)
-                .unwrap();
-            assert_eq!(out_simd, out_gpu_fallback);
+            // Also test Wgpu device path (real WGSL GPU kernel for Q4_0/Q4_K/NF4, CPU fallback otherwise)
+            let mut out_wgpu = vec![0.0f32; rows];
+            qm.matvec_f32(&x, &mut out_wgpu, &DeviceType::Wgpu).unwrap();
+            for (r, (&cpu_v, &gpu_v)) in out_simd.iter().zip(out_wgpu.iter()).enumerate() {
+                let tol = 1e-3 * cpu_v.abs().max(1.0);
+                assert!(
+                    (cpu_v - gpu_v).abs() < tol,
+                    "Wgpu vs CPU SIMD mismatch for {qtype} row {r}: cpu={cpu_v}, wgpu={gpu_v}"
+                );
+            }
 
             for (r, w_row) in qm.data.chunks_exact(row_bytes).enumerate() {
                 let ref_scalar = dot_row_scalar(w_row, &x, qtype);
@@ -3549,6 +3615,41 @@ mod tests {
                 assert!(
                     (got - ref_dot).abs() < 1e-4,
                     "large matmul_nt_f32 mismatch at (t={t}, r={r}): got={got}, ref={ref_dot}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_quantized_matrix_clone_fresh_wgpu_id_and_wgpu_parity() {
+        let rows = 128;
+        let cols = 256;
+        let weights = deterministic_data(rows * cols, 0.8);
+        let x = deterministic_x(cols, 0.6);
+
+        for qtype in [QuantType::Q4_0, QuantType::NF4, QuantType::Q4_K] {
+            let orig = QuantizedMatrix::quantize_from_f32(&weights, rows, cols, qtype).unwrap();
+            let cloned = orig.clone();
+            assert_eq!(orig, cloned);
+            assert_ne!(
+                orig.wgpu_cache_id(),
+                cloned.wgpu_cache_id(),
+                "Clone must allocate a distinct wgpu_id so dropping clone never evicts original"
+            );
+
+            let mut out_cpu = vec![0.0f32; rows];
+            let mut out_wgpu = vec![0.0f32; rows];
+            orig.matvec_f32(&x, &mut out_cpu, &DeviceType::Cpu).unwrap();
+            drop(cloned);
+            orig.matvec_f32(&x, &mut out_wgpu, &DeviceType::Wgpu)
+                .unwrap();
+
+            for r in 0..rows {
+                assert!(
+                    (out_cpu[r] - out_wgpu[r]).abs() < 1e-3,
+                    "wgpu/cpu mismatch for {qtype} row {r}: cpu={} vs wgpu={}",
+                    out_cpu[r],
+                    out_wgpu[r]
                 );
             }
         }

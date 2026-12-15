@@ -15,6 +15,9 @@ use crate::matrix::Matrix;
 use crate::preprocessing::py_helpers::{
     buffer_to_f64_1d, buffer_to_pooled_matrix, f64_slice_to_pybytes, matrix_to_pybytes,
 };
+use crate::sparse::CsrMatrix;
+#[cfg(feature = "python")]
+use crate::sparse::py_buffers_to_csr;
 #[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
 #[cfg(feature = "python")]
@@ -1271,6 +1274,156 @@ impl MultinomialNB {
         accuracy_score(&preds, y)
     }
 
+    /// Fit MultinomialNB directly on a sparse CSR matrix without densification (*≧ω≦*).
+    pub fn fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        self.classes_ = None;
+        self.class_count_ = None;
+        self.class_log_prior_ = None;
+        self.feature_count_ = None;
+        self.feature_log_prob_ = None;
+        self.n_features_in_ = None;
+        self.partial_fit_sparse(x, y, None, sample_weight)
+    }
+
+    /// Incrementally fit MultinomialNB directly on a sparse CSR matrix (＾▽＾).
+    pub fn partial_fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        classes: Option<&[f64]>,
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if x.data.iter().any(|&v| v < 0.0) {
+            return Err(OchreError::InvalidParameter(
+                "Negative values in data passed to Naive Bayes (must be non-negative) ( >_< )"
+                    .to_string(),
+            ));
+        }
+        validate_y_finite(y, x.rows)?;
+        validate_sample_weight(sample_weight, x.rows)?;
+
+        let n_features = x.cols;
+        if self.classes_.is_none() {
+            let sorted_classes = match classes {
+                Some(c) => validate_and_sort_classes(c)?,
+                None => extract_sorted_classes(y),
+            };
+            let n_classes = sorted_classes.len();
+            if let Some(ref p) = self.class_prior {
+                validate_priors(p, n_classes)?;
+            }
+            self.classes_ = Some(sorted_classes);
+            self.class_count_ = Some(vec![0.0; n_classes]);
+            self.feature_count_ = Some(Matrix::zeros(n_classes, n_features));
+            self.feature_log_prob_ = Some(Matrix::zeros(n_classes, n_features));
+            self.n_features_in_ = Some(n_features);
+        } else if let Some(expected_p) = self.n_features_in_
+            && n_features != expected_p
+        {
+            return Err(OchreError::FeatureCountMismatch {
+                features: n_features,
+                expected: expected_p,
+            });
+        }
+
+        let classes_ref = self.classes_.as_ref().ok_or(OchreError::NotFitted)?;
+        let n_classes = classes_ref.len();
+        let y_idx = map_labels_to_indices(y, classes_ref)?;
+
+        let class_count = self.class_count_.as_mut().ok_or(OchreError::NotFitted)?;
+        let feature_count = self.feature_count_.as_mut().ok_or(OchreError::NotFitted)?;
+        let feature_log_prob = self
+            .feature_log_prob_
+            .as_mut()
+            .ok_or(OchreError::NotFitted)?;
+
+        for (i, &cls) in y_idx.iter().enumerate() {
+            let w = sample_weight.map_or(1.0, |sw| sw[i]);
+            class_count[cls] += w;
+            let (cols, vals) = x.row_slice(i);
+            let fc_row = &mut feature_count.data[(cls * n_features)..((cls + 1) * n_features)];
+            for (&j, &v) in cols.iter().zip(vals.iter()) {
+                fc_row[j] += w * v;
+            }
+        }
+
+        for c in 0..n_classes {
+            let fc_row = &feature_count.data[(c * n_features)..((c + 1) * n_features)];
+            let flp_row = &mut feature_log_prob.data[(c * n_features)..((c + 1) * n_features)];
+            let smoothed_cc: f64 = fc_row.iter().map(|&v| v + self.alpha).sum();
+            for j in 0..n_features {
+                let num = fc_row[j] + self.alpha;
+                flp_row[j] = if num > 0.0 && smoothed_cc > 0.0 {
+                    num.ln() - smoothed_cc.ln()
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+        }
+
+        self.class_log_prior_ = Some(compute_class_log_prior(
+            class_count,
+            self.fit_prior,
+            self.class_prior.as_deref(),
+        )?);
+        Ok(())
+    }
+
+    pub fn predict_joint_log_likelihood_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let flp = self
+            .feature_log_prob_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        let clp = self
+            .class_log_prior_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        let expected_p = self.n_features_in_.ok_or(OchreError::NotFitted)?;
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if x.cols != expected_p {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: expected_p,
+            });
+        }
+        let flp_t = flp.transpose();
+        let mut jll = x.spmm_dense(&flp_t)?;
+        let k = clp.len();
+        for r in 0..jll.rows {
+            let row = &mut jll.data[(r * k)..((r + 1) * k)];
+            for c in 0..k {
+                row[c] += clp[c];
+            }
+        }
+        Ok(jll)
+    }
+
+    pub fn predict_log_proba_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        log_proba_from_jll(&jll)
+    }
+
+    pub fn predict_proba_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        proba_from_jll(&jll)
+    }
+
+    pub fn predict_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        let classes = self.classes_.as_ref().ok_or(OchreError::NotFitted)?;
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        Ok(predict_from_jll(&jll, classes))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = write_header(TAG_MULTINOMIAL_NB);
         write_f64(&mut buf, self.alpha);
@@ -1418,6 +1571,100 @@ crate::pymethods_with_dit!(PyMultinomialNB, MultinomialNB, {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let x_mat = buffer_to_pooled_matrix(py, &x)?;
         let preds = self.inner.predict(&x_mat)?;
+        f64_slice_to_pybytes(py, &preds)
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: PyBuffer<f64>,
+        sample_weight: Option<PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let y_vec = buffer_to_f64_1d(py, &y)?;
+        let sw_vec = sample_weight
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        self.inner.fit_sparse(&csr, &y_vec, sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, classes = None, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn partial_fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: PyBuffer<f64>,
+        classes: Option<PyBuffer<f64>>,
+        sample_weight: Option<PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let y_vec = buffer_to_f64_1d(py, &y)?;
+        let cls_vec = classes
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        let sw_vec = sample_weight
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        self.inner
+            .partial_fit_sparse(&csr, &y_vec, cls_vec.as_deref(), sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    pub fn predict_log_proba_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.predict_log_proba_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn predict_proba_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.predict_proba_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn predict_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let preds = self.inner.predict_sparse(&csr)?;
         f64_slice_to_pybytes(py, &preds)
     }
 
@@ -1769,6 +2016,229 @@ impl BernoulliNB {
         accuracy_score(&preds, y)
     }
 
+    /// Fit BernoulliNB directly on a sparse CSR matrix without densification (*≧ω≦*).
+    pub fn fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        self.classes_ = None;
+        self.class_count_ = None;
+        self.class_log_prior_ = None;
+        self.feature_count_ = None;
+        self.feature_log_prob_ = None;
+        self.n_features_in_ = None;
+        self.partial_fit_sparse(x, y, None, sample_weight)
+    }
+
+    /// Incrementally fit BernoulliNB directly on a sparse CSR matrix (＾▽＾).
+    pub fn partial_fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        classes: Option<&[f64]>,
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        validate_y_finite(y, x.rows)?;
+        validate_sample_weight(sample_weight, x.rows)?;
+
+        let n_features = x.cols;
+        if self.classes_.is_none() {
+            let sorted_classes = match classes {
+                Some(c) => validate_and_sort_classes(c)?,
+                None => extract_sorted_classes(y),
+            };
+            let n_classes = sorted_classes.len();
+            if let Some(ref p) = self.class_prior {
+                validate_priors(p, n_classes)?;
+            }
+            self.classes_ = Some(sorted_classes);
+            self.class_count_ = Some(vec![0.0; n_classes]);
+            self.feature_count_ = Some(Matrix::zeros(n_classes, n_features));
+            self.feature_log_prob_ = Some(Matrix::zeros(n_classes, n_features));
+            self.n_features_in_ = Some(n_features);
+        } else if let Some(expected_p) = self.n_features_in_
+            && n_features != expected_p
+        {
+            return Err(OchreError::FeatureCountMismatch {
+                features: n_features,
+                expected: expected_p,
+            });
+        }
+
+        let classes_ref = self.classes_.as_ref().ok_or(OchreError::NotFitted)?;
+        let n_classes = classes_ref.len();
+        let y_idx = map_labels_to_indices(y, classes_ref)?;
+
+        let class_count = self.class_count_.as_mut().ok_or(OchreError::NotFitted)?;
+        let feature_count = self.feature_count_.as_mut().ok_or(OchreError::NotFitted)?;
+        let feature_log_prob = self
+            .feature_log_prob_
+            .as_mut()
+            .ok_or(OchreError::NotFitted)?;
+
+        for (i, &cls) in y_idx.iter().enumerate() {
+            let w = sample_weight.map_or(1.0, |sw| sw[i]);
+            class_count[cls] += w;
+            let (cols, vals) = x.row_slice(i);
+            let fc_row = &mut feature_count.data[(cls * n_features)..((cls + 1) * n_features)];
+            match self.binarize {
+                Some(thresh) if thresh < 0.0 => {
+                    for slot in fc_row.iter_mut() {
+                        *slot += w;
+                    }
+                    for (&j, &v) in cols.iter().zip(vals.iter()) {
+                        if v <= thresh {
+                            fc_row[j] -= w;
+                        }
+                    }
+                }
+                Some(thresh) => {
+                    for (&j, &v) in cols.iter().zip(vals.iter()) {
+                        if v > thresh {
+                            fc_row[j] += w;
+                        }
+                    }
+                }
+                None => {
+                    for (&j, &v) in cols.iter().zip(vals.iter()) {
+                        fc_row[j] += w * v;
+                    }
+                }
+            }
+        }
+
+        for c in 0..n_classes {
+            let fc_row = &feature_count.data[(c * n_features)..((c + 1) * n_features)];
+            let flp_row = &mut feature_log_prob.data[(c * n_features)..((c + 1) * n_features)];
+            let smoothed_cc = class_count[c] + 2.0 * self.alpha;
+            for j in 0..n_features {
+                let num = fc_row[j] + self.alpha;
+                flp_row[j] = if num > 0.0 && smoothed_cc > 0.0 {
+                    num.ln() - smoothed_cc.ln()
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+        }
+
+        self.class_log_prior_ = Some(compute_class_log_prior(
+            class_count,
+            self.fit_prior,
+            self.class_prior.as_deref(),
+        )?);
+        Ok(())
+    }
+
+    pub fn predict_joint_log_likelihood_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let flp = self
+            .feature_log_prob_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        let clp = self
+            .class_log_prior_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        let expected_p = self.n_features_in_.ok_or(OchreError::NotFitted)?;
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if x.cols != expected_p {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: expected_p,
+            });
+        }
+        let n_classes = flp.rows;
+        let mut neg_prob = Matrix::zeros(n_classes, expected_p);
+        let mut delta = Matrix::zeros(n_classes, expected_p);
+        let mut base = vec![0.0f64; n_classes];
+        let mut all_ones_base = vec![0.0f64; n_classes];
+        for c in 0..n_classes {
+            let mut sum_neg = 0.0;
+            let mut sum_pos = 0.0;
+            for j in 0..expected_p {
+                let lp = flp[(c, j)];
+                let np = (1.0 - lp.exp()).max(1e-300).ln();
+                neg_prob[(c, j)] = np;
+                delta[(c, j)] = lp - np;
+                sum_neg += np;
+                sum_pos += lp;
+            }
+            base[c] = clp[c] + sum_neg;
+            all_ones_base[c] = clp[c] + sum_pos;
+        }
+
+        if let Some(thresh) = self.binarize
+            && thresh < 0.0
+        {
+            let mut jll = Matrix::zeros(x.rows, n_classes);
+            for r in 0..x.rows {
+                let row = &mut jll.data[(r * n_classes)..((r + 1) * n_classes)];
+                row.copy_from_slice(&all_ones_base);
+                let (cols, vals) = x.row_slice(r);
+                for (&j, &v) in cols.iter().zip(vals.iter()) {
+                    if v <= thresh {
+                        for c in 0..n_classes {
+                            row[c] -= delta[(c, j)];
+                        }
+                    }
+                }
+            }
+            return Ok(jll);
+        }
+
+        let x_bin = match self.binarize {
+            Some(thresh) => {
+                let mut data = Vec::with_capacity(x.nnz());
+                let mut indices = Vec::with_capacity(x.nnz());
+                let mut indptr = Vec::with_capacity(x.rows + 1);
+                indptr.push(0);
+                for r in 0..x.rows {
+                    let (cols, vals) = x.row_slice(r);
+                    for (&j, &v) in cols.iter().zip(vals.iter()) {
+                        if v > thresh {
+                            data.push(1.0);
+                            indices.push(j);
+                        }
+                    }
+                    indptr.push(data.len());
+                }
+                CsrMatrix::new(x.rows, x.cols, data, indices, indptr)?
+            }
+            None => x.clone(),
+        };
+        let delta_t = delta.transpose();
+        let mut jll = x_bin.spmm_dense(&delta_t)?;
+        for r in 0..jll.rows {
+            let row = &mut jll.data[(r * n_classes)..((r + 1) * n_classes)];
+            for c in 0..n_classes {
+                row[c] += base[c];
+            }
+        }
+        Ok(jll)
+    }
+
+    pub fn predict_log_proba_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        log_proba_from_jll(&jll)
+    }
+
+    pub fn predict_proba_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        proba_from_jll(&jll)
+    }
+
+    pub fn predict_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        let classes = self.classes_.as_ref().ok_or(OchreError::NotFitted)?;
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        Ok(predict_from_jll(&jll, classes))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = write_header(TAG_BERNOULLI_NB);
         write_f64(&mut buf, self.alpha);
@@ -1938,6 +2408,100 @@ crate::pymethods_with_dit!(PyBernoulliNB, BernoulliNB, {
         let x_mat = buffer_to_pooled_matrix(py, &x)?;
         let y_vec = buffer_to_f64_1d(py, &y)?;
         Ok(self.inner.score(&x_mat, &y_vec)?)
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: PyBuffer<f64>,
+        sample_weight: Option<PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let y_vec = buffer_to_f64_1d(py, &y)?;
+        let sw_vec = sample_weight
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        self.inner.fit_sparse(&csr, &y_vec, sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, classes = None, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn partial_fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: PyBuffer<f64>,
+        classes: Option<PyBuffer<f64>>,
+        sample_weight: Option<PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let y_vec = buffer_to_f64_1d(py, &y)?;
+        let cls_vec = classes
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        let sw_vec = sample_weight
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        self.inner
+            .partial_fit_sparse(&csr, &y_vec, cls_vec.as_deref(), sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    pub fn predict_log_proba_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.predict_log_proba_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn predict_proba_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.predict_proba_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn predict_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let preds = self.inner.predict_sparse(&csr)?;
+        f64_slice_to_pybytes(py, &preds)
     }
 
     #[getter]
@@ -2252,6 +2816,177 @@ impl ComplementNB {
         accuracy_score(&preds, y)
     }
 
+    /// Fit ComplementNB directly on a sparse CSR matrix without densification (*≧ω≦*).
+    pub fn fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        self.classes_ = None;
+        self.class_count_ = None;
+        self.class_log_prior_ = None;
+        self.feature_count_ = None;
+        self.feature_all_ = None;
+        self.feature_log_prob_ = None;
+        self.n_features_in_ = None;
+        self.partial_fit_sparse(x, y, None, sample_weight)
+    }
+
+    /// Incrementally fit ComplementNB directly on a sparse CSR matrix (＾▽＾).
+    pub fn partial_fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        classes: Option<&[f64]>,
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if x.data.iter().any(|&v| v < 0.0) {
+            return Err(OchreError::InvalidParameter(
+                "Negative values in data passed to Naive Bayes (must be non-negative) ( >_< )"
+                    .to_string(),
+            ));
+        }
+        validate_y_finite(y, x.rows)?;
+        validate_sample_weight(sample_weight, x.rows)?;
+
+        let n_features = x.cols;
+        if self.classes_.is_none() {
+            let sorted_classes = match classes {
+                Some(c) => validate_and_sort_classes(c)?,
+                None => extract_sorted_classes(y),
+            };
+            let n_classes = sorted_classes.len();
+            if let Some(ref p) = self.class_prior {
+                validate_priors(p, n_classes)?;
+            }
+            self.classes_ = Some(sorted_classes);
+            self.class_count_ = Some(vec![0.0; n_classes]);
+            self.feature_count_ = Some(Matrix::zeros(n_classes, n_features));
+            self.feature_all_ = Some(vec![0.0; n_features]);
+            self.feature_log_prob_ = Some(Matrix::zeros(n_classes, n_features));
+            self.n_features_in_ = Some(n_features);
+        } else if let Some(expected_p) = self.n_features_in_
+            && n_features != expected_p
+        {
+            return Err(OchreError::FeatureCountMismatch {
+                features: n_features,
+                expected: expected_p,
+            });
+        }
+
+        let classes_ref = self.classes_.as_ref().ok_or(OchreError::NotFitted)?;
+        let n_classes = classes_ref.len();
+        let y_idx = map_labels_to_indices(y, classes_ref)?;
+
+        let class_count = self.class_count_.as_mut().ok_or(OchreError::NotFitted)?;
+        let feature_count = self.feature_count_.as_mut().ok_or(OchreError::NotFitted)?;
+        let feature_all = self.feature_all_.as_mut().ok_or(OchreError::NotFitted)?;
+        let feature_log_prob = self
+            .feature_log_prob_
+            .as_mut()
+            .ok_or(OchreError::NotFitted)?;
+
+        for (i, &cls) in y_idx.iter().enumerate() {
+            let w = sample_weight.map_or(1.0, |sw| sw[i]);
+            class_count[cls] += w;
+            let (cols, vals) = x.row_slice(i);
+            let fc_row = &mut feature_count.data[(cls * n_features)..((cls + 1) * n_features)];
+            for (&j, &v) in cols.iter().zip(vals.iter()) {
+                let inc = w * v;
+                fc_row[j] += inc;
+                feature_all[j] += inc;
+            }
+        }
+
+        for c in 0..n_classes {
+            let fc_row = &feature_count.data[(c * n_features)..((c + 1) * n_features)];
+            let flp_row = &mut feature_log_prob.data[(c * n_features)..((c + 1) * n_features)];
+
+            let mut comp_total = 0.0;
+            for j in 0..n_features {
+                let comp = (feature_all[j] + self.alpha - fc_row[j]).max(0.0);
+                flp_row[j] = comp;
+                comp_total += comp;
+            }
+            let log_total = if comp_total > 0.0 {
+                comp_total.ln()
+            } else {
+                0.0
+            };
+            for val in flp_row.iter_mut() {
+                *val = if *val > 0.0 {
+                    -(val.ln() - log_total)
+                } else {
+                    0.0
+                };
+            }
+            if self.norm {
+                let norm_sum: f64 = flp_row.iter().map(|v| v.abs()).sum();
+                if norm_sum > 0.0 {
+                    for val in flp_row.iter_mut() {
+                        *val /= norm_sum;
+                    }
+                }
+            }
+        }
+
+        self.class_log_prior_ = Some(compute_class_log_prior(
+            class_count,
+            self.fit_prior,
+            self.class_prior.as_deref(),
+        )?);
+        Ok(())
+    }
+
+    pub fn predict_joint_log_likelihood_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let flp = self
+            .feature_log_prob_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        let clp = self
+            .class_log_prior_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        let expected_p = self.n_features_in_.ok_or(OchreError::NotFitted)?;
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if x.cols != expected_p {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: expected_p,
+            });
+        }
+        let flp_t = flp.transpose();
+        let mut jll = x.spmm_dense(&flp_t)?;
+        if clp.len() == 1 {
+            for r in 0..jll.rows {
+                jll.data[r] += clp[0];
+            }
+        }
+        Ok(jll)
+    }
+
+    pub fn predict_log_proba_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        log_proba_from_jll(&jll)
+    }
+
+    pub fn predict_proba_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        proba_from_jll(&jll)
+    }
+
+    pub fn predict_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        let classes = self.classes_.as_ref().ok_or(OchreError::NotFitted)?;
+        let jll = self.predict_joint_log_likelihood_sparse(x)?;
+        Ok(predict_from_jll(&jll, classes))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = write_header(TAG_COMPLEMENT_NB);
         write_f64(&mut buf, self.alpha);
@@ -2412,6 +3147,100 @@ crate::pymethods_with_dit!(PyComplementNB, ComplementNB, {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let x_mat = buffer_to_pooled_matrix(py, &x)?;
         let preds = self.inner.predict(&x_mat)?;
+        f64_slice_to_pybytes(py, &preds)
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: PyBuffer<f64>,
+        sample_weight: Option<PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let y_vec = buffer_to_f64_1d(py, &y)?;
+        let sw_vec = sample_weight
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        self.inner.fit_sparse(&csr, &y_vec, sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, classes = None, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn partial_fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: PyBuffer<f64>,
+        classes: Option<PyBuffer<f64>>,
+        sample_weight: Option<PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let y_vec = buffer_to_f64_1d(py, &y)?;
+        let cls_vec = classes
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        let sw_vec = sample_weight
+            .as_ref()
+            .map(|b| buffer_to_f64_1d(py, b))
+            .transpose()?;
+        self.inner
+            .partial_fit_sparse(&csr, &y_vec, cls_vec.as_deref(), sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    pub fn predict_log_proba_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.predict_log_proba_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn predict_proba_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.predict_proba_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn predict_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let preds = self.inner.predict_sparse(&csr)?;
         f64_slice_to_pybytes(py, &preds)
     }
 

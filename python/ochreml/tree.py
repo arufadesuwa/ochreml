@@ -11,8 +11,11 @@ from ._ochreml import (
     DecisionTreeRegressor as _RustDecisionTreeRegressor,
 )
 from ._utils import (
+    attach_feature_names,
     process_features,
     process_target,
+    read_dit_stripped,
+    save_dit_with_metadata,
     to_feature_matrix,
     to_target_vector,
 )
@@ -74,7 +77,7 @@ class DecisionTreeClassifier:
 
     def fit(self, X: Any, y: Any) -> "DecisionTreeClassifier":
         """Build a decision tree classifier from the training set (X, y) (o´∀｀o)."""
-        is_buf_x, X_data = process_features(X)
+        is_buf_x, X_data = process_features(X, estimator=self, reset=True)
         is_buf_y, y_data = process_target(y)
         if is_buf_x and is_buf_y:
             self._model.fit_buffer(X_data, y_data)
@@ -86,7 +89,7 @@ class DecisionTreeClassifier:
 
     def predict(self, X: Any) -> Any:
         """Predict class value for X (＾▽＾)."""
-        is_buf_x, X_data = process_features(X)
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         if is_buf_x:
             preds = self._model.predict_buffer(X_data)
         else:
@@ -100,7 +103,7 @@ class DecisionTreeClassifier:
 
     def score(self, X: Any, y: Any) -> float:
         """Return the mean accuracy on the given test data and labels (*^▽^*)."""
-        is_buf_x, X_data = process_features(X)
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         is_buf_y, y_data = process_target(y)
         if is_buf_x and is_buf_y:
             return self._model.score_buffer(X_data, y_data)
@@ -109,13 +112,14 @@ class DecisionTreeClassifier:
         return self._model.score(X_mat, y_vec)
 
     def save(self, path: str) -> None:
-        self._model.save(_validate_dit_path(path))
+        save_dit_with_metadata(_validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> "DecisionTreeClassifier":
         target_dev = device or _get_default_device()
-        rust_model = _RustDecisionTreeClassifier.load(_validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_model, target_dev)
+        raw, feature_names = read_dit_stripped(_validate_dit_path(path))
+        rust_model = _RustDecisionTreeClassifier.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_model, target_dev), feature_names)
 
     def to(self, device: str) -> "DecisionTreeClassifier":
         self._model.set_device(device)
@@ -197,7 +201,7 @@ class DecisionTreeRegressor:
 
     def fit(self, X: Any, y: Any) -> "DecisionTreeRegressor":
         """Build a decision tree regressor from the training set (X, y) (*≧ω≦*)."""
-        is_buf_x, X_data = process_features(X)
+        is_buf_x, X_data = process_features(X, estimator=self, reset=True)
         is_buf_y, y_data = process_target(y)
         if is_buf_x and is_buf_y:
             self._model.fit_buffer(X_data, y_data)
@@ -209,7 +213,7 @@ class DecisionTreeRegressor:
 
     def predict(self, X: Any) -> Any:
         """Predict continuous target values for X (＾▽＾)."""
-        is_buf_x, X_data = process_features(X)
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         if is_buf_x:
             preds = self._model.predict_buffer(X_data)
         else:
@@ -223,7 +227,7 @@ class DecisionTreeRegressor:
 
     def score(self, X: Any, y: Any) -> float:
         """Return the coefficient of determination R^2 of the prediction (*^▽^*)."""
-        is_buf_x, X_data = process_features(X)
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         is_buf_y, y_data = process_target(y)
         if is_buf_x and is_buf_y:
             return self._model.score_buffer(X_data, y_data)
@@ -232,13 +236,14 @@ class DecisionTreeRegressor:
         return self._model.score(X_mat, y_vec)
 
     def save(self, path: str) -> None:
-        self._model.save(_validate_dit_path(path))
+        save_dit_with_metadata(_validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> "DecisionTreeRegressor":
         target_dev = device or _get_default_device()
-        rust_model = _RustDecisionTreeRegressor.load(_validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_model, target_dev)
+        raw, feature_names = read_dit_stripped(_validate_dit_path(path))
+        rust_model = _RustDecisionTreeRegressor.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_model, target_dev), feature_names)
 
     def to(self, device: str) -> "DecisionTreeRegressor":
         self._model.set_device(device)

@@ -1,0 +1,44 @@
+---
+title: explain, diff, catalog & export
+description: Inspect feature importances, diff two .dit models, browse the full ML/NN/RL catalog, and export .dit models to ONNX, C99, or #![no_std] Rust.
+---
+
+Milestone 9 completes the `ochreml` CLI v2 developer experience with four new zero-dependency subcommands. `(＾▽＾)`
+
+## `ochreml explain`
+
+Extract ranked feature importances (Tree / Forest / Boosting / HGB) or coefficients (Linear / Ridge / Lasso / Logistic / LinearSVC) from any `.dit` model. When the model was trained on a DataFrame or CSV via `ochreml train`, original column names are loaded automatically from the `OMFN` metadata trailer.
+
+```bash
+ochreml explain model.dit --top-k 10
+ochreml explain model.dit --json
+```
+
+## `ochreml diff`
+
+Compare two `.dit` model files across model type, `DIT\x01` tag, file size delta, hyperparameter/metadata changes, and optional side-by-side dataset evaluation:
+
+```bash
+ochreml diff baseline.dit candidate.dit
+ochreml diff baseline.dit candidate.dit --data val.csv --target label --json
+```
+
+## `ochreml catalog`
+
+Browse all Classical ML estimators, `ochreml.nn` layers/optimizers/LLMs, and `ochreml.rl` environments and agents from the terminal:
+
+```bash
+ochreml catalog --category classical --search ridge
+ochreml catalog --category nn
+ochreml catalog --category rl --json
+```
+
+## `ochreml export`
+
+Export a `.dit` model to standard ONNX (`.onnx`), a zero-heap C99 header (`c-header`), or bare-metal `#![no_std]` Rust (`rust-nostd`):
+
+```bash
+ochreml export model.dit --format onnx --out model.onnx --opset 15
+ochreml export model.dit --format c-header --out model.h --prefix edge
+ochreml export model.dit --format rust-nostd --out model.rs
+```

@@ -9,6 +9,7 @@
     "predict",
     "eval",
     "compare",
+    "explain-diff-export",
     "bench"
   ]
 }

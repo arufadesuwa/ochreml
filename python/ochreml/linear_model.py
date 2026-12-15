@@ -14,10 +14,16 @@ from ._ochreml import (
     SGDRegressor as _RustSGDRegressor,
 )
 from ._utils import (
+    attach_feature_names,
+    extract_sparse_csr,
+    is_sparse_matrix,
     process_features,
     process_sample_weight,
     process_target,
     process_target_multi,
+    read_dit_stripped,
+    record_feature_names,
+    save_dit_with_metadata,
     to_feature_matrix,
     to_target_vector,
 )
@@ -249,7 +255,16 @@ class LogisticRegression(_FastClassifierMixin):
         self, X: Any, y: Any, sample_weight: Optional[Any] = None
     ) -> "LogisticRegression":
         """Fit the logistic regression model according to the given training data (＾▽＾)."""
-        is_buf_x, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            _, y_data = process_target(y)
+            _, sw_data = process_sample_weight(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            self._sync_cache()
+            return self
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=True)
         is_buf_y, y_data = process_target(y)
         is_buf_sw, sw_data = process_sample_weight(sample_weight)
 
@@ -267,7 +282,15 @@ class LogisticRegression(_FastClassifierMixin):
 
     def decision_function(self, X: Any) -> Any:
         """Predict confidence scores for samples (*≧ω≦*)."""
-        is_buf, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            if self._model.is_multiclass_:
+                res = self._model.decision_function_multi_sparse(data, indices, indptr, n_rows, n_cols)
+            else:
+                res = self._model.decision_function_sparse(data, indices, indptr, n_rows, n_cols)
+            return _to_ndarray_or_raw(res)
+
+        is_buf, X_data = process_features(X, estimator=self, reset=False)
         if is_buf and getattr(self, "_coef_arr", None) is not None:
             return self._fast_scores(X_data)
         if self._model.is_multiclass_:
@@ -286,7 +309,12 @@ class LogisticRegression(_FastClassifierMixin):
 
     def predict_proba(self, X: Any) -> Any:
         """Probability estimates for samples (o´∀｀o)."""
-        is_buf, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            res = self._model.predict_proba_sparse(data, indices, indptr, n_rows, n_cols)
+            return _to_ndarray_or_raw(res)
+
+        is_buf, X_data = process_features(X, estimator=self, reset=False)
         if is_buf and getattr(self, "_coef_arr", None) is not None:
             import numpy as np
 
@@ -320,7 +348,12 @@ class LogisticRegression(_FastClassifierMixin):
 
     def predict(self, X: Any) -> Any:
         """Predict class labels for samples in X (＾▽＾)."""
-        is_buf, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            res = self._model.predict_sparse(data, indices, indptr, n_rows, n_cols)
+            return _to_ndarray_or_raw(res)
+
+        is_buf, X_data = process_features(X, estimator=self, reset=False)
         if is_buf and getattr(self, "_coef_arr", None) is not None and self._classes_arr is not None:
             return self._fast_predict_labels(X_data)
         res = (
@@ -332,7 +365,19 @@ class LogisticRegression(_FastClassifierMixin):
 
     def score(self, X: Any, y: Any, sample_weight: Optional[Any] = None) -> float:
         """Return the mean accuracy on the given test data and labels (*^▽^*)."""
-        is_buf_x, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            import numpy as np
+
+            preds = np.asarray(self.predict(X), dtype=np.float64)
+            _, y_data = process_target(y)
+            _, sw_data = process_sample_weight(sample_weight)
+            correct = (np.abs(preds - np.asarray(y_data, dtype=np.float64)) < 1e-9).astype(np.float64)
+            if sw_data is not None:
+                sw = np.asarray(sw_data, dtype=np.float64)
+                return float(np.sum(correct * sw) / np.sum(sw))
+            return float(np.mean(correct))
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         is_buf_y, y_data = process_target(y)
         is_buf_sw, sw_data = process_sample_weight(sample_weight)
         if is_buf_x and is_buf_y and is_buf_sw:
@@ -343,13 +388,14 @@ class LogisticRegression(_FastClassifierMixin):
         return self._model.score(X_mat, y_vec, sw_list)
 
     def save(self, path: str) -> None:
-        self._model.save(_validate_dit_path(path))
+        save_dit_with_metadata(_validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> "LogisticRegression":
         target_dev = device or _get_default_device()
-        rust_model = _RustLogisticRegression.load(_validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_model, target_dev)
+        raw, feature_names = read_dit_stripped(_validate_dit_path(path))
+        rust_model = _RustLogisticRegression.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_model, target_dev), feature_names)
 
     def to(self, device: str) -> "LogisticRegression":
         self._model.set_device(device)

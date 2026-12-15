@@ -4,6 +4,9 @@
   "pages": [
     "sklearn-migration",
     "hardware-acceleration",
-    "streaming"
+    "streaming",
+    "sparse-and-dataframes",
+    "rust-crate",
+    "edge-and-onnx"
   ]
 }

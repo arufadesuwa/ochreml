@@ -1,0 +1,20 @@
+[package]
+name = "ochreml-ffi"
+version = "1.0.0-rc.1"
+edition = "2024"
+description = "C FFI Inference Runtime for OchreML .dit models (C/C++/Go/Android/iOS/Edge Linux) (*≧ω≦*)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "ochreml_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+ochreml = { path = "../..", default-features = false }
+
+[features]
+default = []
+cuda = ["ochreml/cuda"]
+wgpu = ["ochreml/wgpu"]
+tpu = ["ochreml/tpu"]

@@ -12,12 +12,19 @@ from ._ochreml import (
     RidgeClassifier as _RustRidgeClassifier,
 )
 from ._utils import (
+    attach_feature_names,
+    extract_sparse_csr,
+    is_sparse_matrix,
     process_features,
     process_sample_weight,
     process_target,
     process_target_multi,
+    read_dit_stripped,
+    record_feature_names,
+    save_dit_with_metadata,
     to_feature_matrix,
     to_target_vector,
+    validate_feature_names,
 )
 
 
@@ -108,9 +115,18 @@ class _BaseLinearEstimator:
 
     def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None) -> Any:
         """
-        Fit linear model with optional sample_weight and multi-output target support (*≧ω≦*)
+        Fit linear model with optional sample_weight, sparse CSR/CSC, and multi-output target support (*≧ω≦*)
         """
-        is_buf_x, X_data = process_features(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            _, y_data = process_target(y)
+            _, sw_data = process_sample_weight(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            self._sync_cache()
+            return self
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=True)
         is_buf_y, y_data, is_2d = process_target_multi(y)
         is_buf_sw, sw_data = process_sample_weight(sample_weight)
 
@@ -133,7 +149,17 @@ class _BaseLinearEstimator:
         """
         Predict using the linear model (＾▽＾)
         """
-        is_buf_x, X_data = process_features(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "predict_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            preds = self._model.predict_sparse(data, indices, indptr, n_rows, n_cols)
+            try:
+                import numpy as np
+
+                return np.asarray(preds, dtype=np.float64)
+            except ImportError:
+                return preds
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         if is_buf_x:
             try:
                 import numpy as np
@@ -235,13 +261,14 @@ class _BaseLinearEstimator:
             return self._model.score(X_mat, y_vec, sw_list)
 
     def save(self, path: str) -> None:
-        self._model.save(_validate_dit_path(path))
+        save_dit_with_metadata(_validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> Any:
         target_dev = device or _get_default_device()
-        rust_model = cls._rust_cls.load(_validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_model, target_dev)
+        raw, feature_names = read_dit_stripped(_validate_dit_path(path))
+        rust_model = cls._rust_cls.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_model, target_dev), feature_names)
 
     def to(self, device: str) -> Any:
         self._model.set_device(device)
@@ -451,8 +478,17 @@ class RidgeClassifier:
         return inst
 
     def fit(self, X: Any, y: Any, sample_weight: Optional[Any] = None) -> "RidgeClassifier":
-        """Fit Ridge classifier model (＾▽＾)."""
-        is_buf_x, X_data = process_features(X)
+        """Fit Ridge classifier model with dense or sparse CSR/CSC input (＾▽＾)."""
+        if is_sparse_matrix(X):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            _, y_data = process_target(y)
+            _, sw_data = process_sample_weight(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            self._sync_cache()
+            return self
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=True)
         is_buf_y, y_data = process_target(y)
         is_buf_sw, sw_data = process_sample_weight(sample_weight)
 
@@ -469,7 +505,20 @@ class RidgeClassifier:
 
     def decision_function(self, X: Any) -> Any:
         """Predict confidence scores for samples (o´∀｀o)."""
-        is_buf_x, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            if self._model.is_multiclass_:
+                scores = self._model.decision_function_multi_sparse(data, indices, indptr, n_rows, n_cols)
+            else:
+                scores = self._model.decision_function_sparse(data, indices, indptr, n_rows, n_cols)
+            try:
+                import numpy as np
+
+                return np.asarray(scores, dtype=np.float64)
+            except ImportError:
+                return scores
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         if is_buf_x:
             try:
                 import numpy as np
@@ -512,7 +561,17 @@ class RidgeClassifier:
 
     def predict(self, X: Any) -> Any:
         """Predict class labels for samples in X (＾▽＾)."""
-        is_buf_x, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            preds = self._model.predict_sparse(data, indices, indptr, n_rows, n_cols)
+            try:
+                import numpy as np
+
+                return np.asarray(preds, dtype=np.float64)
+            except ImportError:
+                return preds
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         if is_buf_x:
             try:
                 import numpy as np
@@ -573,7 +632,20 @@ class RidgeClassifier:
 
     def score(self, X: Any, y: Any, sample_weight: Optional[Any] = None) -> float:
         """Return the mean accuracy on the given test data and labels (*^▽^*)."""
-        is_buf_x, X_data = process_features(X)
+        if is_sparse_matrix(X):
+            preds = self.predict(X)
+            _, y_data = process_target(y)
+            _, sw_data = process_sample_weight(sample_weight)
+            import numpy as np
+
+            y_arr = np.asarray(y_data, dtype=np.float64)
+            correct = (np.abs(np.asarray(preds, dtype=np.float64) - y_arr) < 1e-9).astype(np.float64)
+            if sw_data is not None:
+                sw = np.asarray(sw_data, dtype=np.float64)
+                return float(np.sum(correct * sw) / np.sum(sw))
+            return float(np.mean(correct))
+
+        is_buf_x, X_data = process_features(X, estimator=self, reset=False)
         is_buf_y, y_data = process_target(y)
         is_buf_sw, sw_data = process_sample_weight(sample_weight)
         if is_buf_x and is_buf_y and is_buf_sw:
@@ -584,13 +656,14 @@ class RidgeClassifier:
         return self._model.score(X_mat, y_vec, sw_list)
 
     def save(self, path: str) -> None:
-        self._model.save(_validate_dit_path(path))
+        save_dit_with_metadata(_validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> "RidgeClassifier":
         target_dev = device or _get_default_device()
-        rust_model = _RustRidgeClassifier.load(_validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_model, target_dev)
+        raw, feature_names = read_dit_stripped(_validate_dit_path(path))
+        rust_model = _RustRidgeClassifier.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_model, target_dev), feature_names)
 
     def to(self, device: str) -> "RidgeClassifier":
         self._model.set_device(device)

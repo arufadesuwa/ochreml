@@ -26,7 +26,17 @@ from ._preproc_utils import (
     to_f64_2d_buffer,
     validate_dit_path,
 )
-from ._utils import process_features, process_sample_weight, process_target
+from ._utils import (
+    attach_feature_names,
+    extract_sparse_csr,
+    is_sparse_matrix,
+    process_features,
+    process_sample_weight,
+    process_target,
+    read_dit_stripped,
+    record_feature_names,
+    save_dit_with_metadata,
+)
 
 
 def _resolve_device(device: Optional[str]) -> str:
@@ -37,8 +47,8 @@ def _resolve_device(device: Optional[str]) -> str:
     return get_default_device()
 
 
-def _to_f64_2d(X: Any) -> Any:
-    is_buf, X_data = process_features(X)
+def _to_f64_2d(X: Any, estimator: Any = None, reset: bool = False) -> Any:
+    is_buf, X_data = process_features(X, estimator=estimator, reset=reset)
     if not is_buf:
         X_data = to_f64_2d_buffer(X_data)
     return X_data
@@ -105,7 +115,13 @@ class _BaseNaiveBayes:
         C : numpy.ndarray of shape (n_samples, n_classes)
             Log-probability of the samples for each class in the model.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "predict_log_proba_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            rows, cols, raw = self._model.predict_log_proba_sparse(
+                data, indices, indptr, n_rows, n_cols
+            )
+            return bytes_to_f64_2d(rows, cols, raw)
+        X_data = _to_f64_2d(X, estimator=self, reset=False)
         rows, cols, raw = self._model.predict_log_proba_buffer(X_data)
         return bytes_to_f64_2d(rows, cols, raw)
 
@@ -123,7 +139,13 @@ class _BaseNaiveBayes:
         C : numpy.ndarray of shape (n_samples, n_classes)
             Probability of the samples for each class in the model.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "predict_proba_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            rows, cols, raw = self._model.predict_proba_sparse(
+                data, indices, indptr, n_rows, n_cols
+            )
+            return bytes_to_f64_2d(rows, cols, raw)
+        X_data = _to_f64_2d(X, estimator=self, reset=False)
         rows, cols, raw = self._model.predict_proba_buffer(X_data)
         return bytes_to_f64_2d(rows, cols, raw)
 
@@ -141,7 +163,11 @@ class _BaseNaiveBayes:
         C : numpy.ndarray of shape (n_samples,)
             Predicted target values for X.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "predict_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            raw = self._model.predict_sparse(data, indices, indptr, n_rows, n_cols)
+            return bytes_to_f64_1d(raw)
+        X_data = _to_f64_2d(X, estimator=self, reset=False)
         raw = self._model.predict_buffer(X_data)
         return bytes_to_f64_1d(raw)
 
@@ -161,20 +187,25 @@ class _BaseNaiveBayes:
         score : float
             Mean accuracy of ``self.predict(X)`` w.r.t. ``y``.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "predict_sparse"):
+            preds = self.predict(X)
+            y_data = _to_f64_1d(y)
+            return float(np.mean(np.abs(np.asarray(preds) - np.asarray(y_data)) < 1e-9))
+        X_data = _to_f64_2d(X, estimator=self, reset=False)
         y_data = _to_f64_1d(y)
         return float(self._model.score_buffer(X_data, y_data))
 
     def save(self, path: str) -> None:
         """Save fitted Naive Bayes model to a binary '.dit' file (＾▽＾)."""
-        self._model.save(validate_dit_path(path))
+        save_dit_with_metadata(validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def load(cls, path: str, device: Optional[str] = None) -> Any:
         """Load Naive Bayes model from a binary '.dit' file (*≧ω≦*)."""
         target_dev = _resolve_device(device)
-        rust_obj = cls._rust_cls.load(validate_dit_path(path), target_dev)
-        return cls._from_rust(rust_obj, target_dev)
+        raw, feature_names = read_dit_stripped(validate_dit_path(path))
+        rust_obj = cls._rust_cls.from_bytes(raw, target_dev)
+        return attach_feature_names(cls._from_rust(rust_obj, target_dev), feature_names)
 
     def to(self, device: str) -> Any:
         """Move estimator execution target to a new hardware device (o´∀｀o)."""
@@ -275,7 +306,14 @@ class GaussianNB(_BaseNaiveBayes):
         self : GaussianNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=True)
         y_data = _to_f64_1d(y)
         sw_data = _to_opt_sample_weight(sample_weight)
         self._model.fit_buffer(X_data, y_data, sw_data)
@@ -307,7 +345,16 @@ class GaussianNB(_BaseNaiveBayes):
         self : GaussianNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "partial_fit_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            cls_data = _to_opt_f64_1d(classes)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.partial_fit_sparse(
+                data, indices, indptr, n_rows, n_cols, y_data, cls_data, sw_data
+            )
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=not hasattr(self, "feature_names_in_"))
         y_data = _to_f64_1d(y)
         cls_data = _to_opt_f64_1d(classes)
         sw_data = _to_opt_sample_weight(sample_weight)
@@ -414,7 +461,14 @@ class MultinomialNB(_BaseNaiveBayes):
         self : MultinomialNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=True)
         y_data = _to_f64_1d(y)
         sw_data = _to_opt_sample_weight(sample_weight)
         self._model.fit_buffer(X_data, y_data, sw_data)
@@ -446,7 +500,16 @@ class MultinomialNB(_BaseNaiveBayes):
         self : MultinomialNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "partial_fit_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            cls_data = _to_opt_f64_1d(classes)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.partial_fit_sparse(
+                data, indices, indptr, n_rows, n_cols, y_data, cls_data, sw_data
+            )
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=not hasattr(self, "feature_names_in_"))
         y_data = _to_f64_1d(y)
         cls_data = _to_opt_f64_1d(classes)
         sw_data = _to_opt_sample_weight(sample_weight)
@@ -557,7 +620,14 @@ class BernoulliNB(_BaseNaiveBayes):
         self : BernoulliNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=True)
         y_data = _to_f64_1d(y)
         sw_data = _to_opt_sample_weight(sample_weight)
         self._model.fit_buffer(X_data, y_data, sw_data)
@@ -589,7 +659,16 @@ class BernoulliNB(_BaseNaiveBayes):
         self : BernoulliNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "partial_fit_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            cls_data = _to_opt_f64_1d(classes)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.partial_fit_sparse(
+                data, indices, indptr, n_rows, n_cols, y_data, cls_data, sw_data
+            )
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=not hasattr(self, "feature_names_in_"))
         y_data = _to_f64_1d(y)
         cls_data = _to_opt_f64_1d(classes)
         sw_data = _to_opt_sample_weight(sample_weight)
@@ -701,7 +780,14 @@ class ComplementNB(_BaseNaiveBayes):
         self : ComplementNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "fit_sparse"):
+            record_feature_names(self, X)
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.fit_sparse(data, indices, indptr, n_rows, n_cols, y_data, sw_data)
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=True)
         y_data = _to_f64_1d(y)
         sw_data = _to_opt_sample_weight(sample_weight)
         self._model.fit_buffer(X_data, y_data, sw_data)
@@ -733,7 +819,16 @@ class ComplementNB(_BaseNaiveBayes):
         self : ComplementNB
             Fitted estimator.
         """
-        X_data = _to_f64_2d(X)
+        if is_sparse_matrix(X) and hasattr(self._model, "partial_fit_sparse"):
+            data, indices, indptr, n_rows, n_cols = extract_sparse_csr(X)
+            y_data = _to_f64_1d(y)
+            cls_data = _to_opt_f64_1d(classes)
+            sw_data = _to_opt_sample_weight(sample_weight)
+            self._model.partial_fit_sparse(
+                data, indices, indptr, n_rows, n_cols, y_data, cls_data, sw_data
+            )
+            return self
+        X_data = _to_f64_2d(X, estimator=self, reset=not hasattr(self, "feature_names_in_"))
         y_data = _to_f64_1d(y)
         cls_data = _to_opt_f64_1d(classes)
         sw_data = _to_opt_sample_weight(sample_weight)

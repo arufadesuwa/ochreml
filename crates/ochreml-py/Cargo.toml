@@ -1,0 +1,24 @@
+[package]
+name = "ochreml-py"
+version = "1.0.0-rc.1"
+edition = "2024"
+description = "Thin PyO3 Python extension bindings for OchreML (*≧ω≦*)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "_ochreml"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+ochreml = { path = "../..", default-features = false, features = ["python", "cuda", "wgpu", "tpu"] }
+pyo3 = "0.29.3"
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+cuda = ["ochreml/cuda"]
+wgpu = ["ochreml/wgpu"]
+tpu = ["ochreml/tpu"]

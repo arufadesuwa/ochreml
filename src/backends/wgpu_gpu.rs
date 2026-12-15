@@ -181,6 +181,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 pub struct WgpuContext {
     adapter_name: String,
     backend_name: String,
+    pub(crate) supports_f16: bool,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     matmul_pipeline: wgpu::ComputePipeline,
@@ -210,16 +211,45 @@ fn init_wgpu_context() -> Option<WgpuContext> {
         })?;
 
     let info = adapter.get_info();
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("OchreML WGPU Device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
-    .ok()?;
+    let wants_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
+    let (device, queue, supports_f16) = if wants_f16 {
+        match pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("OchreML WGPU Device"),
+                required_features: wgpu::Features::SHADER_F16,
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        )) {
+            Ok((d, q)) => (d, q, true),
+            Err(_) => {
+                let (d, q) = pollster::block_on(adapter.request_device(
+                    &wgpu::DeviceDescriptor {
+                        label: Some("OchreML WGPU Device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::default(),
+                        memory_hints: wgpu::MemoryHints::Performance,
+                    },
+                    None,
+                ))
+                .ok()?;
+                (d, q, false)
+            }
+        }
+    } else {
+        let (d, q) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("OchreML WGPU Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .ok()?;
+        (d, q, false)
+    };
 
     let matmul_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("OchreML Matmul Shader"),
@@ -262,6 +292,7 @@ fn init_wgpu_context() -> Option<WgpuContext> {
     Some(WgpuContext {
         adapter_name: info.name,
         backend_name: format!("{:?}", info.backend),
+        supports_f16,
         device,
         queue,
         matmul_pipeline,
@@ -277,6 +308,13 @@ pub(crate) fn get_ctx() -> Option<&'static WgpuContext> {
 pub fn is_available() -> bool {
     get_ctx().is_some()
 }
+
+/// Returns true if the active hardware `wgpu` adapter supports `SHADER_F16` (＾▽＾).
+pub fn supports_f16() -> bool {
+    get_ctx().is_some_and(|c| c.supports_f16)
+}
+
+pub use crate::backends::wgpu_quant::{evict_wgpu_quant_buffer, wgpu_quant_matvec_f32};
 
 pub fn adapter_info_string() -> Option<String> {
     get_ctx().map(|c| format!("{} ({})", c.adapter_name, c.backend_name))
@@ -391,6 +429,9 @@ fn run_binary_shader(
 }
 
 pub fn wgpu_matmul(a: &Matrix, b: &Matrix) -> Option<OchreResult<Matrix>> {
+    if a.rows.saturating_mul(a.cols).saturating_mul(b.cols) < 1_048_576 {
+        return None;
+    }
     let ctx = get_ctx()?;
     let a_f32: Vec<f32> = a.data.iter().map(|&v| v as f32).collect();
     let b_f32: Vec<f32> = b.data.iter().map(|&v| v as f32).collect();
@@ -422,6 +463,9 @@ pub fn wgpu_matmul(a: &Matrix, b: &Matrix) -> Option<OchreResult<Matrix>> {
 }
 
 pub fn wgpu_matmul_at_b(a: &Matrix, b: &Matrix) -> Option<OchreResult<Matrix>> {
+    if a.rows.saturating_mul(a.cols).saturating_mul(b.cols) < 1_048_576 {
+        return None;
+    }
     let ctx = get_ctx()?;
     let a_f32: Vec<f32> = a.data.iter().map(|&v| v as f32).collect();
     let b_f32: Vec<f32> = b.data.iter().map(|&v| v as f32).collect();
@@ -453,6 +497,9 @@ pub fn wgpu_matmul_at_b(a: &Matrix, b: &Matrix) -> Option<OchreResult<Matrix>> {
 }
 
 pub fn wgpu_matvec(a: &Matrix, v: &[f64]) -> Option<OchreResult<Vec<f64>>> {
+    if a.rows.saturating_mul(a.cols) < 1_048_576 {
+        return None;
+    }
     let ctx = get_ctx()?;
     let a_f32: Vec<f32> = a.data.iter().map(|&val| val as f32).collect();
     let v_f32: Vec<f32> = v.iter().map(|&val| val as f32).collect();
@@ -486,6 +533,15 @@ pub fn wgpu_compute_normal_equation_multi(
     sample_weight: Option<&[f64]>,
     fit_intercept: bool,
 ) -> Option<OchreResult<(Matrix, Matrix)>> {
+    // Sub-threshold workloads are faster and full FP64 accurate on CPU; avoid
+    // Vulkan/Metal/DX12 submission overhead and f32 rounding on tiny matrices.
+    let ops = x
+        .rows
+        .saturating_mul(x.cols)
+        .saturating_mul(x.cols.max(y.cols));
+    if ops < 1_048_576 {
+        return None;
+    }
     let ctx = get_ctx()?;
     let res = (|| {
         let n = x.rows;

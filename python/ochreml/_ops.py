@@ -787,6 +787,10 @@ def op_train(
                 train_score = _regression_metrics(y, preds)["r2"]
 
     Path(out_str).parent.mkdir(parents=True, exist_ok=True)
+    if feature_cols:
+        from ._utils import attach_feature_names
+
+        attach_feature_names(model, feature_cols)
     ochreml.save(model, out_str)
     elapsed = round(time.perf_counter() - t0, 4)
 
@@ -973,7 +977,7 @@ def op_eval(
     """Evaluate a saved '.dit' model on labeled data (classification or regression) (*^▽^*)."""
     model_str = ochreml._validate_dit_path(model_path)
     model = ochreml.load(model_str)
-    _, X, y, label_map = _load_tabular(data_path, target=target)
+    feature_cols, X, y, label_map = _load_tabular(data_path, target=target)
     assert y is not None
 
     if task == "auto":
@@ -1037,7 +1041,7 @@ def op_compare(
     if cv < 2:
         raise ValueError(f"cv must be >= 2, got {cv} ( >_< )")
 
-    _, X, y, label_map = _load_tabular(data_path, target=target)
+    feature_cols, X, y, label_map = _load_tabular(data_path, target=target)
     assert y is not None
     n_samples = len(X)
     if n_samples < cv:
@@ -1127,6 +1131,10 @@ def op_compare(
         best_params = dict(next(p for n, p in candidates if n == best_model_name))
         winner = _build_estimator(best_model_name, device, best_params)
         winner.fit(X, y)
+        if feature_cols:
+            from ._utils import attach_feature_names
+
+            attach_feature_names(winner, feature_cols)
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         ochreml.save(winner, out_path)
         saved_path = out_path
@@ -1818,3 +1826,281 @@ def op_catalog() -> Dict[str, Any]:
         "nn": nn_catalog,
         "rl": rl_catalog,
     }
+
+
+def op_catalog_filtered(
+    category: Optional[str] = None,
+    search: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return filtered OchreML API catalog by category (`classical|nn|rl|all`) and optional query (＾▽＾)."""
+    full = op_catalog()
+    cat = (category or "all").strip().lower()
+    if cat not in ("all", "classical", "nn", "rl"):
+        raise ValueError(
+            f"Invalid catalog category '{category}'. Expected one of: all, classical, nn, rl ( >_< )"
+        )
+
+    q = (search or "").strip().lower()
+    items: List[Dict[str, Any]] = []
+
+    def _collect(cat_label: str, groups: Dict[str, Any]) -> None:
+        for group, entries in groups.items():
+            for raw in entries:
+                entry = {"name": raw, "params": []} if isinstance(raw, str) else raw
+                name = str(entry.get("name", ""))
+                if not q or q in name.lower() or q in group.lower():
+                    items.append({"category": cat_label, "group": group, **entry})
+
+    if cat in ("all", "classical"):
+        _collect("classical", full["estimators"])
+
+    if cat in ("all", "nn"):
+        _collect("nn", full["nn"])
+
+    if cat in ("all", "rl"):
+        _collect("rl", full["rl"])
+
+    return {
+        "version": full["version"],
+        "category": cat,
+        "search": search,
+        "count": len(items),
+        "items": items,
+    }
+
+
+def op_explain(model_path: str, top_k: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Explain a fitted `.dit` model by extracting ranked feature importances or coefficients (*≧ω≦*).
+    Automatically resolves original column names from `feature_names_in_` (OMFN trailer) when present.
+    """
+    info = op_inspect_dit(model_path)
+    model = ochreml.load(model_path, device="cpu")
+    model_type = info.get("model_type") or type(model).__name__
+
+    raw_names = getattr(model, "feature_names_in_", None)
+    feature_names: Optional[List[str]] = (
+        [str(c) for c in list(raw_names)] if raw_names is not None else None
+    )
+
+    fi = getattr(model, "feature_importances_", None)
+    coef = getattr(model, "coef_", None)
+
+    method: str
+    ranked: List[Dict[str, Any]] = []
+
+    if fi is not None:
+        method = "feature_importances"
+        vals = [float(v) for v in list(fi)]
+        n_feat = len(vals)
+        names = (
+            feature_names
+            if (feature_names is not None and len(feature_names) == n_feat)
+            else [f"f{i}" for i in range(n_feat)]
+        )
+        pairs = sorted(
+            [(names[i], vals[i], i) for i in range(n_feat)],
+            key=lambda t: abs(t[1]),
+            reverse=True,
+        )
+        for rank, (fname, imp, idx) in enumerate(pairs, start=1):
+            ranked.append(
+                {
+                    "rank": rank,
+                    "feature": fname,
+                    "index": idx,
+                    "importance": round(imp, 8),
+                }
+            )
+    elif coef is not None:
+        method = "coefficients"
+        coef_list = coef.tolist() if hasattr(coef, "tolist") else list(coef)
+        if coef_list and isinstance(coef_list[0], (list, tuple)):
+            # 2D coef matrix (n_classes_or_targets, n_features)
+            n_feat = len(coef_list[0])
+            names = (
+                feature_names
+                if (feature_names is not None and len(feature_names) == n_feat)
+                else [f"f{i}" for i in range(n_feat)]
+            )
+            mags = []
+            for j in range(n_feat):
+                col_vals = [float(row[j]) for row in coef_list]
+                l2 = math.sqrt(sum(v * v for v in col_vals) / max(len(col_vals), 1))
+                mean_signed = sum(col_vals) / max(len(col_vals), 1)
+                mags.append((names[j], l2, mean_signed, j))
+            mags.sort(key=lambda t: t[1], reverse=True)
+            for rank, (fname, mag, signed, idx) in enumerate(mags, start=1):
+                ranked.append(
+                    {
+                        "rank": rank,
+                        "feature": fname,
+                        "index": idx,
+                        "importance": round(mag, 8),
+                        "coefficient": round(signed, 8),
+                    }
+                )
+        else:
+            vals = [float(v) for v in coef_list]
+            n_feat = len(vals)
+            names = (
+                feature_names
+                if (feature_names is not None and len(feature_names) == n_feat)
+                else [f"f{i}" for i in range(n_feat)]
+            )
+            pairs = sorted(
+                [(names[i], abs(vals[i]), vals[i], i) for i in range(n_feat)],
+                key=lambda t: t[1],
+                reverse=True,
+            )
+            for rank, (fname, mag, signed, idx) in enumerate(pairs, start=1):
+                ranked.append(
+                    {
+                        "rank": rank,
+                        "feature": fname,
+                        "index": idx,
+                        "importance": round(mag, 8),
+                        "coefficient": round(signed, 8),
+                    }
+                )
+    else:
+        raise ValueError(
+            f"Model '{model_type}' does not expose 'feature_importances_' or 'coef_' for explanation ( >_< )"
+        )
+
+    if top_k is not None:
+        if top_k < 1:
+            raise ValueError("top_k must be >= 1 ( >_< )")
+        ranked = ranked[: int(top_k)]
+
+    return {
+        "path": str(model_path),
+        "model_type": model_type,
+        "method": method,
+        "n_features": getattr(model, "n_features_in_", len(ranked)),
+        "has_feature_names": feature_names is not None,
+        "features": ranked,
+    }
+
+
+def op_diff_dit(
+    path_a: str,
+    path_b: str,
+    data_path: Optional[str] = None,
+    target: Optional[str] = None,
+    task: str = "auto",
+) -> Dict[str, Any]:
+    """
+    Compare two `.dit` models across tag, size, metadata/hyperparameters, and optional eval metrics (＾▽＾).
+    """
+    info_a = op_inspect_dit(path_a)
+    info_b = op_inspect_dit(path_b)
+
+    meta_a = info_a.get("metadata") or {}
+    meta_b = info_b.get("metadata") or {}
+    all_keys = sorted(set(meta_a.keys()) | set(meta_b.keys()))
+
+    changed: Dict[str, Dict[str, Any]] = {}
+    only_in_a: Dict[str, Any] = {}
+    only_in_b: Dict[str, Any] = {}
+    for k in all_keys:
+        if k not in meta_b:
+            only_in_a[k] = meta_a[k]
+        elif k not in meta_a:
+            only_in_b[k] = meta_b[k]
+        elif meta_a[k] != meta_b[k]:
+            changed[k] = {"a": meta_a[k], "b": meta_b[k]}
+
+    report: Dict[str, Any] = {
+        "model_a": {
+            "path": info_a["path"],
+            "model_type": info_a["model_type"],
+            "tag": info_a["tag"],
+            "size_bytes": info_a["size_bytes"],
+        },
+        "model_b": {
+            "path": info_b["path"],
+            "model_type": info_b["model_type"],
+            "tag": info_b["tag"],
+            "size_bytes": info_b["size_bytes"],
+        },
+        "same_model_type": info_a["model_type"] == info_b["model_type"],
+        "same_tag": info_a["tag"] == info_b["tag"],
+        "size_delta_bytes": int(info_b["size_bytes"]) - int(info_a["size_bytes"]),
+        "metadata_diff": {
+            "changed": changed,
+            "only_in_a": only_in_a,
+            "only_in_b": only_in_b,
+        },
+    }
+
+    if data_path is not None:
+        if not target:
+            raise ValueError("--target is required when --data is provided for diff evaluation ( >_< )")
+        eval_a = op_eval(path_a, data_path, target=target, task=task)
+        eval_b = op_eval(path_b, data_path, target=target, task=task)
+        metric_deltas: Dict[str, float] = {}
+        for k, va in eval_a.get("metrics", {}).items():
+            vb = eval_b.get("metrics", {}).get(k)
+            if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+                metric_deltas[k] = round(float(vb) - float(va), 6)
+        report["evaluation"] = {
+            "data_path": str(data_path),
+            "target": target,
+            "model_a_metrics": eval_a.get("metrics", {}),
+            "model_b_metrics": eval_b.get("metrics", {}),
+            "metric_deltas_b_minus_a": metric_deltas,
+        }
+
+    return report
+
+
+def op_export(
+    model_path: str,
+    fmt: str,
+    out_path: str,
+    opset: int = 15,
+    prefix: str = "ochreml",
+) -> Dict[str, Any]:
+    """Export a `.dit` model to ONNX (`onnx`), zero-heap C99 (`c-header`), or `#![no_std]` Rust (`rust-nostd`) (*≧ω≦*)."""
+    src = ochreml._validate_dit_path(model_path)
+    p_src = Path(src)
+    if not p_src.exists():
+        raise FileNotFoundError(f"Model file not found: '{src}' (´；ω；`)")
+
+    norm_fmt = fmt.strip().lower()
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    info = op_inspect_dit(src)
+
+    if norm_fmt == "onnx":
+        rep = ochreml.export_onnx(src, str(out_p), opset=int(opset))
+        return {
+            "format": "onnx",
+            "source": str(p_src),
+            "model_type": info.get("model_type"),
+            **rep,
+        }
+    if norm_fmt in ("c-header", "c", "c99"):
+        code = ochreml.export_edge_c(src, out_path=str(out_p), prefix=prefix)
+        return {
+            "format": "c-header",
+            "source": str(p_src),
+            "model_type": info.get("model_type"),
+            "out_path": str(out_p),
+            "size_bytes": len(code.encode("utf-8")),
+            "prefix": prefix,
+        }
+    if norm_fmt in ("rust-nostd", "rust", "nostd"):
+        code = ochreml.export_edge_rust(src, out_path=str(out_p))
+        return {
+            "format": "rust-nostd",
+            "source": str(p_src),
+            "model_type": info.get("model_type"),
+            "out_path": str(out_p),
+            "size_bytes": len(code.encode("utf-8")),
+        }
+
+    raise ValueError(
+        f"Unsupported export format '{fmt}'. Expected one of: onnx, c-header, rust-nostd ( >_< )"
+    )

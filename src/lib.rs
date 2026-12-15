@@ -12,7 +12,9 @@ pub mod decomposition;
 pub mod device;
 pub mod discriminant;
 pub mod dit_io;
+pub mod dit_runtime;
 pub mod error;
+pub mod export;
 pub mod feature_selection;
 pub mod forest;
 pub mod gaussian_process;
@@ -37,6 +39,7 @@ pub mod primitives;
 pub mod ridge;
 pub mod rl;
 pub mod sgd;
+pub mod sparse;
 pub mod sparse_linear;
 
 use decision_tree::{DecisionTreeClassifier, DecisionTreeRegressor, TreeNode};
@@ -56,6 +59,8 @@ use ridge::{Ridge, RidgeCV, RidgeClassifier};
 #[cfg(feature = "python")]
 use sgd::{SGDClassifier, SGDRegressor};
 #[cfg(feature = "python")]
+use sparse::py_buffers_to_csr;
+#[cfg(feature = "python")]
 use sparse_linear::{ElasticNet, Lasso};
 #[cfg(feature = "python")]
 use std::collections::HashMap;
@@ -70,13 +75,13 @@ impl From<OchreError> for pyo3::PyErr {
     }
 }
 
-const DIT_MAGIC: &[u8; 4] = b"DIT\x01";
-const TAG_LINEAR_REGRESSION: u8 = 1;
-const TAG_DT_CLASSIFIER: u8 = 2;
-const TAG_DT_REGRESSOR: u8 = 3;
-const TAG_RIDGE: u8 = 4;
-const TAG_RIDGE_CLASSIFIER: u8 = 5;
-const TAG_RIDGE_CV: u8 = 6;
+pub const DIT_MAGIC: &[u8; 4] = b"DIT\x01";
+pub const TAG_LINEAR_REGRESSION: u8 = 1;
+pub const TAG_DT_CLASSIFIER: u8 = 2;
+pub const TAG_DT_REGRESSOR: u8 = 3;
+pub const TAG_RIDGE: u8 = 4;
+pub const TAG_RIDGE_CLASSIFIER: u8 = 5;
+pub const TAG_RIDGE_CV: u8 = 6;
 pub const TAG_STANDARD_SCALER: u8 = preprocessing::scalers::TAG_STANDARD_SCALER;
 pub const TAG_MINMAX_SCALER: u8 = preprocessing::scalers::TAG_MINMAX_SCALER;
 pub const TAG_MAXABS_SCALER: u8 = preprocessing::scalers::TAG_MAXABS_SCALER;
@@ -1671,6 +1676,42 @@ impl PyRidge {
         Ok(self.inner.score_multi(&x_mat, &y_mat, sw_vec.as_deref())?)
     }
 
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: pyo3::buffer::PyBuffer<f64>,
+        sample_weight: Option<pyo3::buffer::PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let target = buffer_to_target_vector(py, &y)?;
+        let sw_vec = match sample_weight {
+            Some(ref sw_buf) => Some(buffer_to_sample_weight(py, sw_buf)?),
+            None => None,
+        };
+        self.inner.fit_sparse(&csr, &target, sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    pub fn predict_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<f64>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        Ok(self.inner.predict_sparse(&csr)?)
+    }
+
     pub fn save(&self, path: &str) -> PyResult<()> {
         validate_dit_path(path)?;
         fs::write(path, self.inner.to_bytes()).map_err(|e| {
@@ -1855,6 +1896,69 @@ impl PyRidgeClassifier {
     ) -> PyResult<Vec<Vec<f64>>> {
         let mat = buffer_to_matrix(py, &x)?;
         let scores = self.inner.decision_function_multi(&mat)?;
+        Ok(matrix_to_nested_vec(&scores))
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: pyo3::buffer::PyBuffer<f64>,
+        sample_weight: Option<pyo3::buffer::PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let target = buffer_to_target_vector(py, &y)?;
+        let sw_vec = match sample_weight {
+            Some(ref sw_buf) => Some(buffer_to_sample_weight(py, sw_buf)?),
+            None => None,
+        };
+        self.inner.fit_sparse(&csr, &target, sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    pub fn predict_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<f64>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        Ok(self.inner.predict_sparse(&csr)?)
+    }
+
+    pub fn decision_function_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<f64>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        Ok(self.inner.decision_function_sparse(&csr)?)
+    }
+
+    pub fn decision_function_multi_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<Vec<f64>>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let scores = self.inner.decision_function_multi_sparse(&csr)?;
         Ok(matrix_to_nested_vec(&scores))
     }
 
@@ -2506,6 +2610,83 @@ impl PyLogisticRegression {
                 .inner
                 .decision_function_multi(&*buffer_to_matrix(py, &x)?)?,
         ))
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: pyo3::buffer::PyBuffer<f64>,
+        sample_weight: Option<pyo3::buffer::PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let target = buffer_to_target_vector(py, &y)?;
+        let sw_vec = match sample_weight {
+            Some(ref sw_buf) => Some(buffer_to_sample_weight(py, sw_buf)?),
+            None => None,
+        };
+        self.inner.fit_sparse(&csr, &target, sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    pub fn predict_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<f64>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        Ok(self.inner.predict_sparse(&csr)?)
+    }
+
+    pub fn predict_proba_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<Vec<f64>>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let probs = self.inner.predict_proba_sparse(&csr)?;
+        Ok(matrix_to_nested_vec(&probs))
+    }
+
+    pub fn decision_function_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<f64>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        Ok(self.inner.decision_function_sparse(&csr)?)
+    }
+
+    pub fn decision_function_multi_sparse(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Vec<Vec<f64>>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let scores = self.inner.decision_function_multi_sparse(&csr)?;
+        Ok(matrix_to_nested_vec(&scores))
     }
 
     #[pyo3(signature = (x, y, sample_weight = None))]
@@ -3699,11 +3880,56 @@ fn init_rayon_pool() {
 }
 
 #[cfg(feature = "python")]
-#[pymodule]
-fn _ochreml(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyfunction]
+#[pyo3(signature = (dit_bytes, prefix = "ochreml"))]
+fn _export_edge_c_bytes(dit_bytes: &[u8], prefix: &str) -> PyResult<String> {
+    let loaded = dit_runtime::LoadedModel::from_dit_bytes(dit_bytes, Some("cpu"))?;
+    Ok(export::export_edge_c(&loaded.model, prefix)?)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn _export_edge_rust_bytes(dit_bytes: &[u8]) -> PyResult<String> {
+    let loaded = dit_runtime::LoadedModel::from_dit_bytes(dit_bytes, Some("cpu"))?;
+    Ok(export::export_edge_rust(&loaded.model)?)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (dit_bytes, opset = 15))]
+fn _export_onnx_bytes<'py>(
+    py: Python<'py>,
+    dit_bytes: &[u8],
+    opset: i64,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    i64,
+    bool,
+    usize,
+    Vec<String>,
+    Vec<String>,
+)> {
+    let loaded = dit_runtime::LoadedModel::from_dit_bytes(dit_bytes, Some("cpu"))?;
+    let rep = export::export_onnx(&loaded.model, opset)?;
+    Ok((
+        PyBytes::new(py, &rep.bytes),
+        rep.opset,
+        rep.uses_ml_domain,
+        rep.node_count,
+        rep.inputs,
+        rep.outputs,
+    ))
+}
+
+/// Registers all OchreML PyO3 functions, classes, and submodules onto `m` (＾▽＾).
+#[cfg(feature = "python")]
+pub fn register_ochreml_pymodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     init_rayon_pool();
     m.add_function(wrap_pyfunction!(get_available_devices, m)?)?;
     m.add_function(wrap_pyfunction!(get_device_info, m)?)?;
+    m.add_function(wrap_pyfunction!(_export_edge_c_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(_export_edge_rust_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(_export_onnx_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(_prim_n1_col_stats, m)?)?;
     m.add_function(wrap_pyfunction!(_prim_n2_elementwise, m)?)?;
     m.add_function(wrap_pyfunction!(_prim_n3_pairwise_l2, m)?)?;

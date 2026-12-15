@@ -11,6 +11,129 @@ use crate::matrix::{
     Matrix, compute_normal_equation_mats, compute_normal_equation_mats_multi,
     compute_normal_equation_multi_range, r2_score, r2_score_multi,
 };
+use crate::sparse::CsrMatrix;
+
+/// Matrix-free Conjugate Gradient solver for `(X_c^T W X_c + alpha * I) coef = X_c^T W y_c` (＾▽＾).
+/// Preserves full CSR sparsity without materializing dense `X` or the `p x p` Gram matrix.
+pub(crate) fn solve_ridge_sparse_cg(
+    x: &CsrMatrix,
+    y: &[f64],
+    alpha: f64,
+    fit_intercept: bool,
+    sample_weight: Option<&[f64]>,
+) -> OchreResult<(Vec<f64>, f64)> {
+    let n = x.rows;
+    let p = x.cols;
+    if n == 0 || p == 0 {
+        return Err(OchreError::EmptyData);
+    }
+    if n != y.len() {
+        return Err(OchreError::LengthMismatch {
+            features: n,
+            targets: y.len(),
+        });
+    }
+    validate_sample_weight_len(sample_weight, n)?;
+
+    let w_sum: f64 = match sample_weight {
+        Some(sw) => sw.iter().sum(),
+        None => n as f64,
+    };
+    let (x_bar, y_bar) = if fit_intercept {
+        let mut xb = match sample_weight {
+            Some(sw) => x.weighted_col_sums(sw)?,
+            None => x.col_sums(),
+        };
+        for v in &mut xb {
+            *v /= w_sum;
+        }
+        let yb = match sample_weight {
+            Some(sw) => {
+                y.iter()
+                    .zip(sw.iter())
+                    .map(|(&yi, &wi)| yi * wi)
+                    .sum::<f64>()
+                    / w_sum
+            }
+            None => y.iter().sum::<f64>() / w_sum,
+        };
+        (xb, yb)
+    } else {
+        (Vec::new(), 0.0)
+    };
+
+    // RHS: b = X^T W (y - y_bar) (equals X_c^T W y_c identically because sum_i w_i (y_i - y_bar) = 0)
+    let mut wy_c = vec![0.0f64; n];
+    for i in 0..n {
+        let wi = sample_weight.map_or(1.0, |sw| sw[i]);
+        wy_c[i] = wi * (y[i] - y_bar);
+    }
+    let rhs = x.spmv_t(&wy_c)?;
+    let b_norm_sq = dot_unrolled(&rhs, &rhs);
+    if b_norm_sq <= 1e-30 {
+        return Ok((vec![0.0; p], y_bar));
+    }
+
+    let mut coef = vec![0.0f64; p];
+    let mut r = rhs;
+    let mut d = r.clone();
+    let mut rs_old = b_norm_sq;
+    let tol_sq = (1e-12 * 1e-12) * b_norm_sq;
+    let max_iter = p.max(n).clamp(500, 4000);
+
+    let mut tmp_u = vec![0.0f64; n];
+    let mut ap = vec![0.0f64; p];
+
+    for _ in 0..max_iter {
+        if rs_old <= tol_sq {
+            break;
+        }
+        // Matrix-vector product A d = (X_c^T W X_c + alpha I) d
+        // Uses exact identity X_c^T W X_c d = X^T W (X d - (x_bar . d) 1).
+        x.spmv_into(&d, &mut tmp_u)?;
+        let mean_proj = if fit_intercept {
+            dot_unrolled(&x_bar, &d)
+        } else {
+            0.0
+        };
+        for (i, u_val) in tmp_u.iter_mut().enumerate() {
+            let wi = sample_weight.map_or(1.0, |sw| sw[i]);
+            *u_val = wi * (*u_val - mean_proj);
+        }
+        x.spmv_t_into(&tmp_u, &mut ap)?;
+        if alpha > 0.0 {
+            for (ap_j, &d_j) in ap.iter_mut().zip(d.iter()) {
+                *ap_j += alpha * d_j;
+            }
+        }
+
+        let denom = dot_unrolled(&d, &ap);
+        if denom <= 1e-30 || !denom.is_finite() {
+            break;
+        }
+        let step = rs_old / denom;
+        for j in 0..p {
+            coef[j] += step * d[j];
+            r[j] -= step * ap[j];
+        }
+        let rs_new = dot_unrolled(&r, &r);
+        if rs_new <= tol_sq {
+            break;
+        }
+        let beta = rs_new / rs_old;
+        for j in 0..p {
+            d[j] = r[j] + beta * d[j];
+        }
+        rs_old = rs_new;
+    }
+
+    let intercept = if fit_intercept {
+        y_bar - dot_unrolled(&x_bar, &coef)
+    } else {
+        0.0
+    };
+    Ok((coef, intercept))
+}
 
 fn extract_unique_sorted_classes(y: &[f64]) -> Vec<f64> {
     let mut classes: Vec<f64> = Vec::with_capacity(16);
@@ -232,6 +355,45 @@ impl Ridge {
         validate_sample_weight_len(sample_weight, x.rows)?;
         let preds = self.predict_multi(x)?;
         Ok(r2_score_multi(y, &preds, sample_weight))
+    }
+
+    /// Fit 1D Ridge regression directly on a sparse CSR matrix without densification (*≧ω≦*).
+    pub fn fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        let (coef, intercept) =
+            solve_ridge_sparse_cg(x, y, self.alpha, self.fit_intercept, sample_weight)?;
+        self.coef_ = Some(coef);
+        self.intercept_ = Some(intercept);
+        self.coef_multi_ = None;
+        self.intercept_multi_ = None;
+        self.is_multi_target_ = false;
+        self.n_targets_ = 1;
+        self.n_features_in_ = Some(x.cols);
+        self.device_ = Some("cpu".to_string());
+        Ok(())
+    }
+
+    /// Predict 1D target values directly on a sparse CSR matrix (＾▽＾).
+    pub fn predict_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        let coef = self.coef_.as_ref().ok_or(OchreError::NotFitted)?;
+        if x.cols != coef.len() {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: coef.len(),
+            });
+        }
+        let intercept = self.intercept_.unwrap_or(0.0);
+        let mut out = x.spmv(coef)?;
+        if intercept != 0.0 {
+            for v in &mut out {
+                *v += intercept;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -491,6 +653,155 @@ impl RidgeClassifier {
                 Ok((correct as f64) / (y.len() as f64))
             }
         }
+    }
+
+    /// Fit RidgeClassifier directly on a sparse CSR matrix without densification (*≧ω≦*).
+    pub fn fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        if x.rows != y.len() {
+            return Err(OchreError::LengthMismatch {
+                features: x.rows,
+                targets: y.len(),
+            });
+        }
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        validate_sample_weight_len(sample_weight, x.rows)?;
+
+        let classes = extract_unique_sorted_classes(y);
+        self.classes_ = classes;
+        self.n_features_in_ = Some(x.cols);
+        self.device_ = Some("cpu".to_string());
+
+        if self.classes_.len() <= 2 {
+            self.is_multiclass_ = false;
+            self.coef_multi_ = None;
+            self.intercept_multi_ = None;
+            if self.classes_.len() == 1 {
+                self.coef_ = Some(vec![0.0; x.cols]);
+                self.intercept_ = Some(1.0);
+                return Ok(());
+            }
+            let pos = self.classes_[1];
+            let y_bin: Vec<f64> = y
+                .iter()
+                .map(|&v| if (v - pos).abs() < 1e-9 { 1.0 } else { -1.0 })
+                .collect();
+            let (coef, intercept) =
+                solve_ridge_sparse_cg(x, &y_bin, self.alpha, self.fit_intercept, sample_weight)?;
+            self.coef_ = Some(coef);
+            self.intercept_ = Some(intercept);
+            Ok(())
+        } else {
+            self.is_multiclass_ = true;
+            self.coef_ = None;
+            self.intercept_ = None;
+            let k = self.classes_.len();
+            let p = x.cols;
+            let mut coef_data = vec![0.0f64; k * p];
+            let mut intercepts = vec![0.0f64; k];
+            for (c_idx, &cls) in self.classes_.iter().enumerate() {
+                let y_ovr: Vec<f64> = y
+                    .iter()
+                    .map(|&v| if (v - cls).abs() < 1e-9 { 1.0 } else { -1.0 })
+                    .collect();
+                let (coef_c, int_c) = solve_ridge_sparse_cg(
+                    x,
+                    &y_ovr,
+                    self.alpha,
+                    self.fit_intercept,
+                    sample_weight,
+                )?;
+                coef_data[(c_idx * p)..((c_idx + 1) * p)].copy_from_slice(&coef_c);
+                intercepts[c_idx] = int_c;
+            }
+            self.coef_multi_ = Some(Matrix::from_vec(k, p, coef_data)?);
+            self.intercept_multi_ = Some(intercepts);
+            Ok(())
+        }
+    }
+
+    /// Compute binary decision function scores directly on a sparse CSR matrix (＾▽＾).
+    pub fn decision_function_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        let coef = self.coef_.as_ref().ok_or(OchreError::NotFitted)?;
+        if x.cols != coef.len() {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: coef.len(),
+            });
+        }
+        let intercept = self.intercept_.unwrap_or(0.0);
+        let mut out = x.spmv(coef)?;
+        if intercept != 0.0 {
+            for v in &mut out {
+                *v += intercept;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compute multiclass decision function matrix directly on a sparse CSR matrix.
+    pub fn decision_function_multi_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let coef_mat = self.coef_multi_.as_ref().ok_or(OchreError::NotFitted)?;
+        let intercepts = self
+            .intercept_multi_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        if x.cols != coef_mat.cols {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: coef_mat.cols,
+            });
+        }
+        let coef_t = coef_mat.transpose();
+        let mut scores = x.spmm_dense(&coef_t)?;
+        let k = intercepts.len();
+        for r in 0..scores.rows {
+            let row = &mut scores.data[(r * k)..((r + 1) * k)];
+            for c in 0..k {
+                row[c] += intercepts[c];
+            }
+        }
+        Ok(scores)
+    }
+
+    /// Predict class labels directly on a sparse CSR matrix (*≧ω≦*).
+    pub fn predict_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        if self.classes_.is_empty() {
+            return Err(OchreError::NotFitted);
+        }
+        if !self.is_multiclass_ {
+            let scores = self.decision_function_sparse(x)?;
+            if self.classes_.len() == 1 {
+                return Ok(vec![self.classes_[0]; x.rows]);
+            }
+            let c0 = self.classes_[0];
+            let c1 = self.classes_[1];
+            return Ok(scores
+                .into_iter()
+                .map(|s| if s > 0.0 { c1 } else { c0 })
+                .collect());
+        }
+        let scores = self.decision_function_multi_sparse(x)?;
+        let mut preds = Vec::with_capacity(x.rows);
+        for r in 0..x.rows {
+            let mut best_idx = 0;
+            let mut best_score = scores[(r, 0)];
+            for c in 1..scores.cols {
+                let s = scores[(r, c)];
+                if s > best_score {
+                    best_score = s;
+                    best_idx = c;
+                }
+            }
+            preds.push(self.classes_[best_idx]);
+        }
+        Ok(preds)
     }
 }
 
@@ -1220,5 +1531,57 @@ mod tests {
         rcv_kfold.fit(&x, &y).unwrap();
         assert_eq!(rcv_kfold.alpha_, Some(1e-4));
         assert!(rcv_kfold.best_score_.unwrap() > 0.999);
+    }
+
+    #[test]
+    fn test_ridge_sparse_vs_dense_weighted_fit_intercept_parity() {
+        let dense = Matrix::from_vec(
+            8,
+            5,
+            vec![
+                1.0, 0.0, 2.0, 0.0, 0.5, //
+                0.0, 3.0, 0.0, -1.0, 0.0, //
+                2.0, 0.0, 0.0, 0.5, 1.0, //
+                0.0, 0.0, 4.0, 0.0, -0.5, //
+                -1.0, 2.0, 0.0, 1.5, 0.0, //
+                0.5, 0.0, -1.5, 0.0, 2.5, //
+                0.0, -2.0, 0.5, 3.0, 0.0, //
+                1.5, 1.0, 0.0, 0.0, -1.5, //
+            ],
+        )
+        .unwrap();
+        let csr = CsrMatrix::from_dense(&dense, 0.0);
+        let y = vec![3.1, -1.2, 4.5, 2.0, 0.7, 5.3, -2.4, 1.9];
+        let sw = vec![0.5, 2.0, 1.5, 0.8, 3.0, 1.2, 0.7, 2.5];
+
+        for &fit_intercept in &[false, true] {
+            for &use_w in &[false, true] {
+                let w_opt = if use_w { Some(sw.as_slice()) } else { None };
+                let mut r_dense = Ridge::new(1.5, fit_intercept, Some("cpu".to_string())).unwrap();
+                r_dense.fit_weighted_1d(&dense, &y, w_opt).unwrap();
+                let mut r_sparse = Ridge::new(1.5, fit_intercept, Some("cpu".to_string())).unwrap();
+                r_sparse.fit_sparse(&csr, &y, w_opt).unwrap();
+
+                let c_d = r_dense.coef_.as_ref().unwrap();
+                let c_s = r_sparse.coef_.as_ref().unwrap();
+                for j in 0..5 {
+                    assert!(
+                        (c_d[j] - c_s[j]).abs() < 1e-7,
+                        "coef[{j}] mismatch (fit_intercept={fit_intercept}, weighted={use_w}): dense={} vs sparse={}",
+                        c_d[j],
+                        c_s[j]
+                    );
+                }
+                assert!(
+                    (r_dense.intercept_.unwrap() - r_sparse.intercept_.unwrap()).abs() < 1e-7,
+                    "intercept mismatch (fit_intercept={fit_intercept}, weighted={use_w})"
+                );
+                let p_d = r_dense.predict(&dense).unwrap();
+                let p_s = r_sparse.predict_sparse(&csr).unwrap();
+                for i in 0..8 {
+                    assert!((p_d[i] - p_s[i]).abs() < 1e-7);
+                }
+            }
+        }
     }
 }

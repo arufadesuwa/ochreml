@@ -10,6 +10,7 @@
     "predict",
     "eval",
     "compare",
+    "explain-diff-catalog-export",
     "serve",
     "mcp"
   ]

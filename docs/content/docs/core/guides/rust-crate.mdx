@@ -1,0 +1,70 @@
+---
+title: Pure-Rust Crate (crates.io)
+description: Use ochreml directly in Rust projects with zero Python or PyO3 dependency, plus optional CUDA, wgpu, and TPU accelerators.
+---
+
+Starting in `v1.0.0rc1`, the OchreML workspace separates the pure-Rust core crate (`ochreml`) from the thin Python binding crate (`ochreml-py`). Rust applications can embed OchreML directly with zero Python or PyO3 overhead. `(＾▽＾)`
+
+## Installation
+
+Add `ochreml` to your `Cargo.toml`:
+
+```bash
+# Default features: CPU Rayon + dynamic CUDA + pure-Rust wgpu + dynamic TPU PJRT
+cargo add ochreml
+
+# Minimal CPU-only build (fast compile, tiny binary)
+cargo add ochreml --no-default-features
+
+# CPU + cross-platform Vulkan/Metal/DX12 GPU via wgpu
+cargo add ochreml --no-default-features --features wgpu
+```
+
+### Cargo Feature Flags
+
+| Feature | Default | Description |
+| :--- | :---: | :--- |
+| `cuda` (`cuda-dynamic`) | Yes | Runtime-loaded NVIDIA CUDA Driver, cuBLAS, cuDNN, and NCCL |
+| `wgpu` (`wgpu-backend`) | Yes | Pure-Rust cross-platform Vulkan / Metal / DX12 compute shaders |
+| `tpu` (`tpu-pjrt`) | Yes | Runtime-loaded Google Cloud TPU PJRT + StableHLO backend |
+
+## Quick Pure-Rust Example
+
+```rust
+use ochreml::matrix::Matrix;
+use ochreml::ridge::Ridge;
+use ochreml::sparse::CsrMatrix;
+
+fn main() -> ochreml::error::OchreResult<()> {
+    let x = Matrix::from_2d(&[
+        vec![1.0, 0.0, 2.0],
+        vec![0.0, 3.0, 0.0],
+        vec![2.0, 1.0, 0.0],
+    ])?;
+    let y = vec![5.0, 6.0, 4.0];
+
+    let mut model = Ridge::new(0.5, true, Some("cpu".to_string()))?;
+    model.fit(&x, &y)?;
+    let preds = model.predict(&x)?;
+    println!("Predictions: {:?}", preds);
+
+    // Sparse CSR path with zero dense materialization
+    let csr = CsrMatrix::from_dense(&x, 0.0);
+    let mut sparse_model = Ridge::new(0.5, true, Some("cpu".to_string()))?;
+    sparse_model.fit_sparse(&csr, &y, None)?;
+    Ok(())
+}
+```
+
+## Pure-Rust `.dit` Runtime Loader
+
+Use `ochreml::dit_runtime::LoadedModel` to load `.dit` models trained in Python or Rust directly in production Rust services without Python:
+
+```rust
+use ochreml::dit_runtime::LoadedModel;
+use ochreml::matrix::Matrix;
+
+let loaded = LoadedModel::from_dit_path("model.dit", Some("cpu"))?;
+let x = Matrix::from_2d(&[vec![1.0, 2.0, 3.0]])?;
+let out = loaded.model.predict_f64(&x)?;
+```

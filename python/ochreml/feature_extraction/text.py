@@ -437,12 +437,14 @@ class TfidfTransformer:
         use_idf: bool = True,
         smooth_idf: bool = True,
         sublinear_tf: bool = False,
+        sparse_output: bool = True,
         device: Optional[str] = None,
     ):
         self.norm = norm
         self.use_idf = use_idf
         self.smooth_idf = smooth_idf
         self.sublinear_tf = sublinear_tf
+        self.sparse_output = bool(sparse_output)
         self.device = _resolve_device(device)
         self._model = _RustTfidfTransformer(
             norm=norm,
@@ -585,6 +587,7 @@ class TfidfVectorizer(CountVectorizer):
         use_idf: bool = True,
         smooth_idf: bool = True,
         sublinear_tf: bool = False,
+        sparse_output: bool = True,
         device: Optional[str] = None,
     ):
         if dtype is None:
@@ -613,6 +616,7 @@ class TfidfVectorizer(CountVectorizer):
         self.use_idf = use_idf
         self.smooth_idf = smooth_idf
         self.sublinear_tf = sublinear_tf
+        self.sparse_output = bool(sparse_output)
         self._tfidf = TfidfTransformer(
             norm=norm,
             use_idf=use_idf,
@@ -635,25 +639,26 @@ class TfidfVectorizer(CountVectorizer):
         if self._can_use_rust_analyzer():
             parts = self._model.transform_docs_tfidf_csr(docs, self._tfidf._model)
             res = csr_bytes_to_scipy(parts, dtype=self.dtype)
-            return res
+            return res if self.sparse_output else res.toarray()
         X_cnt = CountVectorizer.transform(self, docs)
         res = self._tfidf.transform(X_cnt)
         if np.dtype(self.dtype) != np.float64:
             res = res.astype(self.dtype)
-        return res
+        return res if self.sparse_output else res.toarray()
 
     def fit_transform(self, raw_documents: Iterable[Any], y: Optional[Any] = None) -> Any:
         """Learn vocabulary and idf, return document-term matrix (o´∀｀o)."""
         docs = _read_docs(raw_documents, self.input, self.encoding, self.decode_error)
         if self._can_use_rust_analyzer():
             parts = self._model.fit_transform_docs_tfidf_csr(docs, self._tfidf._model)
-            return csr_bytes_to_scipy(parts, dtype=self.dtype)
+            res = csr_bytes_to_scipy(parts, dtype=self.dtype)
+            return res if self.sparse_output else res.toarray()
         CountVectorizer.fit(self, docs)
         X_cnt = CountVectorizer.transform(self, docs)
         res = self._tfidf.fit_transform(X_cnt)
         if np.dtype(self.dtype) != np.float64:
             res = res.astype(self.dtype)
-        return res
+        return res if self.sparse_output else res.toarray()
 
     @property
     def idf_(self) -> Optional[np.ndarray]:
@@ -668,6 +673,7 @@ class TfidfVectorizer(CountVectorizer):
             "smooth_idf": self.smooth_idf,
             "sublinear_tf": self.sublinear_tf,
             "dtype": self.dtype,
+            "sparse_output": getattr(self, "sparse_output", True),
         }
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
@@ -697,6 +703,7 @@ class TfidfVectorizer(CountVectorizer):
         self.use_idf = state.get("use_idf", True)
         self.smooth_idf = state.get("smooth_idf", True)
         self.sublinear_tf = state.get("sublinear_tf", False)
+        self.sparse_output = state.get("sparse_output", True)
         self.device = self._model.device_ or target_dev
 
     def save(self, path: str) -> None:

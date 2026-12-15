@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "ochreml"
-version = "0.3.8-beta.14"
+version = "1.0.0-rc.1"
 dependencies = [
  "bytemuck",
  "libloading",
@@ -543,6 +543,21 @@ dependencies = [
  "rayon",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "ochreml-ffi"
+version = "1.0.0-rc.1"
+dependencies = [
+ "ochreml",
+]
+
+[[package]]
+name = "ochreml-py"
+version = "1.0.0-rc.1"
+dependencies = [
+ "ochreml",
+ "pyo3",
 ]
 
 [[package]]

@@ -19,22 +19,17 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Setup Python (for PyO3 build check)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Verify formatting, no-default-features checks, and package dry-run
+      - name: Verify pure-Rust formatting, clippy, feature matrix, and package dry-run
         run: |
           cargo fmt --check
-          cargo check --no-default-features
-          cargo test --lib --no-default-features nn::
-          cargo publish --dry-run --allow-dirty
+          cargo check -p ochreml --no-default-features
+          cargo clippy -p ochreml --all-targets --no-default-features
+          cargo test -p ochreml --lib --no-default-features
+          cargo test -p ochreml --lib --features wgpu
+          cargo package -p ochreml --allow-dirty
+          cargo publish -p ochreml --dry-run --allow-dirty
 
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --allow-dirty
+        run: cargo publish -p ochreml --allow-dirty

@@ -21,6 +21,9 @@ use crate::preprocessing::py_helpers::{
 };
 use crate::primitives::ElementwiseOp;
 use crate::primitives::stats_ops::apply_scalar_op;
+use crate::sparse::CsrMatrix;
+#[cfg(feature = "python")]
+use crate::sparse::py_buffers_to_csr;
 #[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
 #[cfg(feature = "python")]
@@ -1731,6 +1734,254 @@ impl LinearSVC {
         }
     }
 
+    fn solve_binary_sparse(
+        &self,
+        x: &CsrMatrix,
+        y_pm1: &[f64],
+        weights: &[f64],
+        cfg: SvmSolveConfig,
+    ) -> OchreResult<(Vec<f64>, f64, usize)> {
+        // LIBLINEAR Dual Coordinate Descent directly over CSR rows (O(nnz) per epoch, zero dense allocation).
+        let n = x.rows;
+        let p = x.cols;
+        let mut w = vec![0.0f64; p];
+        let mut b_w = 0.0f64;
+        let b_scale = if cfg.fit_intercept {
+            cfg.intercept_scaling
+        } else {
+            0.0
+        };
+        let b_sq = b_scale * b_scale;
+        let is_l2_loss = self.loss == "squared_hinge";
+
+        let mut alpha = vec![0.0f64; n];
+        let mut q_diag = vec![0.0f64; n];
+        let mut upper_bound = vec![0.0f64; n];
+        let mut diag_d = vec![0.0f64; n];
+
+        for i in 0..n {
+            let ci = cfg.c * weights[i];
+            let (_, vals) = x.row_slice(i);
+            let norm_sq: f64 = vals.iter().map(|&v| v * v).sum::<f64>() + b_sq;
+            if is_l2_loss {
+                let d_i = if ci > 0.0 { 0.5 / ci } else { 1e30 };
+                diag_d[i] = d_i;
+                q_diag[i] = norm_sq + d_i;
+                upper_bound[i] = f64::INFINITY;
+            } else {
+                diag_d[i] = 0.0;
+                q_diag[i] = norm_sq;
+                upper_bound[i] = ci;
+            }
+        }
+
+        let mut order: Vec<usize> = (0..n).collect();
+        let mut rng_state = cfg.random_state.unwrap_or(42) ^ 0x9E37_79B9_7F4A_7C15;
+        let mut n_iter = 0usize;
+
+        for iter in 0..cfg.max_iter {
+            n_iter = iter + 1;
+            for i in (1..n).rev() {
+                rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = rng_state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                let j = ((z ^ (z >> 31)) as usize) % (i + 1);
+                order.swap(i, j);
+            }
+
+            let mut pg_max_new = f64::NEG_INFINITY;
+            let mut pg_min_new = f64::INFINITY;
+
+            for &i in &order {
+                if upper_bound[i] <= 0.0 {
+                    continue;
+                }
+                let yi = y_pm1[i];
+                let (cols, vals) = x.row_slice(i);
+                let mut dot = b_w * b_scale;
+                for (&c, &v) in cols.iter().zip(vals.iter()) {
+                    dot += w[c] * v;
+                }
+                let g = yi * dot - 1.0 + diag_d[i] * alpha[i];
+                let pg = if alpha[i] == 0.0 {
+                    g.min(0.0)
+                } else if alpha[i] >= upper_bound[i] {
+                    g.max(0.0)
+                } else {
+                    g
+                };
+                pg_max_new = pg_max_new.max(pg);
+                pg_min_new = pg_min_new.min(pg);
+
+                if pg.abs() > 1e-12 && q_diag[i] > 0.0 {
+                    let old_a = alpha[i];
+                    let new_a = (old_a - g / q_diag[i]).clamp(0.0, upper_bound[i]);
+                    let delta = new_a - old_a;
+                    if delta.abs() > 0.0 {
+                        alpha[i] = new_a;
+                        let step = delta * yi;
+                        for (&c, &v) in cols.iter().zip(vals.iter()) {
+                            w[c] += step * v;
+                        }
+                        if cfg.fit_intercept {
+                            b_w += step * b_scale;
+                        }
+                    }
+                }
+            }
+
+            if pg_max_new - pg_min_new <= cfg.tol {
+                break;
+            }
+        }
+
+        let intercept = if cfg.fit_intercept {
+            b_w * b_scale
+        } else {
+            0.0
+        };
+        Ok((w, intercept, n_iter))
+    }
+
+    /// Fit LinearSVC directly on a sparse CSR matrix without densification (*≧ω≦*).
+    pub fn fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        validate_finite_y(y, x.rows)?;
+        validate_sample_weights(sample_weight, x.rows)?;
+
+        let classes = extract_sorted_classes(y);
+        if classes.len() < 2 {
+            return Err(OchreError::InsufficientClasses(classes.len()));
+        }
+        let y_idx = map_labels_to_indices(y, &classes)?;
+        let n_classes = classes.len();
+        let weights = build_effective_weights(
+            &y_idx,
+            n_classes,
+            &classes,
+            sample_weight,
+            self.class_weight_mode.as_deref(),
+            self.class_weight_map.as_deref(),
+        )?;
+
+        let cfg = SvmSolveConfig {
+            c: self.c,
+            tol: self.tol,
+            max_iter: self.max_iter,
+            fit_intercept: self.fit_intercept,
+            intercept_scaling: self.intercept_scaling,
+            random_state: self.random_state,
+        };
+        let p = x.cols;
+
+        if n_classes == 2 {
+            let y_pm1: Vec<f64> = y_idx
+                .iter()
+                .map(|&idx| if idx == 1 { 1.0 } else { -1.0 })
+                .collect();
+            let (w, b, n_iter) = self.solve_binary_sparse(x, &y_pm1, &weights, cfg)?;
+            self.coef_ = Some(Matrix::from_vec(1, p, w)?);
+            self.coef_packed_ = None;
+            self.intercept_ = Some(vec![b]);
+            self.n_iter_ = n_iter;
+        } else {
+            let results: Vec<OchreResult<(Vec<f64>, f64, usize)>> = (0..n_classes)
+                .into_par_iter()
+                .map(|cls_idx| {
+                    let y_pm1: Vec<f64> = y_idx
+                        .iter()
+                        .map(|&idx| if idx == cls_idx { 1.0 } else { -1.0 })
+                        .collect();
+                    self.solve_binary_sparse(x, &y_pm1, &weights, cfg)
+                })
+                .collect();
+
+            let mut coef_data = Vec::with_capacity(n_classes * p);
+            let mut intercepts = Vec::with_capacity(n_classes);
+            let mut max_n_iter = 0usize;
+            for res in results {
+                let (w, b, ni) = res?;
+                coef_data.extend_from_slice(&w);
+                intercepts.push(b);
+                max_n_iter = max_n_iter.max(ni);
+            }
+            self.coef_packed_ = None;
+            self.coef_ = Some(Matrix::from_vec(n_classes, p, coef_data)?);
+            self.intercept_ = Some(intercepts);
+            self.n_iter_ = max_n_iter;
+        }
+
+        self.classes_ = classes;
+        self.n_features_in_ = Some(p);
+        self.device_ = Some("cpu".to_string());
+        Ok(())
+    }
+
+    /// Compute decision function scores directly on a sparse CSR matrix (＾▽＾).
+    pub fn decision_function_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let coef = self.coef_.as_ref().ok_or(OchreError::NotFitted)?;
+        let intercept = self.intercept_.as_ref().ok_or(OchreError::NotFitted)?;
+        let n_features = self.n_features_in_.ok_or(OchreError::NotFitted)?;
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if x.cols != n_features {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: n_features,
+            });
+        }
+        let coef_t = coef.transpose();
+        let mut out = x.spmm_dense(&coef_t)?;
+        let k = intercept.len();
+        for r in 0..out.rows {
+            let row = &mut out.data[(r * k)..((r + 1) * k)];
+            for c in 0..k {
+                row[c] += intercept[c];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Predict class labels directly on a sparse CSR matrix (*≧ω≦*).
+    pub fn predict_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        if self.classes_.is_empty() {
+            return Err(OchreError::NotFitted);
+        }
+        let scores = self.decision_function_sparse(x)?;
+        if self.classes_.len() == 2 {
+            let c0 = self.classes_[0];
+            let c1 = self.classes_[1];
+            return Ok(scores
+                .data
+                .into_iter()
+                .map(|s| if s > 0.0 { c1 } else { c0 })
+                .collect());
+        }
+        let mut preds = Vec::with_capacity(x.rows);
+        for r in 0..x.rows {
+            let mut best_idx = 0;
+            let mut best_score = scores[(r, 0)];
+            for c in 1..scores.cols {
+                let s = scores[(r, c)];
+                if s > best_score {
+                    best_score = s;
+                    best_idx = c;
+                }
+            }
+            preds.push(self.classes_[best_idx]);
+        }
+        Ok(preds)
+    }
+
     pub fn decision_function(&self, x: &Matrix) -> OchreResult<Matrix> {
         let coef = self.coef_.as_ref().ok_or(OchreError::NotFitted)?;
         let intercept = self.intercept_.as_ref().ok_or(OchreError::NotFitted)?;
@@ -2280,6 +2531,57 @@ crate::pymethods_with_dit!(PyLinearSVC, LinearSVC, {
         let x_mat = buffer_to_pooled_matrix(py, &x)?;
         let y_vec = buffer_to_f64_1d(py, &y)?;
         Ok(self.inner.score(&x_mat, &y_vec)?)
+    }
+
+    #[pyo3(signature = (data, indices, indptr, n_rows, n_cols, y, sample_weight = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+        y: PyBuffer<f64>,
+        sample_weight: Option<PyBuffer<f64>>,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let y_vec = buffer_to_f64_1d(py, &y)?;
+        let sw_vec = match sample_weight {
+            Some(buf) => Some(buffer_to_f64_1d(py, &buf)?),
+            None => None,
+        };
+        self.inner.fit_sparse(&csr, &y_vec, sw_vec.as_deref())?;
+        Ok(())
+    }
+
+    pub fn decision_function_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.decision_function_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn predict_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let preds = self.inner.predict_sparse(&csr)?;
+        f64_slice_to_pybytes(py, &preds)
     }
 
     #[getter]

@@ -19,7 +19,7 @@ if "TPU_LIBRARY_PATH" not in _os.environ and "PJRT_PLUGIN_LIBRARY_PATH" not in _
     except Exception:
         pass
 
-__version__ = "0.3.8b14"
+__version__ = "1.0.0rc1"
 
 _DEFAULT_DEVICE: str = "auto"
 _DIT_MAGIC = b"DIT\x01"
@@ -336,6 +336,9 @@ __all__ = [
     "DecisionTreeRegressor",
     "save",
     "load",
+    "export_edge_c",
+    "export_edge_rust",
+    "export_onnx",
     "get_available_devices",
     "get_device_info",
     "get_default_device",
@@ -533,7 +536,10 @@ def get_device_info() -> Dict[str, str]:
 def save(model: Any, path: str) -> None:
     """
     Save any OchreML model into a compact binary '.dit' file (*≧ω≦*).
+    Automatically preserves `feature_names_in_` via a self-delimiting OMFN trailer when present.
     """
+    from ._utils import append_omfn_trailer
+
     path_str = _validate_dit_path(path)
     if hasattr(model, "save"):
         model.save(path_str)
@@ -542,18 +548,30 @@ def save(model: Any, path: str) -> None:
             f"Object of type {type(model).__name__} is not a valid OchreML model ( >_< )"
         )
 
+    names = getattr(model, "feature_names_in_", None)
+    if names is not None and len(names) > 0:
+        with open(path_str, "rb") as f:
+            raw = f.read()
+        wrapped = append_omfn_trailer(raw, names)
+        if wrapped != raw:
+            with open(path_str, "wb") as f:
+                f.write(wrapped)
+
 
 def load(path: str, device: Optional[str] = None) -> Any:
     """
     Load an OchreML model from a '.dit' file and automatically configure its target device (＾▽＾).
-    Supports both native '.dit' binary files and joblib/pickle '.dit' archives.
+    Supports both native '.dit' binary files and joblib/pickle '.dit' archives, stripping any
+    self-delimiting OMFN feature-names trailer before binary decoding.
     """
-    path_str = _validate_dit_path(path)
-    with open(path_str, "rb") as f:
-        header = f.read(5)
+    import io
+    from ._utils import attach_feature_names, read_dit_stripped
 
-    if len(header) >= 5 and header.startswith(_DIT_MAGIC):
-        tag = header[4]
+    path_str = _validate_dit_path(path)
+    data, feature_names = read_dit_stripped(path_str)
+
+    if len(data) >= 5 and data[:4] == _DIT_MAGIC:
+        tag = data[4]
         target_dev = device or get_default_device()
         entry = _DIT_TAG_REGISTRY.get(tag)
         if entry is None:
@@ -562,24 +580,22 @@ def load(path: str, device: Optional[str] = None) -> Any:
         mod = _importlib.import_module(mod_path, __name__)
         py_cls = getattr(mod, py_cls_name)
         if mode == "__load__":
-            return py_cls.load(path_str, target_dev)
-        with open(path_str, "rb") as f:
-            data = f.read()
+            obj = py_cls.load(path_str, target_dev)
+            return attach_feature_names(obj, feature_names)
         if mode in ("__nn__", "__rl__"):
-            return py_cls.from_dit_bytes(data, device=target_dev)
+            obj = py_cls.from_dit_bytes(data, device=target_dev)
+            return attach_feature_names(obj, feature_names)
         from . import _ochreml
 
         rust_cls = getattr(_ochreml, mode)
-        return py_cls._from_rust(rust_cls.from_bytes(data, target_dev), target_dev)
-
-    with open(path_str, "rb") as f:
-        data = f.read()
+        obj = py_cls._from_rust(rust_cls.from_bytes(data, target_dev), target_dev)
+        return attach_feature_names(obj, feature_names)
 
     # Fallback if the .dit file was written via joblib.dump or pickle.dump
     try:
         import joblib
 
-        obj = joblib.load(path_str)
+        obj = joblib.load(io.BytesIO(data))
     except Exception:
         import pickle
 
@@ -587,7 +603,128 @@ def load(path: str, device: Optional[str] = None) -> Any:
 
     if device is not None and hasattr(obj, "to"):
         obj.to(device)
-    return obj
+    return attach_feature_names(obj, feature_names)
+
+
+def _model_or_path_to_dit_bytes(model_or_path: Any) -> bytes:
+    """Resolve a `.dit` file path or fitted OchreML estimator into raw `.dit` bytes (＾▽＾)."""
+    if isinstance(model_or_path, (str, _os.PathLike)):
+        path_str = _validate_dit_path(str(model_or_path))
+        with open(path_str, "rb") as f:
+            return f.read()
+    if hasattr(model_or_path, "to_dit_bytes") and callable(model_or_path.to_dit_bytes):
+        return bytes(model_or_path.to_dit_bytes())
+    if hasattr(model_or_path, "_model") and hasattr(model_or_path._model, "to_bytes"):
+        return bytes(model_or_path._model.to_bytes())
+    if hasattr(model_or_path, "to_bytes") and callable(model_or_path.to_bytes):
+        return bytes(model_or_path.to_bytes())
+    raise TypeError(
+        f"Expected a '.dit' file path or fitted OchreML model, got {type(model_or_path).__name__} ( >_< )"
+    )
+
+
+def export_edge_c(
+    model_or_path: Any,
+    out_path: Optional[str] = None,
+    prefix: str = "ochreml",
+) -> str:
+    """
+    Export a fitted OchreML model (or '.dit' path) to a zero-heap C99 header (*≧ω≦*).
+
+    Parameters
+    ----------
+    model_or_path : str, PathLike, or OchreML estimator
+        Fitted model or path to a `.dit` file.
+    out_path : str or None, default=None
+        Optional destination path (e.g. `"model.h"`). If provided, writes the generated header.
+    prefix : str, default="ochreml"
+        C symbol and macro prefix (e.g. `"ochreml"` -> `ochreml_predict`).
+
+    Returns
+    -------
+    code : str
+        Generated self-contained C99 header source code.
+    """
+    from ._ochreml import _export_edge_c_bytes
+
+    dit_bytes = _model_or_path_to_dit_bytes(model_or_path)
+    code = _export_edge_c_bytes(dit_bytes, prefix=str(prefix))
+    if out_path is not None:
+        with open(str(out_path), "w", encoding="utf-8") as f:
+            f.write(code)
+    return code
+
+
+def export_edge_rust(
+    model_or_path: Any,
+    out_path: Optional[str] = None,
+) -> str:
+    """
+    Export a fitted OchreML model (or '.dit' path) to a zero-heap `#![no_std]` Rust file (＾▽＾).
+
+    Parameters
+    ----------
+    model_or_path : str, PathLike, or OchreML estimator
+        Fitted model or path to a `.dit` file.
+    out_path : str or None, default=None
+        Optional destination path (e.g. `"model.rs"`). If provided, writes the generated Rust code.
+
+    Returns
+    -------
+    code : str
+        Generated self-contained `#![no_std]` Rust source code.
+    """
+    from ._ochreml import _export_edge_rust_bytes
+
+    dit_bytes = _model_or_path_to_dit_bytes(model_or_path)
+    code = _export_edge_rust_bytes(dit_bytes)
+    if out_path is not None:
+        with open(str(out_path), "w", encoding="utf-8") as f:
+            f.write(code)
+    return code
+
+
+def export_onnx(
+    model_or_path: Any,
+    out_path: str,
+    opset: int = 15,
+) -> Dict[str, Any]:
+    """
+    Export a fitted OchreML model (or '.dit' path) to a standard ONNX protobuf file (o´∀｀o).
+    Pure-Rust zero-dependency encoder supporting opset 15+ and `ai.onnx.ml` opset 3.
+
+    Parameters
+    ----------
+    model_or_path : str, PathLike, or OchreML estimator
+        Fitted model or path to a `.dit` file.
+    out_path : str
+        Destination `.onnx` file path.
+    opset : int, default=15
+        Target default ONNX opset version (>= 15).
+
+    Returns
+    -------
+    report : dict
+        Export summary (`out_path`, `size_bytes`, `opset`, `uses_ml_domain`, `nodes`, `inputs`, `outputs`).
+    """
+    from ._ochreml import _export_onnx_bytes
+
+    dit_bytes = _model_or_path_to_dit_bytes(model_or_path)
+    onnx_bytes, used_opset, uses_ml, node_count, inputs, outputs = _export_onnx_bytes(
+        dit_bytes, opset=int(opset)
+    )
+    out_str = str(out_path)
+    with open(out_str, "wb") as f:
+        f.write(onnx_bytes)
+    return {
+        "out_path": out_str,
+        "size_bytes": len(onnx_bytes),
+        "opset": int(used_opset),
+        "uses_ml_domain": bool(uses_ml),
+        "nodes": int(node_count),
+        "inputs": list(inputs),
+        "outputs": list(outputs),
+    }
 
 
 def __getattr__(name: str) -> Any:

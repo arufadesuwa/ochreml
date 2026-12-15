@@ -1,0 +1,53 @@
+---
+title: Sparse Matrices & Native DataFrames
+description: Zero-copy scipy.sparse CSR/CSC pipelines and native Pandas, Polars, and PyArrow DataFrame ingest with automatic feature_names_in_ tracking.
+---
+
+OchreML supports high-dimensional sparse matrices and zero-dependency DataFrame ingestion directly across Classical ML estimators without manual `.toarray()` or `.to_numpy()` conversions. `(＾▽＾)`
+
+## Zero-Copy Sparse Matrix Support (CSR / CSC)
+
+Passing a `scipy.sparse.csr_matrix` or `csc_matrix` (including `csr_array` / `csc_array`) reads `data`, `indices`, and `indptr` directly through the Python Buffer Protocol into OchreML's native Rust `CsrMatrix` engine without densifying the matrix in RAM.
+
+### Sparse-Accelerated Estimators & Vectorizers
+
+- **Linear Models & SVM:** `Ridge`, `RidgeClassifier`, `LogisticRegression`, `LinearSVC` (matrix-free CG with weighted centering, sparse L-BFGS, and LIBLINEAR Dual Coordinate Descent)
+- **Naive Bayes:** `MultinomialNB`, `BernoulliNB`, `ComplementNB`
+- **Dimensionality Reduction:** `TruncatedSVD` (sparse randomized SVD)
+- **Feature Extraction & Encoding:** `TfidfVectorizer` (`sparse_output=True` default) and `OneHotEncoder(sparse_output=True)`
+
+```python
+from ochreml.feature_extraction.text import TfidfVectorizer
+from ochreml.linear_model import LogisticRegression
+from ochreml.pipeline import make_pipeline
+
+pipe = make_pipeline(
+    TfidfVectorizer(max_features=20000, sparse_output=True),
+    LogisticRegression(C=1.0),
+)
+pipe.fit(train_texts, train_labels)
+preds = pipe.predict(test_texts)
+```
+
+## Native DataFrame Ingest & `feature_names_in_`
+
+You can pass **Pandas DataFrames**, **Polars DataFrames**, **PyArrow Tables**, or any object implementing the Arrow C Data Interface (`__arrow_c_array__` / `__arrow_c_stream__`) or DataFrame Interchange Protocol (`__dataframe__`) directly to `fit()`, `predict()`, `transform()`, and `score()`.
+
+- OchreML automatically extracts and stores `feature_names_in_` during `fit()`.
+- During `predict()` / `transform()`, incoming DataFrames are validated for column count, column names, and column order.
+- Saving a model to `.dit` preserves `feature_names_in_` inside a self-delimiting `OMFN` metadata trailer so `ochreml explain model.dit` displays real column names automatically. `(*≧ω≦*)`
+
+```python
+import polars as pl
+from ochreml import Ridge, save, load
+
+df_train = pl.DataFrame({"age": [25.0, 40.0, 35.0], "income": [50.0, 90.0, 75.0]})
+y = pl.Series("target", [1.0, 3.0, 2.2])
+
+model = Ridge(alpha=0.5).fit(df_train, y)
+print(model.feature_names_in_)  # ['age', 'income']
+
+save(model, "salary_ridge.dit")
+reloaded = load("salary_ridge.dit")
+print(reloaded.feature_names_in_)
+```

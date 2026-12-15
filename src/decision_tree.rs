@@ -1760,14 +1760,16 @@ mod tests {
         }
         let x = Matrix::from_2d(&rows).unwrap();
 
-        let mut clf = DecisionTreeClassifier::new(
+        let Ok(mut clf) = DecisionTreeClassifier::new(
             Some("gini".to_string()),
             Some(3),
             None,
             None,
             Some("wgpu".to_string()),
-        )
-        .unwrap();
+        ) else {
+            // Skip gracefully when wgpu feature is disabled or no hardware GPU is present.
+            return;
+        };
         clf.fit(&x, &y_cls).unwrap();
         assert!(clf.score(&x, &y_cls).unwrap() > 0.98);
 

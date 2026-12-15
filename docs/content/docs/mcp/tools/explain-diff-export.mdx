@@ -1,0 +1,52 @@
+---
+title: explain, diff_dit & export
+description: MCP tools for feature explainability, side-by-side .dit model diffs, and ONNX / TinyML edge export inside the --root sandbox.
+---
+
+Three new MCP tools expose Milestone 9 explainability, diffing, and edge/ONNX export to AI coding and data agents over strict zero-stdout JSON-RPC 2.0 (`stdio`). Every path argument is verified against `--root` containment and `.dit` extension guardrails. `(*≧ω≦*)`
+
+## `ochreml_explain`
+
+Return ranked feature importances or coefficients from a `.dit` model inside `--root`:
+
+```json
+{
+  "name": "ochreml_explain",
+  "arguments": {
+    "path": "models/ridge.dit",
+    "top_k": 10
+  }
+}
+```
+
+## `ochreml_diff_dit`
+
+Compare two `.dit` models across structure, size, metadata changes, and optional labeled dataset evaluation:
+
+```json
+{
+  "name": "ochreml_diff_dit",
+  "arguments": {
+    "path_a": "models/v1.dit",
+    "path_b": "models/v2.dit",
+    "data_path": "data/val.csv",
+    "target": "label"
+  }
+}
+```
+
+## `ochreml_export`
+
+Export a `.dit` model to ONNX (`onnx`), zero-heap C99 header (`c-header`), or `#![no_std]` Rust (`rust-nostd`) inside `--root`:
+
+```json
+{
+  "name": "ochreml_export",
+  "arguments": {
+    "model_path": "models/ridge.dit",
+    "format": "onnx",
+    "out_path": "exports/ridge.onnx",
+    "opset": 15
+  }
+}
+```

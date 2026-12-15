@@ -18,7 +18,13 @@ from ._ochreml import (
     MLPRegressor as _RustMLPRegressor,
 )
 from ._preproc_utils import bytes_to_f64_2d, validate_dit_path
-from ._utils import process_features, process_target
+from ._utils import (
+    attach_feature_names,
+    process_features,
+    process_target,
+    read_dit_stripped,
+    save_dit_with_metadata,
+)
 
 
 def _resolve_device(device: Optional[str]) -> str:
@@ -47,8 +53,8 @@ def _normalize_batch_size(batch_size: Union[str, int, None]) -> Optional[int]:
     )
 
 
-def _prep_x(X: Any) -> Any:
-    is_buf, X_data = process_features(X)
+def _prep_x(X: Any, estimator: Any = None, reset: bool = False) -> Any:
+    is_buf, X_data = process_features(X, estimator=estimator, reset=reset)
     if is_buf:
         return X_data
     return np.asarray(X_data, dtype=np.float64)
@@ -112,7 +118,7 @@ class _BaseMlpMixin:
         path : str
             Destination file path ending with `.dit`.
         """
-        self._model.save(validate_dit_path(path))
+        save_dit_with_metadata(validate_dit_path(path), self._model.to_bytes(), self)
 
     @classmethod
     def _from_rust(cls, rust_model: Any, device: Optional[str] = None) -> Any:
@@ -145,12 +151,13 @@ class _BaseMlpMixin:
             if cls is MLPClassifier
             else _RustMLPRegressor
         )
-        rust_model = rust_cls.load(validate_dit_path(path), target_dev)
+        raw, feature_names = read_dit_stripped(validate_dit_path(path))
+        rust_model = rust_cls.from_bytes(raw, target_dev)
         obj = cls.__new__(cls)
         obj._model = rust_model
         obj.device = target_dev
         obj._sync_params_from_rust()
-        return obj
+        return attach_feature_names(obj, feature_names)
 
     def to(self, device: str) -> Any:
         """
@@ -342,7 +349,7 @@ class MLPClassifier(_BaseMlpMixin):
 
     def fit(self, X: Any, y: Any) -> "MLPClassifier":
         """Fit the model to data matrix X and target(s) y (*≧ω≦*)."""
-        self._model.fit_buffer(_prep_x(X), _prep_y_1d(y))
+        self._model.fit_buffer(_prep_x(X, self, True), _prep_y_1d(y))
         return self
 
     def partial_fit(
@@ -350,27 +357,31 @@ class MLPClassifier(_BaseMlpMixin):
     ) -> "MLPClassifier":
         """Update the model with a single iteration over the given data."""
         cls_list = None if classes is None else [float(c) for c in classes]
-        self._model.partial_fit_buffer(_prep_x(X), _prep_y_1d(y), classes=cls_list)
+        self._model.partial_fit_buffer(
+            _prep_x(X, self, not hasattr(self, "feature_names_in_")),
+            _prep_y_1d(y),
+            classes=cls_list,
+        )
         return self
 
     def predict(self, X: Any) -> Any:
         """Predict using the multi-layer perceptron classifier."""
-        raw = self._model.predict_buffer(_prep_x(X))
+        raw = self._model.predict_buffer(_prep_x(X, self, False))
         return np.frombuffer(raw, dtype=np.float64).copy()
 
     def predict_proba(self, X: Any) -> Any:
         """Probability estimates."""
-        rows, cols, raw = self._model.predict_proba_buffer(_prep_x(X))
+        rows, cols, raw = self._model.predict_proba_buffer(_prep_x(X, self, False))
         return bytes_to_f64_2d(rows, cols, raw)
 
     def predict_log_proba(self, X: Any) -> Any:
         """Return the logarithm of probability estimates."""
-        rows, cols, raw = self._model.predict_log_proba_buffer(_prep_x(X))
+        rows, cols, raw = self._model.predict_log_proba_buffer(_prep_x(X, self, False))
         return bytes_to_f64_2d(rows, cols, raw)
 
     def score(self, X: Any, y: Any) -> float:
         """Return the mean accuracy on the given test data and labels."""
-        return float(self._model.score_buffer(_prep_x(X), _prep_y_1d(y)))
+        return float(self._model.score_buffer(_prep_x(X, self, False), _prep_y_1d(y)))
 
     @property
     def classes_(self) -> Optional[Any]:

@@ -929,13 +929,19 @@ def test_smollm2_135m_memory_footprint_bf16_and_q4k(tmp_path: Path):
 
     def _probe(quant_arg: Optional[str]) -> Dict[str, Any]:
         code = (
-            "import json, resource, sys; "
+            "import json, os, resource, sys; "
             "from ochreml.nn import CausalLM; "
             f"m = CausalLM.from_pretrained({str(model_dir)!r}, device='cpu', dtype='bf16', "
             f"quant={quant_arg!r}, max_seq_len=128, kv_dtype='f16'); "
-            "rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; "
-            "div = 1048576.0 if sys.platform == 'darwin' else 1024.0; "
-            "print(json.dumps({'weight_mb': m.weight_bytes() / 1048576.0, 'peak_rss_mb': rss / div, 'tie': m.tie_word_embeddings}))"
+            "peak_mb = None\n"
+            "if sys.platform.startswith('linux') and os.path.exists('/proc/self/status'):\n"
+            "    for line in open('/proc/self/status'):\n"
+            "        if line.startswith('VmHWM:'):\n"
+            "            peak_mb = float(line.split()[1]) / 1024.0; break\n"
+            "if peak_mb is None:\n"
+            "    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; "
+            "    peak_mb = rss / (1048576.0 if sys.platform == 'darwin' else 1024.0)\n"
+            "print(json.dumps({'weight_mb': m.weight_bytes() / 1048576.0, 'peak_rss_mb': peak_mb, 'tie': m.tie_word_embeddings}))"
         )
         proc = subprocess.run(
             [sys.executable, "-c", code],

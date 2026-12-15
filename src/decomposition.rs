@@ -17,6 +17,9 @@ use crate::preprocessing::py_helpers::{
 };
 #[cfg(feature = "python")]
 use crate::pymethods_with_dit;
+use crate::sparse::CsrMatrix;
+#[cfg(feature = "python")]
+use crate::sparse::py_buffers_to_csr;
 #[cfg(feature = "python")]
 use pyo3::buffer::PyBuffer;
 #[cfg(feature = "python")]
@@ -1506,6 +1509,139 @@ impl TruncatedSVD {
         self.transform(x)
     }
 
+    fn randomized_svd_sparse(&self, x: &CsrMatrix, k: usize) -> OchreResult<(Vec<f64>, Matrix)> {
+        let n = x.rows;
+        let p = x.cols;
+        let oversampling = 10usize;
+        let l = (k + oversampling).min(p).min(n);
+
+        let mut rng = SplitMix64::new(self.random_state);
+        let mut omega_data = Vec::with_capacity(p * l);
+        for _ in 0..(p * l) {
+            omega_data.push(rng.next_standard_normal());
+        }
+        let omega = Matrix::from_vec(p, l, omega_data)?;
+
+        let mut q = x.spmm_dense(&omega)?;
+        mgs_orthonormalize(&mut q);
+
+        for _ in 0..self.n_iter {
+            let mut z = x.spmm_t_dense(&q)?;
+            mgs_orthonormalize(&mut z);
+            q = x.spmm_dense(&z)?;
+            mgs_orthonormalize(&mut q);
+        }
+
+        // B = Q^T * X -> (l x p), computed as (X^T * Q)^T via spmm_t_dense
+        let b_t = x.spmm_t_dense(&q)?; // (p x l)
+        let b = b_t.transpose(); // (l x p)
+        let gram_ll = Backend::Cpu.matmul(&b, &b_t)?;
+        let eig = Backend::Cpu.small_sym_eig_svd(&gram_ll)?;
+
+        let singular_values: Vec<f64> = eig
+            .eigenvalues
+            .iter()
+            .take(k)
+            .map(|&lam| lam.max(0.0).sqrt())
+            .collect();
+
+        // V_cols = B^T * U_b -> (p x l)
+        let mut v_cols = Backend::Cpu.matmul(&b_t, &eig.eigenvectors)?;
+        let s_max = singular_values.first().copied().unwrap_or(0.0);
+        let tol = 1e-12 * s_max.max(1e-30);
+        for (col, &s) in singular_values.iter().enumerate().take(k) {
+            if s > tol {
+                let inv_s = 1.0 / s;
+                for r in 0..p {
+                    v_cols.data[r * l + col] *= inv_s;
+                }
+            } else {
+                for r in 0..p {
+                    v_cols.data[r * l + col] = 0.0;
+                }
+            }
+        }
+        let components = extract_components_from_v_cols(&v_cols, k)?;
+        Ok((singular_values, components))
+    }
+
+    /// Fit TruncatedSVD directly on a sparse CSR matrix using randomized SVD without densification (*≧ω≦*).
+    pub fn fit_sparse(&mut self, x: &CsrMatrix) -> OchreResult<()> {
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        let n = x.rows;
+        let p = x.cols;
+        if self.n_components > p {
+            return Err(OchreError::InvalidParameter(format!(
+                "n_components ({}) must be <= n_features ({}) ( >_< )",
+                self.n_components, p
+            )));
+        }
+        let k = self.n_components.min(n).min(p);
+        let (singular_values, components) = self.randomized_svd_sparse(x, k)?;
+
+        // Compute exact ddof=0 total variance directly from CSR non-zeros (O(nnz), O(p) RAM)
+        let mut col_sum = vec![0.0f64; p];
+        let mut col_sq = vec![0.0f64; p];
+        for (&c, &v) in x.indices.iter().zip(x.data.iter()) {
+            col_sum[c] += v;
+            col_sq[c] += v * v;
+        }
+        let inv_n = 1.0 / (n as f64);
+        let total_var: f64 = (0..p)
+            .map(|j| {
+                let mean = col_sum[j] * inv_n;
+                (col_sq[j] * inv_n - mean * mean).max(0.0)
+            })
+            .sum();
+
+        let comp_t = components.transpose();
+        let x_transformed = x.spmm_dense(&comp_t)?;
+        let exp_var = Backend::Cpu.col_reduce_stats(&x_transformed, None)?.var;
+        let exp_var_ratio: Vec<f64> = exp_var
+            .iter()
+            .map(|&v| if total_var > 0.0 { v / total_var } else { 0.0 })
+            .collect();
+
+        self.components_ = Some(components);
+        self.explained_variance_ = Some(exp_var);
+        self.explained_variance_ratio_ = Some(exp_var_ratio);
+        self.singular_values_ = Some(singular_values);
+        self.n_features_in_ = Some(p);
+        self.device_ = Some("cpu".to_string());
+        self.rebuild_transform_cache();
+        Ok(())
+    }
+
+    /// Project a sparse CSR matrix onto fitted singular components without densification (＾▽＾).
+    pub fn transform_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let expected = self.n_features_in_.ok_or(OchreError::NotFitted)?;
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if x.cols != expected {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected,
+            });
+        }
+        let components = self.components_.as_ref().ok_or(OchreError::NotFitted)?;
+        match self.comp_t_.as_ref() {
+            Some(comp_t) => x.spmm_dense(comp_t),
+            None => {
+                let comp_t = components.transpose();
+                x.spmm_dense(&comp_t)
+            }
+        }
+    }
+
+    /// Fit and transform a sparse CSR matrix in one call (*≧ω≦*).
+    pub fn fit_transform_sparse(&mut self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        self.fit_sparse(x)?;
+        self.transform_sparse(x)
+    }
+
     pub fn inverse_transform(&self, x: &Matrix) -> OchreResult<Matrix> {
         let components = self.components_.as_ref().ok_or(OchreError::NotFitted)?;
         if x.rows == 0 || x.cols == 0 {
@@ -1641,6 +1777,48 @@ pymethods_with_dit!(PyTruncatedSVD, TruncatedSVD, {
     ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
         let mat = buffer_to_pooled_matrix(py, &x)?;
         let out = self.inner.fit_transform(&mat)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn fit_sparse(
+        &mut self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<()> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        self.inner.fit_sparse(&csr)?;
+        Ok(())
+    }
+
+    pub fn transform_sparse<'py>(
+        &self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.transform_sparse(&csr)?;
+        matrix_to_pybytes(py, &out)
+    }
+
+    pub fn fit_transform_sparse<'py>(
+        &mut self,
+        py: Python<'py>,
+        data: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        indptr: &Bound<'_, PyAny>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> PyResult<(usize, usize, Bound<'py, PyBytes>)> {
+        let csr = py_buffers_to_csr(py, data, indices, indptr, n_rows, n_cols)?;
+        let out = self.inner.fit_transform_sparse(&csr)?;
         matrix_to_pybytes(py, &out)
     }
 

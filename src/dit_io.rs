@@ -646,6 +646,152 @@ impl<R: std::io::Read> StreamReader<R> {
     }
 }
 
+/// Trailing magic bytes for self-delimiting OchreML feature names metadata (`OMFN`) (＾ω＾).
+/// Layout at EOF: `[original_payload][utf8_json_array][u32_le json_len][b"OMFN"]`.
+pub const OMFN_MAGIC: &[u8; 4] = b"OMFN";
+
+fn encode_json_str_array(names: &[String]) -> Vec<u8> {
+    let mut out = String::from("[");
+    for (idx, s) in names.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out.into_bytes()
+}
+
+fn decode_json_str_array(raw: &str) -> Option<Vec<String>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    skip_ws(&mut i);
+    if i >= bytes.len() || bytes[i] != b'[' {
+        return None;
+    }
+    i += 1;
+    let mut result = Vec::new();
+    skip_ws(&mut i);
+    if i < bytes.len() && bytes[i] == b']' {
+        return Some(result);
+    }
+    loop {
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let mut s = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                i += 1;
+                break;
+            }
+            if b == b'\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                match bytes[i] {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'u' => {
+                        if i + 4 >= bytes.len() {
+                            return None;
+                        }
+                        let hex = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        s.push(char::from_u32(code)?);
+                        i += 4;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            } else {
+                let ch = raw[i..].chars().next()?;
+                s.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        result.push(s);
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+        } else if bytes[i] == b']' {
+            i += 1;
+            skip_ws(&mut i);
+            if i == bytes.len() {
+                return Some(result);
+            }
+            return None;
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Appends a self-delimiting `OMFN` feature-name trailer to a `.dit` payload (＾▽＾).
+pub fn append_omfn_trailer(payload: &[u8], feature_names: &[String]) -> Vec<u8> {
+    let (clean_payload, _) = strip_omfn_trailer(payload);
+    let json_bytes = encode_json_str_array(feature_names);
+    let mut out = Vec::with_capacity(clean_payload.len() + json_bytes.len() + 8);
+    out.extend_from_slice(clean_payload);
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(OMFN_MAGIC);
+    out
+}
+
+/// Strips a self-delimiting `OMFN` trailer from `.dit` bytes before passing to `from_bytes` (*≧ω≦*).
+/// Always returns `(clean_payload, Option<feature_names>)`.
+pub fn strip_omfn_trailer(bytes: &[u8]) -> (&[u8], Option<Vec<String>>) {
+    if bytes.len() < 8 || &bytes[bytes.len() - 4..] != OMFN_MAGIC {
+        return (bytes, None);
+    }
+    let len_offset = bytes.len() - 8;
+    let mut len_arr = [0u8; 4];
+    len_arr.copy_from_slice(&bytes[len_offset..len_offset + 4]);
+    let json_len = u32::from_le_bytes(len_arr) as usize;
+    if json_len > len_offset {
+        return (bytes, None);
+    }
+    let json_start = len_offset - json_len;
+    let Ok(json_str) = std::str::from_utf8(&bytes[json_start..len_offset]) else {
+        return (bytes, None);
+    };
+    match decode_json_str_array(json_str) {
+        Some(names) => (&bytes[..json_start], Some(names)),
+        None => (bytes, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,5 +909,24 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_omfn_trailer_append_and_strip_roundtrip() {
+        let base = b"DIT\x01\x01payload-bytes-123";
+        let names = vec![
+            "age".to_string(),
+            "income \"usd\"".to_string(),
+            "city\\code".to_string(),
+        ];
+        let wrapped = append_omfn_trailer(base, &names);
+        let (stripped, parsed) = strip_omfn_trailer(&wrapped);
+        assert_eq!(stripped, base);
+        assert_eq!(parsed, Some(names));
+
+        // Legacy payload without trailer passes through unchanged
+        let (legacy_stripped, legacy_names) = strip_omfn_trailer(base);
+        assert_eq!(legacy_stripped, base);
+        assert_eq!(legacy_names, None);
     }
 }

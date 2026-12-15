@@ -236,11 +236,11 @@ fn sample_feature_subset(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FlatClfNode {
-    feature_or_offset: u32,
-    left: u32,
-    right: u32,
-    threshold: f64,
+pub(crate) struct FlatClfNode {
+    pub(crate) feature_or_offset: u32,
+    pub(crate) left: u32,
+    pub(crate) right: u32,
+    pub(crate) threshold: f64,
 }
 
 #[inline]
@@ -487,11 +487,11 @@ fn predict_flat_clf_proba<'a>(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FlatRegNode {
-    feature: u32,
-    left: u32,
-    right: u32,
-    value_or_threshold: f64,
+pub(crate) struct FlatRegNode {
+    pub(crate) feature: u32,
+    pub(crate) left: u32,
+    pub(crate) right: u32,
+    pub(crate) value_or_threshold: f64,
 }
 
 #[inline]
@@ -3888,6 +3888,19 @@ impl RandomForestClassifier {
             core,
         })
     }
+
+    pub fn n_features_in(&self) -> Option<usize> {
+        self.core.n_features_in_
+    }
+
+    pub(crate) fn export_flat_data(&self) -> (&[FlatClfNode], &[usize], &[f64], &[f64]) {
+        (
+            &self.core.flat_nodes,
+            &self.core.flat_roots,
+            &self.core.flat_probs,
+            &self.core.classes_,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4031,6 +4044,14 @@ impl RandomForestRegressor {
             device_: core.device_.clone(),
             core,
         })
+    }
+
+    pub fn n_features_in(&self) -> Option<usize> {
+        self.core.n_features_in_
+    }
+
+    pub(crate) fn export_flat_data(&self) -> (&[FlatRegNode], &[usize]) {
+        (&self.core.flat_nodes, &self.core.flat_roots)
     }
 }
 

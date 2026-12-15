@@ -1566,6 +1566,24 @@ impl MLPClassifier {
             classes_,
         })
     }
+
+    pub fn n_features_in(&self) -> Option<usize> {
+        self.state.as_ref().map(|s| s.n_features_in)
+    }
+
+    pub fn activation_name(&self) -> &str {
+        &self.config.activation
+    }
+
+    pub fn classes(&self) -> Option<&[f64]> {
+        self.classes_.as_deref()
+    }
+
+    pub fn coefs_and_intercepts(&self) -> Option<(&[Matrix], &[Vec<f64>])> {
+        self.state
+            .as_ref()
+            .map(|s| (s.coefs.as_slice(), s.intercepts.as_slice()))
+    }
 }
 
 // =========================================================================
@@ -1788,6 +1806,24 @@ impl MLPRegressor {
             device_,
             state,
         })
+    }
+
+    pub fn n_features_in(&self) -> Option<usize> {
+        self.state.as_ref().map(|s| s.n_features_in)
+    }
+
+    pub fn n_outputs(&self) -> Option<usize> {
+        self.state.as_ref().map(|s| s.n_outputs)
+    }
+
+    pub fn activation_name(&self) -> &str {
+        &self.config.activation
+    }
+
+    pub fn coefs_and_intercepts(&self) -> Option<(&[Matrix], &[Vec<f64>])> {
+        self.state
+            .as_ref()
+            .map(|s| (s.coefs.as_slice(), s.intercepts.as_slice()))
     }
 }
 

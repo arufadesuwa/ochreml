@@ -214,6 +214,48 @@ _TOOLS_SCHEMA: List[Dict[str, Any]] = [
             "required": ["model", "data_path", "out_path"],
         },
     },
+    {
+        "name": "ochreml_explain",
+        "description": "Explain a fitted .dit model by returning ranked feature importances or coefficients (using feature_names_in_ when available).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to .dit model file inside --root"},
+                "top_k": {"type": "integer", "description": "Optional limit on number of top features returned"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "ochreml_diff_dit",
+        "description": "Compare two .dit models across model type, tag, size, metadata/hyperparameters, and optional side-by-side dataset evaluation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path_a": {"type": "string", "description": "Path to first .dit model inside --root"},
+                "path_b": {"type": "string", "description": "Path to second .dit model inside --root"},
+                "data_path": {"type": "string", "description": "Optional labeled dataset path inside --root"},
+                "target": {"type": "string", "description": "Optional target column name (required with data_path)"},
+                "task": {"type": "string", "enum": ["auto", "classification", "regression"], "default": "auto"},
+            },
+            "required": ["path_a", "path_b"],
+        },
+    },
+    {
+        "name": "ochreml_export",
+        "description": "Export a .dit model to ONNX (.onnx), zero-heap C99 header (c-header), or #![no_std] Rust (rust-nostd) inside --root.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model_path": {"type": "string", "description": "Path to source .dit model inside --root"},
+                "format": {"type": "string", "enum": ["onnx", "c-header", "rust-nostd"]},
+                "out_path": {"type": "string", "description": "Destination output file path inside --root"},
+                "opset": {"type": "integer", "default": 15},
+                "prefix": {"type": "string", "default": "ochreml"},
+            },
+            "required": ["model_path", "format", "out_path"],
+        },
+    },
 ]
 
 _RESOURCES_LIST: List[Dict[str, Any]] = [
@@ -425,6 +467,38 @@ class OchreMCPServer:
                 seed=int(args.get("seed", 42)),
                 save_safetensors=st_path,
                 progress_cb=None,
+            )
+
+        if name == "ochreml_explain":
+            model_path = self._resolve_contained(args["path"], require_dit=True)
+            top_k = int(args["top_k"]) if args.get("top_k") is not None else None
+            return _ops.op_explain(model_path, top_k=top_k)
+
+        if name == "ochreml_diff_dit":
+            path_a = self._resolve_contained(args["path_a"], require_dit=True)
+            path_b = self._resolve_contained(args["path_b"], require_dit=True)
+            data_path = (
+                self._resolve_contained(args["data_path"])
+                if args.get("data_path") is not None
+                else None
+            )
+            return _ops.op_diff_dit(
+                path_a=path_a,
+                path_b=path_b,
+                data_path=data_path,
+                target=args.get("target"),
+                task=args.get("task", "auto"),
+            )
+
+        if name == "ochreml_export":
+            model_path = self._resolve_contained(args["model_path"], require_dit=True)
+            out_path = self._resolve_contained(args["out_path"])
+            return _ops.op_export(
+                model_path=model_path,
+                fmt=args["format"],
+                out_path=out_path,
+                opset=int(args.get("opset", 15)),
+                prefix=str(args.get("prefix", "ochreml")),
             )
 
         raise ValueError(f"Unknown MCP tool '{name}' ( >_< )")

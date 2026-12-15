@@ -146,6 +146,42 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_explain(args: argparse.Namespace) -> int:
+    res = _ops.op_explain(args.model, top_k=args.top_k)
+    _emit(res, args.json, title="OchreML Model Explainability (＾▽＾)")
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    res = _ops.op_diff_dit(
+        args.model_a,
+        args.model_b,
+        data_path=args.data,
+        target=args.target,
+        task=args.task,
+    )
+    _emit(res, args.json, title="OchreML .dit Model Diff (o´∀｀o)")
+    return 0
+
+
+def _cmd_catalog(args: argparse.Namespace) -> int:
+    res = _ops.op_catalog_filtered(category=args.category, search=args.search)
+    _emit(res, args.json, title="OchreML API Catalog (*≧ω≦*)")
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    res = _ops.op_export(
+        model_path=args.model,
+        fmt=args.format,
+        out_path=args.out,
+        opset=args.opset,
+        prefix=args.prefix,
+    )
+    _emit(res, args.json, title="OchreML Model Export Complete (*^▽^*)")
+    return 0
+
+
 def _cmd_chat(args: argparse.Namespace) -> int:
     """Interactive REPL or one-shot chat with a `.dit`, `.gguf`, or HuggingFace LLM (＾▽＾)."""
     model = _ops.op_load_llm(
@@ -801,6 +837,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="Start zero-dependency OchreML MCP server over stdio")
     p_mcp.add_argument("--root", default=None, help="Allowed root directory for file operations")
     p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_exp = sub.add_parser("explain", help="Explain a .dit model via feature importances or coefficients")
+    p_exp.add_argument("model", help="Path to .dit model file")
+    p_exp.add_argument("--top-k", type=int, default=None, help="Limit output to top-K features")
+    _add_json_flag(p_exp)
+    p_exp.set_defaults(func=_cmd_explain)
+
+    p_diff = sub.add_parser("diff", help="Compare two .dit model files (metadata, size, and optional eval)")
+    p_diff.add_argument("model_a", help="Path to first .dit model file")
+    p_diff.add_argument("model_b", help="Path to second .dit model file")
+    p_diff.add_argument("--data", default=None, help="Optional labeled dataset for side-by-side evaluation")
+    p_diff.add_argument("--target", default=None, help="Target column name when --data is provided")
+    p_diff.add_argument("--task", default="auto", choices=["auto", "classification", "regression"])
+    _add_json_flag(p_diff)
+    p_diff.set_defaults(func=_cmd_diff)
+
+    p_cat = sub.add_parser("catalog", help="Browse OchreML Classical ML, NN, and RL catalog")
+    p_cat.add_argument(
+        "--category",
+        default="all",
+        choices=["all", "classical", "nn", "rl"],
+        help="Filter by category (default: all)",
+    )
+    p_cat.add_argument("--search", default=None, help="Optional case-insensitive substring filter")
+    _add_json_flag(p_cat)
+    p_cat.set_defaults(func=_cmd_catalog)
+
+    p_export = sub.add_parser("export", help="Export a .dit model to ONNX, C99 header, or #![no_std] Rust")
+    p_export.add_argument("model", help="Path to .dit model file")
+    p_export.add_argument(
+        "--format",
+        required=True,
+        choices=["onnx", "c-header", "rust-nostd"],
+        help="Target export format",
+    )
+    p_export.add_argument("--out", required=True, help="Output file path (.onnx, .h, or .rs)")
+    p_export.add_argument("--opset", type=int, default=15, help="ONNX opset version (default: 15)")
+    p_export.add_argument("--prefix", default="ochreml", help="C symbol prefix for c-header export")
+    _add_json_flag(p_export)
+    p_export.set_defaults(func=_cmd_export)
 
     return parser
 

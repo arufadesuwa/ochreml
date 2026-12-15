@@ -9,6 +9,7 @@ use crate::error::{OchreError, OchreResult};
 use crate::linear_regression::{dot_unrolled, predict_linear_1d, predict_linear_multi};
 use crate::matrix::Matrix;
 use crate::primitives::ElementwiseOp;
+use crate::sparse::CsrMatrix;
 use rayon::prelude::*;
 
 pub const TAG_LOGISTIC_REGRESSION: u8 = 38;
@@ -866,6 +867,291 @@ impl LogisticRegression {
                 Ok(correct as f64 / y.len() as f64)
             }
         }
+    }
+
+    /// Fit L2 LogisticRegression directly on a sparse CSR matrix using L-BFGS without densification (*≧ω≦*).
+    pub fn fit_sparse(
+        &mut self,
+        x: &CsrMatrix,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+    ) -> OchreResult<()> {
+        if x.rows == 0 || x.cols == 0 {
+            return Err(OchreError::EmptyData);
+        }
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(OchreError::InvalidParameter(
+                "Target y contains NaN or Inf values ( >_< )".to_string(),
+            ));
+        }
+        if x.rows != y.len() {
+            return Err(OchreError::LengthMismatch {
+                features: x.rows,
+                targets: y.len(),
+            });
+        }
+        validate_sample_weights(sample_weight, x.rows)?;
+
+        let classes = extract_sorted_classes(y);
+        if classes.len() < 2 {
+            return Err(OchreError::InsufficientClasses(classes.len()));
+        }
+        let y_idx = map_labels_to_indices(y, &classes)?;
+        let n_classes = classes.len();
+        let weights = build_effective_weights(
+            &y_idx,
+            n_classes,
+            &classes,
+            sample_weight,
+            self.class_weight_mode.as_deref(),
+            self.class_weight_map.as_deref(),
+        )?;
+
+        let n = x.rows;
+        let p = x.cols;
+        let inv_c = 1.0 / self.c;
+        let fit_intercept = self.fit_intercept;
+
+        if n_classes == 2 {
+            let y01: Vec<f64> = y_idx.iter().map(|&idx| idx as f64).collect();
+            let dim = p + usize::from(fit_intercept);
+            let mut logits = vec![0.0f64; n];
+            let mut resid = vec![0.0f64; n];
+            let (theta, n_iter) = run_lbfgs(dim, n, self.max_iter, self.tol, |th, gr| {
+                let w = &th[..p];
+                let b = if fit_intercept { th[p] } else { 0.0 };
+                x.spmv_into(w, &mut logits)?;
+                let mut data_loss = 0.0;
+                let mut grad_b = 0.0;
+                for i in 0..n {
+                    let z = logits[i] + b;
+                    let (prob, sp) = sigmoid_and_softplus(z);
+                    let wi = weights[i];
+                    let yi = y01[i];
+                    data_loss += wi * (sp - yi * z);
+                    let r = wi * (prob - yi);
+                    resid[i] = r;
+                    grad_b += r;
+                }
+                x.spmv_t_into(&resid, &mut gr[..p])?;
+                let mut reg_loss = 0.0;
+                for j in 0..p {
+                    let wj = w[j];
+                    reg_loss += wj * wj;
+                    gr[j] += inv_c * wj;
+                }
+                if fit_intercept {
+                    gr[p] = grad_b;
+                }
+                Ok(data_loss + 0.5 * inv_c * reg_loss)
+            })?;
+
+            let coef = theta[..p].to_vec();
+            let intercept = if fit_intercept { theta[p] } else { 0.0 };
+            self.coef_ = Some(coef.clone());
+            self.intercept_ = Some(intercept);
+            self.coef_multi_ = Some(Matrix::from_vec(1, p, coef)?);
+            self.intercept_multi_ = Some(vec![intercept]);
+            self.is_multiclass_ = false;
+            self.n_iter_ = n_iter;
+        } else {
+            let w_len = n_classes * p;
+            let dim = w_len + if fit_intercept { n_classes } else { 0 };
+            let (theta, n_iter) = run_lbfgs(dim, n, self.max_iter, self.tol, |th, gr| {
+                // W_t: (p x n_classes)
+                let mut w_t_data = vec![0.0f64; p * n_classes];
+                for c in 0..n_classes {
+                    let wc = &th[(c * p)..((c + 1) * p)];
+                    for j in 0..p {
+                        w_t_data[j * n_classes + c] = wc[j];
+                    }
+                }
+                let w_t = Matrix::from_vec(p, n_classes, w_t_data)?;
+                let mut scores = x.spmm_dense(&w_t)?;
+                let mut data_loss = 0.0;
+                let mut grad_b = vec![0.0f64; n_classes];
+
+                for i in 0..n {
+                    let row = &mut scores.data[(i * n_classes)..((i + 1) * n_classes)];
+                    if fit_intercept {
+                        for c in 0..n_classes {
+                            row[c] += th[w_len + c];
+                        }
+                    }
+                    let mut max_z = f64::NEG_INFINITY;
+                    for &z in row.iter() {
+                        if z > max_z {
+                            max_z = z;
+                        }
+                    }
+                    let mut sum_exp = 0.0;
+                    for z in row.iter_mut() {
+                        *z = (*z - max_z).exp();
+                        sum_exp += *z;
+                    }
+                    let wi = weights[i];
+                    let yi = y_idx[i];
+                    let inv_sum = 1.0 / sum_exp;
+                    for (c, z) in row.iter_mut().enumerate() {
+                        let prob = *z * inv_sum;
+                        if c == yi {
+                            data_loss -= wi * prob.max(1e-300).ln();
+                        }
+                        let diff = wi * (prob - if c == yi { 1.0 } else { 0.0 });
+                        *z = diff;
+                        grad_b[c] += diff;
+                    }
+                }
+
+                // X^T * resid -> (p x n_classes)
+                let grad_t = x.spmm_t_dense(&scores)?;
+                let mut reg_loss = 0.0;
+                for c in 0..n_classes {
+                    for j in 0..p {
+                        let idx = c * p + j;
+                        let w_cj = th[idx];
+                        reg_loss += w_cj * w_cj;
+                        gr[idx] = grad_t.data[j * n_classes + c] + inv_c * w_cj;
+                    }
+                }
+                if fit_intercept {
+                    gr[w_len..(w_len + n_classes)].copy_from_slice(&grad_b);
+                }
+                Ok(data_loss + 0.5 * inv_c * reg_loss)
+            })?;
+
+            let coef_mat = Matrix::from_vec(n_classes, p, theta[..w_len].to_vec())?;
+            let intercepts = if fit_intercept {
+                theta[w_len..(w_len + n_classes)].to_vec()
+            } else {
+                vec![0.0; n_classes]
+            };
+            self.coef_ = None;
+            self.intercept_ = None;
+            self.coef_multi_ = Some(coef_mat);
+            self.intercept_multi_ = Some(intercepts);
+            self.is_multiclass_ = true;
+            self.n_iter_ = n_iter;
+        }
+
+        self.classes_ = classes;
+        self.n_features_in_ = Some(p);
+        self.device_ = Some("cpu".to_string());
+        Ok(())
+    }
+
+    /// Compute binary decision function scores directly on a sparse CSR matrix (＾▽＾).
+    pub fn decision_function_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        if self.is_multiclass_ {
+            return Err(OchreError::InvalidParameter(
+                "Use decision_function_multi_sparse for multiclass LogisticRegression ( >_< )"
+                    .to_string(),
+            ));
+        }
+        let coef = self.coef_.as_ref().ok_or(OchreError::NotFitted)?;
+        if x.cols != coef.len() {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: coef.len(),
+            });
+        }
+        let intercept = self.intercept_.unwrap_or(0.0);
+        let mut out = x.spmv(coef)?;
+        if intercept != 0.0 {
+            for v in &mut out {
+                *v += intercept;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compute multiclass decision function matrix directly on a sparse CSR matrix.
+    pub fn decision_function_multi_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        let coef_mat = self.coef_multi_.as_ref().ok_or(OchreError::NotFitted)?;
+        let intercepts = self
+            .intercept_multi_
+            .as_ref()
+            .ok_or(OchreError::NotFitted)?;
+        if x.cols != coef_mat.cols {
+            return Err(OchreError::FeatureCountMismatch {
+                features: x.cols,
+                expected: coef_mat.cols,
+            });
+        }
+        let coef_t = coef_mat.transpose();
+        let mut scores = x.spmm_dense(&coef_t)?;
+        let k = intercepts.len();
+        for r in 0..scores.rows {
+            let row = &mut scores.data[(r * k)..((r + 1) * k)];
+            for c in 0..k {
+                row[c] += intercepts[c];
+            }
+        }
+        Ok(scores)
+    }
+
+    /// Predict class probabilities directly on a sparse CSR matrix (*≧ω≦*).
+    pub fn predict_proba_sparse(&self, x: &CsrMatrix) -> OchreResult<Matrix> {
+        if self.classes_.is_empty() {
+            return Err(OchreError::NotFitted);
+        }
+        if !self.is_multiclass_ {
+            let logits = self.decision_function_sparse(x)?;
+            let mut data = Vec::with_capacity(x.rows * 2);
+            for z in logits {
+                let p1 = stable_sigmoid(z);
+                data.push(1.0 - p1);
+                data.push(p1);
+            }
+            return Matrix::from_vec(x.rows, 2, data);
+        }
+        let mut scores = self.decision_function_multi_sparse(x)?;
+        let k = self.classes_.len();
+        for r in 0..scores.rows {
+            let row = &mut scores.data[(r * k)..((r + 1) * k)];
+            let max_v = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum = 0.0;
+            for v in row.iter_mut() {
+                *v = (*v - max_v).exp();
+                sum += *v;
+            }
+            let inv = 1.0 / sum;
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+        Ok(scores)
+    }
+
+    /// Predict class labels directly on a sparse CSR matrix (＾▽＾).
+    pub fn predict_sparse(&self, x: &CsrMatrix) -> OchreResult<Vec<f64>> {
+        if self.classes_.is_empty() {
+            return Err(OchreError::NotFitted);
+        }
+        if !self.is_multiclass_ {
+            let logits = self.decision_function_sparse(x)?;
+            let c0 = self.classes_[0];
+            let c1 = self.classes_[1];
+            return Ok(logits
+                .into_iter()
+                .map(|z| if z >= 0.0 { c1 } else { c0 })
+                .collect());
+        }
+        let scores = self.decision_function_multi_sparse(x)?;
+        let mut preds = Vec::with_capacity(x.rows);
+        for r in 0..x.rows {
+            let mut best_idx = 0;
+            let mut best_score = scores[(r, 0)];
+            for c in 1..scores.cols {
+                let s = scores[(r, c)];
+                if s > best_score {
+                    best_score = s;
+                    best_idx = c;
+                }
+            }
+            preds.push(self.classes_[best_idx]);
+        }
+        Ok(preds)
     }
 
     /// Update target computation device.
