@@ -4149,6 +4149,8 @@ fn c_factor(n: usize) -> f64 {
     } else if n == 2 {
         1.0
     } else {
+        // Preserve literal for Rust < 1.100 compatibility (EULER_GAMMA stabilized later).
+        #[allow(clippy::approx_constant)]
         const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
         let nf = n as f64;
         let h = (nf - 1.0).ln() + EULER_MASCHERONI;

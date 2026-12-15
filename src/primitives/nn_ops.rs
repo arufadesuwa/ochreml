@@ -1707,6 +1707,7 @@ impl<'a> Backend<'a> {
         dil_h: usize,
         dil_w: usize,
     ) -> OchreResult<(Vec<f32>, usize, usize)> {
+        #[allow(unused_variables)]
         let Ok((out_h, out_w)) =
             validate_conv_out_dims(h, w, kh, kw, stride_h, stride_w, pad_h, pad_w, dil_h, dil_w)
         else {
@@ -1844,6 +1845,7 @@ impl<'a> Backend<'a> {
         pad_h: usize,
         pad_w: usize,
     ) -> OchreResult<(Vec<f32>, Vec<usize>, usize, usize)> {
+        #[allow(unused_variables)]
         let Ok((out_h, out_w)) =
             validate_conv_out_dims(h, w, kh, kw, stride_h, stride_w, pad_h, pad_w, 1, 1)
         else {
@@ -1918,6 +1920,7 @@ impl<'a> Backend<'a> {
         pad_h: usize,
         pad_w: usize,
     ) -> OchreResult<(Vec<f32>, usize, usize)> {
+        #[allow(unused_variables)]
         let Ok((out_h, out_w)) =
             validate_conv_out_dims(h, w, kh, kw, stride_h, stride_w, pad_h, pad_w, 1, 1)
         else {

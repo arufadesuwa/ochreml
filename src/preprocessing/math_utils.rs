@@ -299,6 +299,8 @@ pub fn brent_minimize<F: FnMut(f64) -> f64>(mut f: F, mut a: f64, mut b: f64, to
         std::mem::swap(&mut xa, &mut xb);
         std::mem::swap(&mut fa, &mut fb);
     }
+    // Preserve literal for Rust < 1.100 compatibility (GOLDEN_RATIO stabilized later).
+    #[allow(clippy::approx_constant)]
     let gold = 1.618_033_988_749_895;
     let mut xc = xb + gold * (xb - xa);
     let mut fc = f(xc);
