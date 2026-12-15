@@ -66,11 +66,13 @@ out = decoder(tgt, memory=memory)      # shape: (2, 8, 64)
 
 <RustOnly>
 ```rust
-use ochreml::nn::transformer::TransformerEncoder;
+use ochreml::device::DeviceType;
+use ochreml::nn::dtype::DType;
 use ochreml::nn::tensor::Tensor;
+use ochreml::nn::transformer::TransformerEncoder;
 
 // Instantiate `TransformerEncoder` in Rust and run forward/training passes on `Tensor`.
-let x = Tensor::zeros(vec![4, 16]);
-println!("Input tensor shape: {:?}", x.shape());
+let x = Tensor::zeros(vec![4, 16], DType::F32, DeviceType::Cpu);
+println!("Input tensor shape: {:?}", x.shape);
 ```
 </RustOnly>

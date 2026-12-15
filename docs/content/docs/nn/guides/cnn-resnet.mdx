@@ -152,10 +152,10 @@ use ochreml::nn::dtype::DType;
 use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut layer = Sequential::new(vec![], DType::Float32, DeviceType::Cpu);
-    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
+    let mut layer = Sequential::new(vec![], DType::F32, DeviceType::Cpu);
+    let x = Tensor::zeros(vec![2, 4], DType::F32, DeviceType::Cpu);
     let out = layer.forward(&x)?;
-    println!("Forward output shape: {:?}", out.shape());
+    println!("Forward output shape: {:?}", out.shape);
     Ok(())
 }
 ```

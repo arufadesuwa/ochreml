@@ -131,7 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("auto".to_string()),
     )?;
     model.fit(&x)?;
-    let labels = model.fit_predict(&x, None)?;
+    let labels = model.fit_predict(&x)?;
     println!("Labels: {:?}", labels);
     Ok(())
 }

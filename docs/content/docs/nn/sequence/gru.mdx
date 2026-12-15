@@ -92,10 +92,10 @@ use ochreml::nn::dtype::DType;
 use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layer = GRU::new(4, 2, 2, true, false, DType::Float32, DeviceType::Cpu, 42)?;
-    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
-    let out = layer.forward(&x)?;
-    println!("Forward output shape: {:?}", out.shape());
+    let layer = GRU::new(4, 2, 2, true, false, DType::F32, DeviceType::Cpu, 42)?;
+    let x = Tensor::zeros(vec![3, 2, 4], DType::F32, DeviceType::Cpu);
+    let (out, _hn) = layer.forward(&x, None)?;
+    println!("Forward output shape: {:?}", out.shape);
     Ok(())
 }
 ```

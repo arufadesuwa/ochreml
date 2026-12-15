@@ -106,9 +106,9 @@ use ochreml::nn::dtype::DType;
 use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let base = Linear::new(64, 64, true, DType::Float32, DeviceType::Cpu, 42)?;
+    let base = Linear::new(64, 64, true, DType::F32, DeviceType::Cpu, 42)?;
     let mut lora = LoRALinear::new(base, 4, 8.0, 42)?;
-    let x = Tensor::zeros(vec![2, 64], DType::Float32, DeviceType::Cpu, false)?;
+    let x = Tensor::zeros(vec![2, 64], DType::F32, DeviceType::Cpu);
     let _out = lora.forward(&x)?;
     let mut state = LoRAAdapterState::new();
     state.insert("layers.0.self_attn.q_proj", &lora)?;

@@ -91,7 +91,7 @@ use ochreml::device::DeviceType;
 use ochreml::nn::dtype::DType;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layer = LSTM::new(4, 2, 2, true, false, DType::Float32, DeviceType::Cpu, 42)?;
+    let layer = LSTM::new(4, 2, 2, true, false, DType::F32, DeviceType::Cpu, 42)?;
     println!("Initialized LSTM");
     Ok(())
 }

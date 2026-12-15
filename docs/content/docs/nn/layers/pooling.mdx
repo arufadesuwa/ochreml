@@ -73,11 +73,12 @@ use ochreml::device::DeviceType;
 use ochreml::nn::dtype::DType;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;
-    let w = Tensor::new(vec![0.5, -0.5, 1.0, 0.25], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;
+    let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2], DType::F32, DeviceType::Cpu, true)?;
+    let w = Tensor::new(vec![0.5, -0.5, 1.0, 0.25], vec![2, 2], DType::F32, DeviceType::Cpu, true)?;
     let y = x.matmul(&w)?.relu()?.mean(None)?;
-    y.backward()?;
-    println!("Output shape: {:?}, x grad: {:?}", y.shape(), x.grad().is_some());
+    let grads = y.backward()?;
+    let has_grad = x.node_id.and_then(|id| grads.get(id)).is_some();
+    println!("Output shape: {:?}, x grad: {:?}", y.shape, has_grad);
     Ok(())
 }
 ```

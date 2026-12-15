@@ -349,10 +349,10 @@ use ochreml::nn::dtype::DType;
 use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layer = Linear::new(4, 2, true, DType::Float32, DeviceType::Cpu, 42)?;
-    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
+    let layer = Linear::new(4, 2, true, DType::F32, DeviceType::Cpu, 42)?;
+    let x = Tensor::zeros(vec![2, 4], DType::F32, DeviceType::Cpu);
     let out = layer.forward(&x)?;
-    println!("Forward output shape: {:?}", out.shape());
+    println!("Forward output shape: {:?}", out.shape);
     Ok(())
 }
 ```

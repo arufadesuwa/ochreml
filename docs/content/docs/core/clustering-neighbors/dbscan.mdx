@@ -116,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ])?;
     let mut model = DBSCAN::new(1e-4, 2, "euclidean".to_string(), Some("auto".to_string()))?;
     model.fit(&x)?;
-    let labels = model.fit_predict(&x, None)?;
+    let labels = model.fit_predict(&x)?;
     println!("Labels: {:?}", labels);
     Ok(())
 }

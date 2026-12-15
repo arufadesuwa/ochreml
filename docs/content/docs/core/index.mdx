@@ -84,9 +84,9 @@ use ochreml::device::{parse_device, SystemCapabilities};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let caps = SystemCapabilities::probe();
-    println!("CPU cores: {}, RAM: {:.1} MB", caps.cpu_cores, caps.ram_total_mb);
+    println!("CPU cores: {}, GPUs: {}, TPU: {}", caps.cpu_cores, caps.gpu_count, caps.tpu_detected);
 
-    let device = parse_device("auto")?;
+    let device = parse_device(Some("auto"))?;
     println!("Resolved device: {:?}", device);
     Ok(())
 }
@@ -130,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let y = vec![5.0, 4.0, 11.0, 10.0, 17.0, 16.0];
 
-    let mut model = Ridge::new(0.1, true, parse_device("auto")?)?;
+    let mut model = Ridge::new(0.1, true, Some("auto".to_string()))?;
     model.fit(&x, &y)?;
 
     let preds = model.predict(&x)?;
@@ -174,8 +174,9 @@ use ochreml::preprocessing::scalers::StandardScaler;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let x = Matrix::from_vec(4, 2, vec![1.0, 10.0, 2.0, 20.0, 3.0, 30.0, 4.0, 40.0])?;
-    let mut scaler = StandardScaler::new(true, true);
-    let x_scaled = scaler.fit_transform(&x)?;
+    let mut scaler = StandardScaler::new(true, true, Some("auto".to_string()))?;
+    scaler.fit(&x, None)?;
+    let x_scaled = scaler.transform(&x)?;
     println!("Scaled shape: {}x{}", x_scaled.rows, x_scaled.cols);
 
     let _ = std::any::type_name::<dit_io::ByteReader>();

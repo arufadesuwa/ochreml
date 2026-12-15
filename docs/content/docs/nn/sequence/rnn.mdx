@@ -89,7 +89,7 @@ out, hn = rnn(x)  # out: (8, 12, 32), hn: (2, 8, 32)
 
 <RustOnly>
 ```rust
-use ochreml::nn::rnn::RNN;
+use ochreml::nn::rnn::{RNN, RnnNonlinearity};
 use ochreml::device::DeviceType;
 use ochreml::nn::dtype::DType;
 use ochreml::nn::tensor::Tensor;
@@ -99,16 +99,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         4,
         2,
         2,
-        Default::default(),
+        RnnNonlinearity::Tanh,
         true,
         false,
-        DType::Float32,
+        DType::F32,
         DeviceType::Cpu,
         42,
     )?;
-    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
-    let out = layer.forward(&x)?;
-    println!("Forward output shape: {:?}", out.shape());
+    let x = Tensor::zeros(vec![3, 2, 4], DType::F32, DeviceType::Cpu);
+    let (out, _hn) = layer.forward(&x, None)?;
+    println!("Forward output shape: {:?}", out.shape);
     Ok(())
 }
 ```

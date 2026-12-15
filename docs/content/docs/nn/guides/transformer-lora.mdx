@@ -215,13 +215,11 @@ loaded.apply_to("attn.q_proj", fresh_lora)
 use ochreml::nn::layers::Embedding;
 use ochreml::device::DeviceType;
 use ochreml::nn::dtype::DType;
-use ochreml::nn::tensor::Tensor;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let layer = Embedding::new(64, 8, DType::Float32, DeviceType::Cpu, 42)?;
-    let x = Tensor::zeros(vec![2, 4], DType::Float32, DeviceType::Cpu, false)?;
-    let out = layer.forward(&x)?;
-    println!("Forward output shape: {:?}", out.shape());
+    let layer = Embedding::new(64, 8, DType::F32, DeviceType::Cpu, 42)?;
+    let out = layer.forward(&[1, 2, 3, 4])?;
+    println!("Forward output shape: {:?}", out.shape);
     Ok(())
 }
 ```

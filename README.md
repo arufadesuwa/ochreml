@@ -112,7 +112,7 @@ use ochreml::ridge::Ridge;
 
 let x = Matrix::from_2d(&[vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]])?;
 let y = vec![3.0, 7.0, 11.0];
-let mut model = Ridge::new(1.0, true, Some("cpu"))?;
+let mut model = Ridge::new(1.0, true, Some("cpu".to_string()))?;
 model.fit(&x, &y)?;
 let preds = model.predict(&x)?;
 ```

@@ -44,10 +44,10 @@ let chunked_ce = ChunkedLinearCrossEntropy::new(64, 0.0, None)?;
 import numpy as np
 import ochreml.nn as nn
 
-# Classification with label smoothing and padding token ignored
-criterion = nn.CrossEntropyLoss(label_smoothing=0.05, ignore_index=-100)
+# Classification with label smoothing and padding token (index 0) ignored
+criterion = nn.CrossEntropyLoss(label_smoothing=0.05, ignore_index=0)
 logits = nn.Tensor.randn([4, 10], requires_grad=True)
-targets = np.array([2, 7, -100, 0], dtype=np.int64)
+targets = np.array([2, 7, 0, 1], dtype=np.int64)
 
 loss = criterion(logits, targets)
 loss.backward()
@@ -62,11 +62,12 @@ use ochreml::device::DeviceType;
 use ochreml::nn::dtype::DType;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;
-    let w = Tensor::new(vec![0.5, -0.5, 1.0, 0.25], vec![2, 2], DType::Float32, DeviceType::Cpu, true)?;
+    let x = Tensor::new(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2], DType::F32, DeviceType::Cpu, true)?;
+    let w = Tensor::new(vec![0.5, -0.5, 1.0, 0.25], vec![2, 2], DType::F32, DeviceType::Cpu, true)?;
     let y = x.matmul(&w)?.relu()?.mean(None)?;
-    y.backward()?;
-    println!("Output shape: {:?}, x grad: {:?}", y.shape(), x.grad().is_some());
+    let grads = y.backward()?;
+    let has_grad = x.node_id.and_then(|id| grads.get(id)).is_some();
+    println!("Output shape: {:?}, x grad: {:?}", y.shape, has_grad);
     Ok(())
 }
 ```
