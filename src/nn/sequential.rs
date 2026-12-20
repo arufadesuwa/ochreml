@@ -16,7 +16,7 @@ use crate::nn::cnn::{
 };
 use crate::nn::dtype::{DType, TensorStorage};
 use crate::nn::gemm_f32::sgemm_bias_act;
-use crate::nn::layers::{Activation, Dropout, Embedding, Linear};
+use crate::nn::layers::{Activation, Dropout, Embedding, EmbeddingBag, EmbeddingBagMode, Linear};
 use crate::nn::losses::{MSELoss, Reduction};
 use crate::nn::norm::{LayerNorm, RMSNorm};
 use crate::nn::optim::{Adam, AdamW, SGD, clip_grad_norm_};
@@ -49,6 +49,68 @@ const LAYER_TAG_GLOBAL_AVGPOOL2D: u8 = 15;
 const LAYER_TAG_BATCHNORM2D: u8 = 16;
 const LAYER_TAG_FLATTEN: u8 = 17;
 const LAYER_TAG_RESIDUAL_BLOCK: u8 = 18;
+const LAYER_TAG_CRELU: u8 = 19;
+const LAYER_TAG_SCRELU: u8 = 20;
+const LAYER_TAG_EMBEDDING_BAG: u8 = 21;
+
+/// Learning-rate schedule for `Sequential::fit_nd_with_options`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LrSchedule {
+    None,
+    Cosine { min_lr: f32 },
+}
+
+/// Persisted optimizer state (moments and step counter) across sharded `fit()` calls.
+#[derive(Clone, Debug, Default)]
+pub struct PersistentOptimState {
+    pub optimizer: Option<OptimKind>,
+    pub step_count: usize,
+    pub m: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+}
+
+impl PersistentOptimState {
+    pub fn clear(&mut self) {
+        self.optimizer = None;
+        self.step_count = 0;
+        self.m.clear();
+        self.v.clear();
+    }
+
+    fn matches(&self, optimizer: OptimKind, param_ranges: &[(usize, usize, usize)]) -> bool {
+        if self.optimizer != Some(optimizer) || self.m.len() != param_ranges.len() {
+            return false;
+        }
+        let needs_v = matches!(optimizer, OptimKind::Adam | OptimKind::AdamW);
+        if needs_v && self.v.len() != param_ranges.len() {
+            return false;
+        }
+        for (i, &(_, _, len)) in param_ranges.iter().enumerate() {
+            if self.m[i].len() != len {
+                return false;
+            }
+            if needs_v && self.v[i].len() != len {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn scheduled_lr(base_lr: f32, schedule: LrSchedule, step_idx: usize, total_steps: usize) -> f32 {
+    match schedule {
+        LrSchedule::None => base_lr,
+        LrSchedule::Cosine { min_lr } => {
+            if total_steps <= 1 {
+                return base_lr;
+            }
+            let progress = (step_idx as f64 / (total_steps - 1) as f64).clamp(0.0, 1.0);
+            let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
+            (min_lr as f64 + (base_lr as f64 - min_lr as f64) * cosine) as f32
+        }
+    }
+}
 
 /// Optimizer choice for `Sequential::fit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,12 +140,21 @@ pub enum LayerSpec {
     Tanh,
     GELU,
     SiLU,
+    CReLU,
+    SCReLU,
     Dropout {
         p: f32,
     },
     Embedding {
         num_embeddings: usize,
         embedding_dim: usize,
+    },
+    EmbeddingBag {
+        num_embeddings: usize,
+        embedding_dim: usize,
+        mode: EmbeddingBagMode,
+        padding_idx: Option<usize>,
+        bias: bool,
     },
     LayerNorm {
         normalized_shape: usize,
@@ -152,8 +223,11 @@ pub enum SequentialLayer {
     Tanh,
     GELU,
     SiLU,
+    CReLU,
+    SCReLU,
     Dropout(Dropout),
     Embedding(Embedding),
+    EmbeddingBag(EmbeddingBag),
     LayerNorm(LayerNorm),
     RMSNorm(RMSNorm),
     Conv2d(Conv2d),
@@ -209,6 +283,8 @@ impl SequentialLayer {
             | SequentialLayer::Tanh
             | SequentialLayer::GELU
             | SequentialLayer::SiLU
+            | SequentialLayer::CReLU
+            | SequentialLayer::SCReLU
             | SequentialLayer::Dropout(_) => Ok(current),
             SequentialLayer::Embedding(emb) => {
                 if current != DimState::Flat(1) {
@@ -218,6 +294,12 @@ impl SequentialLayer {
                 }
                 Ok(DimState::Flat(emb.embedding_dim))
             }
+            SequentialLayer::EmbeddingBag(eb) => match current {
+                DimState::Flat(bag_len) if bag_len > 0 => Ok(DimState::Flat(eb.embedding_dim)),
+                _ => Err(OchreError::InvalidParameter(format!(
+                    "EmbeddingBag in Sequential expects flat bag index vector [bag_len] per sample, got {current:?} ( >_< )"
+                ))),
+            },
             SequentialLayer::LayerNorm(ln) => {
                 let last_dim = match current {
                     DimState::Flat(d) => d,
@@ -336,6 +418,8 @@ impl SequentialLayer {
             SequentialLayer::Tanh => Some(Activation::Tanh),
             SequentialLayer::GELU => Some(Activation::GELU),
             SequentialLayer::SiLU => Some(Activation::SiLU),
+            SequentialLayer::CReLU => Some(Activation::CReLU),
+            SequentialLayer::SCReLU => Some(Activation::SCReLU),
             _ => None,
         }
     }
@@ -350,6 +434,7 @@ impl SequentialLayer {
                 v
             }
             SequentialLayer::Embedding(emb) => vec![&emb.weight],
+            SequentialLayer::EmbeddingBag(eb) => eb.parameters(),
             SequentialLayer::LayerNorm(ln) => ln.parameters(),
             SequentialLayer::RMSNorm(rn) => rn.parameters(),
             SequentialLayer::Conv2d(c) => c.parameters(),
@@ -370,6 +455,7 @@ impl SequentialLayer {
                 v
             }
             SequentialLayer::Embedding(emb) => vec![&mut emb.weight],
+            SequentialLayer::EmbeddingBag(eb) => eb.parameters_mut(),
             SequentialLayer::LayerNorm(ln) => ln.parameters_mut(),
             SequentialLayer::RMSNorm(rn) => rn.parameters_mut(),
             SequentialLayer::Conv2d(c) => c.parameters_mut(),
@@ -388,6 +474,7 @@ pub struct Sequential {
     pub device: DeviceType,
     pub dtype: DType,
     pub training: bool,
+    pub optim_state: PersistentOptimState,
 }
 
 struct SequentialPlan {
@@ -445,6 +532,53 @@ impl OptimizerRunner {
             Self::AdamW(opt) => opt.step_slices(params, grads),
         }
     }
+
+    fn set_lr(&mut self, lr: f32) {
+        match self {
+            Self::Sgd(opt) => opt.lr = lr,
+            Self::Adam(opt) => opt.lr = lr,
+            Self::AdamW(opt) => opt.lr = lr,
+        }
+    }
+
+    fn restore_from(
+        &mut self,
+        state: &PersistentOptimState,
+        optimizer: OptimKind,
+        param_ranges: &[(usize, usize, usize)],
+    ) {
+        if !state.matches(optimizer, param_ranges) {
+            return;
+        }
+        match self {
+            Self::Sgd(opt) => opt.restore_state(&state.m),
+            Self::Adam(opt) => opt.restore_state(state.step_count, &state.m, &state.v),
+            Self::AdamW(opt) => opt.restore_state(state.step_count, &state.m, &state.v),
+        }
+    }
+
+    fn save_to(&self, state: &mut PersistentOptimState, optimizer: OptimKind) {
+        state.optimizer = Some(optimizer);
+        match self {
+            Self::Sgd(opt) => {
+                state.step_count = 0;
+                state.m = opt.export_state();
+                state.v.clear();
+            }
+            Self::Adam(opt) => {
+                let (step, m, v) = opt.export_state();
+                state.step_count = step;
+                state.m = m;
+                state.v = v;
+            }
+            Self::AdamW(opt) => {
+                let (step, m, v) = opt.export_state();
+                state.step_count = step;
+                state.m = m;
+                state.v = v;
+            }
+        }
+    }
 }
 
 impl Sequential {
@@ -455,7 +589,13 @@ impl Sequential {
             device,
             dtype,
             training: true,
+            optim_state: PersistentOptimState::default(),
         }
+    }
+
+    /// Clears persisted optimizer moments and step counter.
+    pub fn reset_optimizer_state(&mut self) {
+        self.optim_state.clear();
     }
 
     /// Builds a `Sequential` model from declarative `LayerSpec` descriptors.
@@ -492,6 +632,8 @@ impl Sequential {
                 LayerSpec::Tanh => SequentialLayer::Tanh,
                 LayerSpec::GELU => SequentialLayer::GELU,
                 LayerSpec::SiLU => SequentialLayer::SiLU,
+                LayerSpec::CReLU => SequentialLayer::CReLU,
+                LayerSpec::SCReLU => SequentialLayer::SCReLU,
                 LayerSpec::Dropout { p } => SequentialLayer::Dropout(Dropout::new(*p, layer_seed)?),
                 LayerSpec::Embedding {
                     num_embeddings,
@@ -499,6 +641,22 @@ impl Sequential {
                 } => SequentialLayer::Embedding(Embedding::new(
                     *num_embeddings,
                     *embedding_dim,
+                    dtype,
+                    device.clone(),
+                    layer_seed,
+                )?),
+                LayerSpec::EmbeddingBag {
+                    num_embeddings,
+                    embedding_dim,
+                    mode,
+                    padding_idx,
+                    bias,
+                } => SequentialLayer::EmbeddingBag(EmbeddingBag::new(
+                    *num_embeddings,
+                    *embedding_dim,
+                    *mode,
+                    *padding_idx,
+                    *bias,
                     dtype,
                     device.clone(),
                     layer_seed,
@@ -672,11 +830,31 @@ impl Sequential {
                 SequentialLayer::Tanh => cur.tanh()?,
                 SequentialLayer::GELU => cur.gelu()?,
                 SequentialLayer::SiLU => cur.silu()?,
+                SequentialLayer::CReLU => cur.crelu()?,
+                SequentialLayer::SCReLU => cur.screlu()?,
                 SequentialLayer::Dropout(d) => d.forward(&cur)?,
                 SequentialLayer::Embedding(emb) => {
                     let indices: Vec<usize> =
                         cur.data.iter().map(|&v| v.max(0.0) as usize).collect();
                     emb.forward(&indices)?
+                }
+                SequentialLayer::EmbeddingBag(eb) => {
+                    let (batch, bag_len) = match cur.shape.as_slice() {
+                        [b, l] => (*b, *l),
+                        [l] => (1, *l),
+                        other => {
+                            return Err(OchreError::InvalidParameter(format!(
+                                "EmbeddingBag expects 1D [bag_len] or 2D [batch, bag_len] input, got {:?} ( >_< )",
+                                other
+                            )));
+                        }
+                    };
+                    let indices: Vec<i64> = cur
+                        .data
+                        .iter()
+                        .map(|&v| if !v.is_finite() || v < 0.0 { -1 } else { v.round() as i64 })
+                        .collect();
+                    eb.forward(&indices, batch, bag_len)?
                 }
                 SequentialLayer::LayerNorm(ln) => ln.forward(&cur)?,
                 SequentialLayer::RMSNorm(rn) => rn.forward(&cur)?,
@@ -752,6 +930,56 @@ impl Sequential {
         shuffle: bool,
         seed: u64,
     ) -> OchreResult<Vec<f32>> {
+        self.fit_nd_with_options(
+            x,
+            n_samples,
+            sample_shape,
+            y_class,
+            y_reg,
+            out_dim,
+            epochs,
+            batch_size,
+            lr,
+            optimizer,
+            loss,
+            weight_decay,
+            grad_clip,
+            shuffle,
+            seed,
+            LrSchedule::None,
+            true,
+        )
+    }
+
+    /// Zero-GIL Rust training loop with optional LR schedule and persistent optimizer state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_nd_with_options(
+        &mut self,
+        x: &[f32],
+        n_samples: usize,
+        sample_shape: &[usize],
+        y_class: Option<&[usize]>,
+        y_reg: Option<&[f32]>,
+        out_dim: usize,
+        epochs: usize,
+        batch_size: usize,
+        lr: f32,
+        optimizer: OptimKind,
+        loss: LossKind,
+        weight_decay: f32,
+        grad_clip: Option<f32>,
+        shuffle: bool,
+        seed: u64,
+        lr_schedule: LrSchedule,
+        reset_optimizer: bool,
+    ) -> OchreResult<Vec<f32>> {
+        if let LrSchedule::Cosine { min_lr } = lr_schedule
+            && (!min_lr.is_finite() || min_lr < 0.0)
+        {
+            return Err(OchreError::InvalidParameter(format!(
+                "Cosine schedule min_lr={min_lr} must be non-negative and finite ( >_< )"
+            )));
+        }
         let in_state = parse_sample_shape(sample_shape)?;
         let in_dim = in_state.elems();
         validate_fit_inputs(
@@ -775,6 +1003,9 @@ impl Sequential {
             )));
         }
 
+        if reset_optimizer {
+            self.optim_state.clear();
+        }
         self.train();
 
         #[cfg(feature = "cuda-dynamic")]
@@ -804,6 +1035,8 @@ impl Sequential {
                 grad_clip,
                 shuffle,
                 seed,
+                lr_schedule,
+                reset_optimizer,
             ) {
                 return res;
             }
@@ -865,10 +1098,16 @@ impl Sequential {
 
         let mut opt_runner =
             OptimizerRunner::new(optimizer, lr, weight_decay, self.device.clone())?;
+        if !reset_optimizer {
+            opt_runner.restore_from(&self.optim_state, optimizer, &plan.param_ranges);
+        }
         let mse = MSELoss::new(Reduction::Mean);
         let mut perm: Vec<usize> = (0..n_samples).collect();
         let mut rng = FastRng::new(seed);
         let mut loss_history = Vec::with_capacity(epochs);
+        let batches_per_epoch = n_samples.div_ceil(max_bs);
+        let total_steps = epochs.saturating_mul(batches_per_epoch);
+        let mut local_step = 0usize;
 
         for _epoch in 0..epochs {
             if shuffle {
@@ -930,7 +1169,10 @@ impl Sequential {
                             Activation::ReLU | Activation::Sigmoid | Activation::Tanh => {
                                 linear_fused_act_cpu(lin, act_kind, in_slice, bs, out_slice)?;
                             }
-                            Activation::GELU | Activation::SiLU => {
+                            Activation::GELU
+                            | Activation::SiLU
+                            | Activation::CReLU
+                            | Activation::SCReLU => {
                                 let pre_act = &mut l1[0][..bs * out_d];
                                 let bias = lin.bias.as_ref().map(|b| b.data.as_slice());
                                 sgemm_bias_act(
@@ -945,10 +1187,20 @@ impl Sequential {
                                     false,
                                     true,
                                 )?;
-                                if act_kind == Activation::GELU {
-                                    simd_gelu_fwd_into(pre_act, out_slice);
-                                } else {
-                                    simd_silu_fwd_into(pre_act, out_slice);
+                                match act_kind {
+                                    Activation::GELU => simd_gelu_fwd_into(pre_act, out_slice),
+                                    Activation::SiLU => simd_silu_fwd_into(pre_act, out_slice),
+                                    Activation::CReLU => Activation::CReLU.forward_raw(
+                                        pre_act,
+                                        out_slice,
+                                        &DeviceType::Cpu,
+                                    )?,
+                                    Activation::SCReLU => Activation::SCReLU.forward_raw(
+                                        pre_act,
+                                        out_slice,
+                                        &DeviceType::Cpu,
+                                    )?,
+                                    _ => unreachable!(),
                                 }
                             }
                         }
@@ -1075,6 +1327,10 @@ impl Sequential {
                     clip_grad_norm_(&mut grad_refs, max_norm);
                 }
 
+                let step_lr = scheduled_lr(lr, lr_schedule, local_step, total_steps);
+                opt_runner.set_lr(step_lr);
+                local_step = local_step.saturating_add(1);
+
                 let grad_refs: Vec<&[f32]> = param_grads.iter().map(Vec::as_slice).collect();
                 if self.dtype != DType::F32 {
                     let mut p_refs: Vec<&mut [f32]> = master_weights
@@ -1099,6 +1355,7 @@ impl Sequential {
             loss_history.push((epoch_loss / n_samples as f64) as f32);
         }
 
+        opt_runner.save_to(&mut self.optim_state, optimizer);
         let _ = plan.dropout_indices.len();
         Ok(loss_history)
     }
@@ -1285,6 +1542,8 @@ impl Sequential {
                 SequentialLayer::Tanh => write_u8(&mut buf, LAYER_TAG_TANH),
                 SequentialLayer::GELU => write_u8(&mut buf, LAYER_TAG_GELU),
                 SequentialLayer::SiLU => write_u8(&mut buf, LAYER_TAG_SILU),
+                SequentialLayer::CReLU => write_u8(&mut buf, LAYER_TAG_CRELU),
+                SequentialLayer::SCReLU => write_u8(&mut buf, LAYER_TAG_SCRELU),
                 SequentialLayer::Dropout(d) => {
                     write_u8(&mut buf, LAYER_TAG_DROPOUT);
                     write_f32(&mut buf, d.p);
@@ -1296,6 +1555,21 @@ impl Sequential {
                     write_usize(&mut buf, emb.num_embeddings);
                     write_usize(&mut buf, emb.embedding_dim);
                     write_f32_vec(&mut buf, &emb.weight.data);
+                }
+                SequentialLayer::EmbeddingBag(eb) => {
+                    write_u8(&mut buf, LAYER_TAG_EMBEDDING_BAG);
+                    write_usize(&mut buf, eb.num_embeddings);
+                    write_usize(&mut buf, eb.embedding_dim);
+                    write_u8(&mut buf, eb.mode as u8);
+                    match eb.padding_idx {
+                        Some(pad) => {
+                            write_bool(&mut buf, true);
+                            write_usize(&mut buf, pad);
+                        }
+                        None => write_bool(&mut buf, false),
+                    }
+                    write_f32_vec(&mut buf, &eb.weight.data);
+                    write_opt_tensor_data(&mut buf, &eb.bias);
                 }
                 SequentialLayer::LayerNorm(ln) => {
                     write_u8(&mut buf, LAYER_TAG_LAYERNORM);
@@ -1413,6 +1687,8 @@ impl Sequential {
                 LAYER_TAG_TANH => SequentialLayer::Tanh,
                 LAYER_TAG_GELU => SequentialLayer::GELU,
                 LAYER_TAG_SILU => SequentialLayer::SiLU,
+                LAYER_TAG_CRELU => SequentialLayer::CReLU,
+                LAYER_TAG_SCRELU => SequentialLayer::SCReLU,
                 LAYER_TAG_DROPOUT => {
                     let p = r.read_f32()?;
                     let d_training = r.read_bool()?;
@@ -1435,6 +1711,30 @@ impl Sequential {
                         device.clone(),
                     )?;
                     SequentialLayer::Embedding(Embedding::from_weight(weight)?)
+                }
+                LAYER_TAG_EMBEDDING_BAG => {
+                    let num_embeddings = r.read_usize()?;
+                    let embedding_dim = r.read_usize()?;
+                    let mode = EmbeddingBagMode::from_u8(r.read_u8()?)?;
+                    let padding_idx = if r.read_bool()? {
+                        Some(r.read_usize()?)
+                    } else {
+                        None
+                    };
+                    let w_data = r.read_f32_vec()?;
+                    let weight = Tensor::parameter(
+                        w_data,
+                        vec![num_embeddings, embedding_dim],
+                        dtype,
+                        device.clone(),
+                    )?;
+                    let bias = read_opt_tensor(&mut r, vec![embedding_dim], dtype, &device)?;
+                    SequentialLayer::EmbeddingBag(EmbeddingBag::from_weights(
+                        weight,
+                        bias,
+                        mode,
+                        padding_idx,
+                    )?)
                 }
                 LAYER_TAG_LAYERNORM => {
                     let normalized_shape = r.read_usize()?;
@@ -1573,6 +1873,7 @@ impl Sequential {
             device,
             dtype,
             training,
+            optim_state: PersistentOptimState::default(),
         })
     }
 }
@@ -1731,6 +2032,10 @@ fn forward_layer_raw(
             }
             emb.forward_raw(indices_buf, out_slice)
         }
+        SequentialLayer::EmbeddingBag(eb) => {
+            let bag_len = in_st.elems();
+            eb.forward_raw_f32(in_slice, bs, bag_len, out_slice)
+        }
         SequentialLayer::ReLU => {
             if matches!(backend, Backend::Cpu) {
                 out_slice.copy_from_slice(in_slice);
@@ -1773,6 +2078,12 @@ fn forward_layer_raw(
                 out_slice.copy_from_slice(&res);
             }
             Ok(())
+        }
+        SequentialLayer::CReLU => {
+            Activation::CReLU.forward_raw(in_slice, out_slice, &DeviceType::Cpu)
+        }
+        SequentialLayer::SCReLU => {
+            Activation::SCReLU.forward_raw(in_slice, out_slice, &DeviceType::Cpu)
         }
         SequentialLayer::LayerNorm(ln) => {
             let rows = (bs * in_st.elems()) / ln.normalized_shape;
@@ -1895,6 +2206,20 @@ fn backward_layer_raw(
         SequentialLayer::Embedding(emb) => {
             emb.backward_raw(batch_indices, dy_slice, &mut param_grads[0])
         }
+        SequentialLayer::EmbeddingBag(eb) => {
+            let bag_len = in_st.elems();
+            let (dw, db) = if eb.bias.is_some() {
+                let (w_part, b_part) = param_grads.split_at_mut(1);
+                (&mut w_part[0][..], Some(&mut b_part[0][..]))
+            } else {
+                (&mut param_grads[0][..], None)
+            };
+            eb.backward_raw_f32(x_act, bs, bag_len, dy_slice, dw, db)?;
+            if let Some(dx) = dx_slice {
+                dx.fill(0.0);
+            }
+            Ok(())
+        }
         SequentialLayer::Dropout(drop) => {
             if let Some(dx) = dx_slice {
                 drop.backward_raw(dy_slice, dropout_mask, dx)?;
@@ -1933,6 +2258,18 @@ fn backward_layer_raw(
                 } else {
                     Activation::SiLU.backward_raw(x_act, y_act, dy_slice, dx, device)?;
                 }
+            }
+            Ok(())
+        }
+        SequentialLayer::CReLU => {
+            if let Some(dx) = dx_slice {
+                Activation::CReLU.backward_raw(x_act, y_act, dy_slice, dx, device)?;
+            }
+            Ok(())
+        }
+        SequentialLayer::SCReLU => {
+            if let Some(dx) = dx_slice {
+                Activation::SCReLU.backward_raw(x_act, y_act, dy_slice, dx, device)?;
             }
             Ok(())
         }
@@ -2509,6 +2846,8 @@ fn linear_fused_act_cpu(
         Activation::Tanh => EpilogueAct::Tanh,
         Activation::GELU => EpilogueAct::GELU,
         Activation::SiLU => EpilogueAct::SiLU,
+        Activation::CReLU => EpilogueAct::CReLU,
+        Activation::SCReLU => EpilogueAct::SCReLU,
     };
     let bias = lin.bias.as_ref().map(|b| b.data.as_slice());
     sgemm_bias_act(
@@ -2617,6 +2956,10 @@ fn forward_layer_eval_ref(
             }
             emb.forward_raw(indices_buf, out_slice)
         }
+        SequentialLayer::EmbeddingBag(eb) => {
+            let bag_len = in_st.elems();
+            eb.forward_raw_f32(in_slice, bs, bag_len, out_slice)
+        }
         SequentialLayer::ReLU => {
             if matches!(backend, Backend::Cpu) {
                 out_slice.copy_from_slice(in_slice);
@@ -2659,6 +3002,12 @@ fn forward_layer_eval_ref(
                 out_slice.copy_from_slice(&res);
             }
             Ok(())
+        }
+        SequentialLayer::CReLU => {
+            Activation::CReLU.forward_raw(in_slice, out_slice, &DeviceType::Cpu)
+        }
+        SequentialLayer::SCReLU => {
+            Activation::SCReLU.forward_raw(in_slice, out_slice, &DeviceType::Cpu)
         }
         SequentialLayer::LayerNorm(ln) => {
             let rows = (bs * in_st.elems()) / ln.normalized_shape;
@@ -2760,6 +3109,9 @@ fn can_use_cuda_vram(layers: &[SequentialLayer]) -> bool {
         | SequentialLayer::Tanh
         | SequentialLayer::GELU
         | SequentialLayer::SiLU
+        | SequentialLayer::CReLU
+        | SequentialLayer::SCReLU
+        | SequentialLayer::EmbeddingBag(_)
         | SequentialLayer::Dropout(_)
         | SequentialLayer::LayerNorm(_)
         | SequentialLayer::RMSNorm(_)
@@ -2787,6 +3139,8 @@ fn activation_kind_u32(layer: &SequentialLayer) -> Option<u32> {
         SequentialLayer::Tanh => Some(2),
         SequentialLayer::GELU => Some(3),
         SequentialLayer::SiLU => Some(4),
+        SequentialLayer::CReLU => Some(5),
+        SequentialLayer::SCReLU => Some(6),
         _ => None,
     }
 }
@@ -3058,9 +3412,17 @@ impl Sequential {
         grad_clip: Option<f32>,
         shuffle: bool,
         seed: u64,
+        lr_schedule: LrSchedule,
+        reset_optimizer: bool,
     ) -> Option<OchreResult<Vec<f32>>> {
         let max_bs = batch_size.min(n_samples);
         let dtype = self.dtype;
+        let reuse_optim = !reset_optimizer && self.optim_state.matches(optimizer, &plan.param_ranges);
+        let initial_opt_step = if reuse_optim {
+            self.optim_state.step_count
+        } else {
+            0
+        };
 
         cuda_nn::with_vram_session(gpu_id, |sess| {
             // 1. Upload full dataset to VRAM ONCE.
@@ -3091,9 +3453,16 @@ impl Sequential {
                 for p_slice in layer_param_slices(layer) {
                     d_params.push(sess.upload_f32(p_slice)?);
                     d_grads.push(sess.alloc_zeros_f32(p_slice.len())?);
-                    d_opt_m.push(sess.alloc_zeros_f32(p_slice.len())?);
-                    if matches!(optimizer, OptimKind::Adam | OptimKind::AdamW) {
-                        d_opt_v.push(sess.alloc_zeros_f32(p_slice.len())?);
+                    if reuse_optim {
+                        d_opt_m.push(sess.upload_f32(&self.optim_state.m[p_cursor])?);
+                        if matches!(optimizer, OptimKind::Adam | OptimKind::AdamW) {
+                            d_opt_v.push(sess.upload_f32(&self.optim_state.v[p_cursor])?);
+                        }
+                    } else {
+                        d_opt_m.push(sess.alloc_zeros_f32(p_slice.len())?);
+                        if matches!(optimizer, OptimKind::Adam | OptimKind::AdamW) {
+                            d_opt_v.push(sess.alloc_zeros_f32(p_slice.len())?);
+                        }
                     }
                     p_cursor += 1;
                 }
@@ -3225,7 +3594,10 @@ impl Sequential {
             let mut perm_u64: Vec<u64> = vec![0; n_samples];
             let mut rng = FastRng::new(seed);
             let mut loss_history = Vec::with_capacity(epochs);
-            let mut opt_step = 0usize;
+            let mut opt_step = initial_opt_step;
+            let batches_per_epoch = n_samples.div_ceil(max_bs);
+            let total_steps = epochs.saturating_mul(batches_per_epoch);
+            let mut local_step = 0usize;
             let mut host_epoch_loss = [0.0f32; 1];
 
             // 4. Epoch & mini-batch loop (100% resident in VRAM, 1 scalar DtoH per epoch!)
@@ -3317,10 +3689,33 @@ impl Sequential {
                             | SequentialLayer::Sigmoid
                             | SequentialLayer::Tanh
                             | SequentialLayer::GELU
-                            | SequentialLayer::SiLU => {
+                            | SequentialLayer::SiLU
+                            | SequentialLayer::CReLU
+                            | SequentialLayer::SCReLU => {
                                 if let Some(kind) = activation_kind_u32(layer) {
                                     sess.act_fwd_f32(d_in, d_out, bs * in_st.elems(), kind)?;
                                 }
+                            }
+                            SequentialLayer::EmbeddingBag(eb) => {
+                                let bag_len = in_st.elems();
+                                let d_bias = if eb.bias.is_some() {
+                                    d_params[po + 1].ptr()
+                                } else {
+                                    0
+                                };
+                                let pad_idx = eb.padding_idx.map(|p| p as i64).unwrap_or(-1);
+                                sess.embedding_bag_fwd_dev_f32(
+                                    d_in,
+                                    d_params[po].ptr(),
+                                    d_bias,
+                                    d_out,
+                                    bs,
+                                    bag_len,
+                                    eb.num_embeddings,
+                                    eb.embedding_dim,
+                                    pad_idx,
+                                    eb.mode as u32,
+                                )?;
                             }
                             SequentialLayer::Dropout(drop) => {
                                 let n = bs * in_st.elems();
@@ -3723,7 +4118,9 @@ impl Sequential {
                             | SequentialLayer::Sigmoid
                             | SequentialLayer::Tanh
                             | SequentialLayer::GELU
-                            | SequentialLayer::SiLU => {
+                            | SequentialLayer::SiLU
+                            | SequentialLayer::CReLU
+                            | SequentialLayer::SCReLU => {
                                 if need_dx && let Some(kind) = activation_kind_u32(&self.layers[li])
                                 {
                                     sess.act_bwd_f32(
@@ -3734,6 +4131,32 @@ impl Sequential {
                                         bs * in_st.elems(),
                                         kind,
                                     )?;
+                                }
+                            }
+                            SequentialLayer::EmbeddingBag(eb) => {
+                                let bag_len = in_st.elems();
+                                sess.fill_f32(d_grads[po].ptr(), 0.0, eb.weight.data.len())?;
+                                let d_dbias = if eb.bias.is_some() {
+                                    sess.fill_f32(d_grads[po + 1].ptr(), 0.0, eb.embedding_dim)?;
+                                    d_grads[po + 1].ptr()
+                                } else {
+                                    0
+                                };
+                                let pad_idx = eb.padding_idx.map(|p| p as i64).unwrap_or(-1);
+                                sess.embedding_bag_bwd_dev_f32(
+                                    d_x,
+                                    d_dy,
+                                    d_grads[po].ptr(),
+                                    d_dbias,
+                                    bs,
+                                    bag_len,
+                                    eb.num_embeddings,
+                                    eb.embedding_dim,
+                                    pad_idx,
+                                    eb.mode as u32,
+                                )?;
+                                if need_dx {
+                                    sess.fill_f32(d_dx, 0.0, bs * bag_len)?;
                                 }
                             }
                             SequentialLayer::Dropout(drop) => {
@@ -4092,6 +4515,8 @@ impl Sequential {
                     }
 
                     // Fused optimizer step 100% in VRAM
+                    let step_lr = scheduled_lr(lr, lr_schedule, local_step, total_steps);
+                    local_step = local_step.saturating_add(1);
                     opt_step = opt_step.saturating_add(1);
                     for (pi, &(_, _, len)) in plan.param_ranges.iter().enumerate() {
                         match optimizer {
@@ -4101,7 +4526,7 @@ impl Sequential {
                                 d_opt_m[pi].ptr(),
                                 d_opt_v[pi].ptr(),
                                 len,
-                                lr,
+                                step_lr,
                                 0.9,
                                 0.999,
                                 1e-8,
@@ -4114,7 +4539,7 @@ impl Sequential {
                                 d_opt_m[pi].ptr(),
                                 d_opt_v[pi].ptr(),
                                 len,
-                                lr,
+                                step_lr,
                                 0.9,
                                 0.999,
                                 1e-8,
@@ -4126,7 +4551,7 @@ impl Sequential {
                                 d_grads[pi].ptr(),
                                 d_opt_m[pi].ptr(),
                                 len,
-                                lr,
+                                step_lr,
                                 0.9,
                                 weight_decay,
                             )?,
@@ -4139,8 +4564,14 @@ impl Sequential {
                 loss_history.push(host_epoch_loss[0] / (n_samples as f32));
             }
 
-            // 5. Download updated weights/biases & BN running stats ONCE after training finishes!
+            // 5. Download updated weights/biases, optimizer moments & BN running stats ONCE after training finishes!
             let _ = (&mut d_grad_a, &mut d_grad_b);
+            let mut host_opt_m: Vec<Vec<f32>> = Vec::with_capacity(n_params_total);
+            let mut host_opt_v: Vec<Vec<f32>> = if matches!(optimizer, OptimKind::Adam | OptimKind::AdamW) {
+                Vec::with_capacity(n_params_total)
+            } else {
+                Vec::new()
+            };
             for (pi, &(layer_idx, sub_idx, len)) in plan.param_ranges.iter().enumerate() {
                 let mut host_p = vec![0.0f32; len];
                 sess.dtoh_f32(&mut host_p, &d_params[pi])?;
@@ -4151,7 +4582,20 @@ impl Sequential {
                 };
                 let dst = layer_param_slices_mut(&mut self.layers[layer_idx]).swap_remove(sub_idx);
                 dst.copy_from_slice(&final_p);
+
+                let mut hm = vec![0.0f32; len];
+                sess.dtoh_f32(&mut hm, &d_opt_m[pi])?;
+                host_opt_m.push(hm);
+                if matches!(optimizer, OptimKind::Adam | OptimKind::AdamW) {
+                    let mut hv = vec![0.0f32; len];
+                    sess.dtoh_f32(&mut hv, &d_opt_v[pi])?;
+                    host_opt_v.push(hv);
+                }
             }
+            self.optim_state.optimizer = Some(optimizer);
+            self.optim_state.step_count = opt_step;
+            self.optim_state.m = host_opt_m;
+            self.optim_state.v = host_opt_v;
             for (li, layer) in self.layers.iter_mut().enumerate() {
                 match (layer, &aux_states[li]) {
                     (SequentialLayer::BatchNorm2d(bn), CudaLayerAux::BatchNorm2d(bns)) => {
@@ -4360,10 +4804,33 @@ impl Sequential {
                         | SequentialLayer::Sigmoid
                         | SequentialLayer::Tanh
                         | SequentialLayer::GELU
-                        | SequentialLayer::SiLU => {
+                        | SequentialLayer::SiLU
+                        | SequentialLayer::CReLU
+                        | SequentialLayer::SCReLU => {
                             if let Some(kind) = activation_kind_u32(layer) {
                                 sess.act_fwd_f32(d_in, d_out, bs * in_st.elems(), kind)?;
                             }
+                        }
+                        SequentialLayer::EmbeddingBag(eb) => {
+                            let bag_len = in_st.elems();
+                            let d_bias = if eb.bias.is_some() {
+                                d_params[po + 1]
+                            } else {
+                                0
+                            };
+                            let pad_idx = eb.padding_idx.map(|p| p as i64).unwrap_or(-1);
+                            sess.embedding_bag_fwd_dev_f32(
+                                d_in,
+                                d_params[po],
+                                d_bias,
+                                d_out,
+                                bs,
+                                bag_len,
+                                eb.num_embeddings,
+                                eb.embedding_dim,
+                                pad_idx,
+                                eb.mode as u32,
+                            )?;
                         }
                         SequentialLayer::Dropout(_) | SequentialLayer::Flatten(_) => {
                             sess.copy_f32(d_in, d_out, bs * in_st.elems())?;
@@ -5093,6 +5560,115 @@ mod tests {
                 .unwrap()
                 .0;
             assert_eq!(cls, expected);
+        }
+    }
+
+    #[test]
+    fn test_sequential_embedding_bag_screlu_crelu_cosine_persistent_and_dit() {
+        let specs = [
+            LayerSpec::EmbeddingBag {
+                num_embeddings: 32,
+                embedding_dim: 12,
+                mode: EmbeddingBagMode::Sum,
+                padding_idx: Some(0),
+                bias: true,
+            },
+            LayerSpec::SCReLU,
+            LayerSpec::Linear {
+                in_features: 12,
+                out_features: 8,
+                bias: true,
+            },
+            LayerSpec::CReLU,
+            LayerSpec::Linear {
+                in_features: 8,
+                out_features: 1,
+                bias: true,
+            },
+        ];
+
+        // Synthetic sparse bag regression: sum of normalized token IDs in each bag
+        let n_samples = 64usize;
+        let bag_len = 5usize;
+        let mut x = vec![0.0f32; n_samples * bag_len];
+        let mut y = vec![0.0f32; n_samples];
+        for i in 0..n_samples {
+            let t1 = 1 + (i % 15);
+            let t2 = 16 + ((i * 3) % 15);
+            let t3 = 1 + ((i * 5) % 30);
+            x[i * bag_len] = t1 as f32;
+            x[i * bag_len + 1] = t2 as f32;
+            x[i * bag_len + 2] = t3 as f32;
+            x[i * bag_len + 3] = 0.0; // padding_idx
+            x[i * bag_len + 4] = -1.0; // negative ignored index
+            y[i] = ((t1 + t2 + t3) as f32 / 60.0) - 0.5;
+        }
+
+        let mut model = Sequential::from_specs(&specs, DType::F32, DeviceType::Cpu, 777).unwrap();
+        let h1 = model
+            .fit_nd_with_options(
+                &x,
+                n_samples,
+                &[bag_len],
+                None,
+                Some(&y),
+                1,
+                20,
+                16,
+                0.02,
+                OptimKind::AdamW,
+                LossKind::MSE,
+                1e-4,
+                Some(2.0),
+                true,
+                11,
+                LrSchedule::Cosine { min_lr: 0.002 },
+                true,
+            )
+            .unwrap();
+        assert_eq!(h1.len(), 20);
+        assert!(h1.last().unwrap() < h1.first().unwrap());
+        let step_after_first = model.optim_state.step_count;
+        assert_eq!(step_after_first, 20 * 4);
+
+        // Continue training without resetting optimizer moments
+        let h2 = model
+            .fit_nd_with_options(
+                &x,
+                n_samples,
+                &[bag_len],
+                None,
+                Some(&y),
+                1,
+                5,
+                16,
+                0.005,
+                OptimKind::AdamW,
+                LossKind::MSE,
+                1e-4,
+                None,
+                true,
+                12,
+                LrSchedule::None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(h2.len(), 5);
+        assert_eq!(model.optim_state.step_count, step_after_first + 5 * 4);
+
+        // Reset optimizer state explicitly
+        model.reset_optimizer_state();
+        assert_eq!(model.optim_state.step_count, 0);
+
+        // .dit roundtrip parity
+        let (pred_before, out_dim) = model.predict_nd(&x, n_samples, &[bag_len], 16).unwrap();
+        assert_eq!(out_dim, 1);
+        let bytes = model.to_dit_bytes();
+        let restored = Sequential::from_dit_bytes(&bytes, DeviceType::Cpu).unwrap();
+        let (pred_after, out_dim2) = restored.predict_nd(&x, n_samples, &[bag_len], 16).unwrap();
+        assert_eq!(out_dim2, 1);
+        for (a, b) in pred_before.iter().zip(pred_after.iter()) {
+            assert!((a - b).abs() < 1e-6, "dit roundtrip mismatch: {a} vs {b}");
         }
     }
 }

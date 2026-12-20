@@ -39,6 +39,8 @@ pub enum EpilogueAct {
     Tanh,
     GELU,
     SiLU,
+    CReLU,
+    SCReLU,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +144,11 @@ pub(crate) fn apply_act_scalar(x: f32, act: EpilogueAct) -> f32 {
         EpilogueAct::Tanh => tanh_f32_scalar(x),
         EpilogueAct::GELU => gelu_fwd_f32_scalar(x),
         EpilogueAct::SiLU => silu_fwd_f32_scalar(x),
+        EpilogueAct::CReLU => x.clamp(0.0, 1.0),
+        EpilogueAct::SCReLU => {
+            let c = x.clamp(0.0, 1.0);
+            c * c
+        }
     }
 }
 
@@ -304,6 +311,14 @@ pub(crate) mod avx2 {
                 EpilogueAct::Tanh => tanh_ps(x),
                 EpilogueAct::GELU => gelu_fwd_ps(x),
                 EpilogueAct::SiLU => silu_fwd_ps(x),
+                EpilogueAct::CReLU => {
+                    _mm256_min_ps(_mm256_max_ps(x, _mm256_setzero_ps()), _mm256_set1_ps(1.0))
+                }
+                EpilogueAct::SCReLU => {
+                    let c =
+                        _mm256_min_ps(_mm256_max_ps(x, _mm256_setzero_ps()), _mm256_set1_ps(1.0));
+                    _mm256_mul_ps(c, c)
+                }
             }
         }
     }
@@ -503,6 +518,14 @@ pub(crate) mod avx512 {
                 EpilogueAct::Tanh => tanh_ps(x),
                 EpilogueAct::GELU => gelu_fwd_ps(x),
                 EpilogueAct::SiLU => silu_fwd_ps(x),
+                EpilogueAct::CReLU => {
+                    _mm512_min_ps(_mm512_max_ps(x, _mm512_setzero_ps()), _mm512_set1_ps(1.0))
+                }
+                EpilogueAct::SCReLU => {
+                    let c =
+                        _mm512_min_ps(_mm512_max_ps(x, _mm512_setzero_ps()), _mm512_set1_ps(1.0));
+                    _mm512_mul_ps(c, c)
+                }
             }
         }
     }
@@ -1966,6 +1989,8 @@ mod tests {
             EpilogueAct::Tanh,
             EpilogueAct::GELU,
             EpilogueAct::SiLU,
+            EpilogueAct::CReLU,
+            EpilogueAct::SCReLU,
         ] {
             let mut got = base.clone();
             simd_add_bias_act_inplace(&mut got, Some(&bias), rows, cols, act);
@@ -1979,6 +2004,11 @@ mod tests {
                         EpilogueAct::Tanh => ref_tanh_f64(v),
                         EpilogueAct::GELU => ref_gelu_fwd_f64(v),
                         EpilogueAct::SiLU => ref_silu_fwd_f64(v),
+                        EpilogueAct::CReLU => v.clamp(0.0, 1.0),
+                        EpilogueAct::SCReLU => {
+                            let c = v.clamp(0.0, 1.0);
+                            c * c
+                        }
                     };
                     assert!(
                         (got[ri * cols + ci] - expected).abs() < 2e-5,

@@ -121,6 +121,20 @@ pub enum Op {
         input_data: Vec<f32>,
         device: DeviceType,
     },
+    Clamp {
+        input_id: Option<usize>,
+        input_data: Vec<f32>,
+        min_val: f32,
+        max_val: f32,
+    },
+    CReLU {
+        input_id: Option<usize>,
+        input_data: Vec<f32>,
+    },
+    SCReLU {
+        input_id: Option<usize>,
+        input_data: Vec<f32>,
+    },
     CrossEntropy {
         logits_id: Option<usize>,
         d_logits: Vec<f32>,
@@ -181,6 +195,17 @@ pub enum Op {
         num_embeddings: usize,
         embedding_dim: usize,
     },
+    EmbeddingBag {
+        weight_id: Option<usize>,
+        bias_id: Option<usize>,
+        indices: Vec<i64>,
+        batch: usize,
+        bag_len: usize,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        mean_mode: bool,
+        padding_idx: Option<usize>,
+    },
     Custom {
         inputs: Vec<Option<usize>>,
         backward: CustomBackward,
@@ -212,7 +237,10 @@ impl Op {
             | Op::Sigmoid { input_id, .. }
             | Op::Tanh { input_id, .. }
             | Op::GELU { input_id, .. }
-            | Op::SiLU { input_id, .. } => {
+            | Op::SiLU { input_id, .. }
+            | Op::Clamp { input_id, .. }
+            | Op::CReLU { input_id, .. }
+            | Op::SCReLU { input_id, .. } => {
                 if let Some(id) = input_id {
                     out.push(*id);
                 }
@@ -271,6 +299,16 @@ impl Op {
             }
             Op::Embedding { weight_id, .. } => {
                 if let Some(id) = weight_id {
+                    out.push(*id);
+                }
+            }
+            Op::EmbeddingBag {
+                weight_id, bias_id, ..
+            } => {
+                if let Some(id) = weight_id {
+                    out.push(*id);
+                }
+                if let Some(id) = bias_id {
                     out.push(*id);
                 }
             }
@@ -740,6 +778,56 @@ fn backward_op(op: &Op, d_out: &[f32], grads: &mut GradStore) -> OchreResult<()>
             }
             Ok(())
         }
+        Op::Clamp {
+            input_id,
+            input_data,
+            min_val,
+            max_val,
+        } => {
+            if let Some(id) = input_id {
+                let dx: Vec<f32> = d_out
+                    .iter()
+                    .zip(input_data.iter())
+                    .map(|(&g, &x)| {
+                        if x > *min_val && x < *max_val {
+                            g
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                grads.accumulate(*id, &dx)?;
+            }
+            Ok(())
+        }
+        Op::CReLU {
+            input_id,
+            input_data,
+        } => {
+            if let Some(id) = input_id {
+                let dx: Vec<f32> = d_out
+                    .iter()
+                    .zip(input_data.iter())
+                    .map(|(&g, &x)| if x > 0.0 && x < 1.0 { g } else { 0.0 })
+                    .collect();
+                grads.accumulate(*id, &dx)?;
+            }
+            Ok(())
+        }
+        Op::SCReLU {
+            input_id,
+            input_data,
+        } => {
+            if let Some(id) = input_id {
+                let dx: Vec<f32> = d_out
+                    .iter()
+                    .zip(input_data.iter())
+                    .map(|(&g, &x)| if x > 0.0 && x < 1.0 { 2.0 * x * g } else { 0.0 })
+                    .collect();
+                grads.accumulate(*id, &dx)?;
+            }
+            Ok(())
+        }
         Op::Sigmoid { input_id, out_data } => {
             if let Some(id) = input_id {
                 let dx: Vec<f32> = d_out
@@ -943,6 +1031,68 @@ fn backward_op(op: &Op, d_out: &[f32], grads: &mut GradStore) -> OchreResult<()>
                     }
                 }
                 grads.accumulate(*id, &dw)?;
+            }
+            Ok(())
+        }
+        Op::EmbeddingBag {
+            weight_id,
+            bias_id,
+            indices,
+            batch,
+            bag_len,
+            num_embeddings,
+            embedding_dim,
+            mean_mode,
+            padding_idx,
+        } => {
+            let dim = *embedding_dim;
+            let num_emb = *num_embeddings;
+            if let Some(id) = weight_id {
+                let mut dw = vec![0.0f32; num_emb * dim];
+                for b in 0..(*batch) {
+                    let bag = &indices[b * (*bag_len)..(b + 1) * (*bag_len)];
+                    let mut count = 0usize;
+                    if *mean_mode {
+                        for &raw_idx in bag {
+                            if raw_idx >= 0 {
+                                let idx = raw_idx as usize;
+                                if Some(idx) != *padding_idx && idx < num_emb {
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                    let scale = if *mean_mode && count > 0 {
+                        1.0 / (count as f32)
+                    } else {
+                        1.0
+                    };
+                    let dy_row = &d_out[b * dim..(b + 1) * dim];
+                    for &raw_idx in bag {
+                        if raw_idx < 0 {
+                            continue;
+                        }
+                        let idx = raw_idx as usize;
+                        if Some(idx) == *padding_idx || idx >= num_emb {
+                            continue;
+                        }
+                        let dst = &mut dw[idx * dim..(idx + 1) * dim];
+                        for d in 0..dim {
+                            dst[d] += dy_row[d] * scale;
+                        }
+                    }
+                }
+                grads.accumulate(*id, &dw)?;
+            }
+            if let Some(id) = bias_id {
+                let mut db = vec![0.0f32; dim];
+                for b in 0..(*batch) {
+                    let dy_row = &d_out[b * dim..(b + 1) * dim];
+                    for d in 0..dim {
+                        db[d] += dy_row[d];
+                    }
+                }
+                grads.accumulate(*id, &db)?;
             }
             Ok(())
         }

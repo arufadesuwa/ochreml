@@ -323,6 +323,8 @@ pub enum Activation {
     Tanh,
     GELU,
     SiLU,
+    CReLU,
+    SCReLU,
 }
 
 impl Activation {
@@ -334,6 +336,8 @@ impl Activation {
             Activation::Tanh => x.tanh(),
             Activation::GELU => x.gelu(),
             Activation::SiLU => x.silu(),
+            Activation::CReLU => x.crelu(),
+            Activation::SCReLU => x.screlu(),
         }
     }
 
@@ -370,6 +374,17 @@ impl Activation {
             Activation::SiLU => {
                 let res = get_backend(device).silu_f32(x);
                 out.copy_from_slice(&res);
+            }
+            Activation::CReLU => {
+                for (o, &v) in out.iter_mut().zip(x.iter()) {
+                    *o = v.clamp(0.0, 1.0);
+                }
+            }
+            Activation::SCReLU => {
+                for (o, &v) in out.iter_mut().zip(x.iter()) {
+                    let c = v.clamp(0.0, 1.0);
+                    *o = c * c;
+                }
             }
         }
         Ok(())
@@ -415,6 +430,20 @@ impl Activation {
             Activation::SiLU => {
                 let res = get_backend(device).silu_bwd_f32(dy, x);
                 dx.copy_from_slice(&res);
+            }
+            Activation::CReLU => {
+                for ((dst, &g), &xv) in dx.iter_mut().zip(dy.iter()).zip(x.iter()) {
+                    *dst = if xv > 0.0 && xv < 1.0 { g } else { 0.0 };
+                }
+            }
+            Activation::SCReLU => {
+                for ((dst, &g), &xv) in dx.iter_mut().zip(dy.iter()).zip(x.iter()) {
+                    *dst = if xv > 0.0 && xv < 1.0 {
+                        2.0 * xv * g
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
         Ok(())
@@ -463,6 +492,24 @@ pub struct SiLU;
 impl SiLU {
     pub fn forward(&self, x: &Tensor) -> OchreResult<Tensor> {
         x.silu()
+    }
+}
+
+/// Unit struct for Clipped ReLU activation: `clamp(x, 0, 1)`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CReLU;
+impl CReLU {
+    pub fn forward(&self, x: &Tensor) -> OchreResult<Tensor> {
+        x.crelu()
+    }
+}
+
+/// Unit struct for Squared Clipped ReLU activation: `clamp(x, 0, 1)^2`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SCReLU;
+impl SCReLU {
+    pub fn forward(&self, x: &Tensor) -> OchreResult<Tensor> {
+        x.screlu()
     }
 }
 
@@ -740,6 +787,346 @@ impl Embedding {
     }
 }
 
+/// Reduction mode for [`EmbeddingBag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingBagMode {
+    Sum = 0,
+    Mean = 1,
+}
+
+impl EmbeddingBagMode {
+    pub fn from_u8(tag: u8) -> OchreResult<Self> {
+        match tag {
+            0 => Ok(EmbeddingBagMode::Sum),
+            1 => Ok(EmbeddingBagMode::Mean),
+            other => Err(OchreError::InvalidParameter(format!(
+                "Invalid EmbeddingBagMode tag {other} ( >_< )"
+            ))),
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> OchreResult<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sum" => Ok(EmbeddingBagMode::Sum),
+            "mean" => Ok(EmbeddingBagMode::Mean),
+            other => Err(OchreError::InvalidParameter(format!(
+                "Unsupported EmbeddingBag mode '{other}'. Expected 'sum' or 'mean' ( >_< )"
+            ))),
+        }
+    }
+}
+
+/// Pooled sparse embedding lookup (`sum` or `mean`) with optional `padding_idx` and `bias`.
+///
+/// Designed for variable-cardinality sparse categorical/token bags encoded as padded 2D
+/// index tensors `[batch, bag_len]` without materializing dense one-hot matrices.
+#[derive(Clone, Debug)]
+pub struct EmbeddingBag {
+    pub weight: Tensor,
+    pub bias: Option<Tensor>,
+    pub num_embeddings: usize,
+    pub embedding_dim: usize,
+    pub mode: EmbeddingBagMode,
+    pub padding_idx: Option<usize>,
+}
+
+impl EmbeddingBag {
+    /// Creates an `EmbeddingBag` initialized with uniform `[-1/sqrt(embedding_dim), +1/sqrt(embedding_dim)]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        num_embeddings: usize,
+        embedding_dim: usize,
+        mode: EmbeddingBagMode,
+        padding_idx: Option<usize>,
+        use_bias: bool,
+        dtype: DType,
+        device: DeviceType,
+        seed: u64,
+    ) -> OchreResult<Self> {
+        if num_embeddings == 0 || embedding_dim == 0 {
+            return Err(OchreError::InvalidParameter(
+                "EmbeddingBag num_embeddings and embedding_dim must be > 0 ( >_< )".to_string(),
+            ));
+        }
+        let bound = 1.0f32 / (embedding_dim as f32).sqrt();
+        let mut weight = Tensor::uniform(
+            vec![num_embeddings, embedding_dim],
+            -bound,
+            bound,
+            dtype,
+            device.clone(),
+            seed,
+            true,
+        );
+        if let Some(pad) = padding_idx
+            && pad < num_embeddings
+        {
+            weight.data[pad * embedding_dim..(pad + 1) * embedding_dim].fill(0.0);
+        }
+        let bias = if use_bias {
+            Some(
+                Tensor::zeros(vec![embedding_dim], dtype, device).with_requires_grad(true),
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            weight,
+            bias,
+            num_embeddings,
+            embedding_dim,
+            mode,
+            padding_idx,
+        })
+    }
+
+    /// Wraps existing `[num_embeddings, embedding_dim]` weight and optional `[embedding_dim]` bias.
+    pub fn from_weights(
+        weight: Tensor,
+        bias: Option<Tensor>,
+        mode: EmbeddingBagMode,
+        padding_idx: Option<usize>,
+    ) -> OchreResult<Self> {
+        if weight.shape.len() != 2 || weight.shape[0] == 0 || weight.shape[1] == 0 {
+            return Err(OchreError::InvalidParameter(format!(
+                "EmbeddingBag weight must be non-empty 2D [num_embeddings, embedding_dim], got {:?} ( >_< )",
+                weight.shape
+            )));
+        }
+        let num_embeddings = weight.shape[0];
+        let embedding_dim = weight.shape[1];
+        if let Some(ref b) = bias
+            && b.shape != [embedding_dim]
+        {
+            return Err(OchreError::InvalidParameter(format!(
+                "EmbeddingBag bias shape {:?} does not match embedding_dim={embedding_dim} ( >_< )",
+                b.shape
+            )));
+        }
+        Ok(Self {
+            weight,
+            bias,
+            num_embeddings,
+            embedding_dim,
+            mode,
+            padding_idx,
+        })
+    }
+
+    pub fn parameters(&self) -> Vec<&Tensor> {
+        let mut v = vec![&self.weight];
+        if let Some(ref b) = self.bias {
+            v.push(b);
+        }
+        v
+    }
+
+    pub fn parameters_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut v = vec![&mut self.weight];
+        if let Some(ref mut b) = self.bias {
+            v.push(b);
+        }
+        v
+    }
+
+    /// Forward pass for `[batch, bag_len]` integer indices (negative indices or `padding_idx` are ignored).
+    pub fn forward(
+        &self,
+        indices: &[i64],
+        batch: usize,
+        bag_len: usize,
+    ) -> OchreResult<Tensor> {
+        if indices.len() != batch * bag_len {
+            return Err(OchreError::InvalidParameter(format!(
+                "EmbeddingBag indices length {} does not match {batch}x{bag_len} ( >_< )",
+                indices.len()
+            )));
+        }
+        let dim = self.embedding_dim;
+        let mut out_data = vec![0.0f32; batch * dim];
+        let mean_mode = self.mode == EmbeddingBagMode::Mean;
+        for b in 0..batch {
+            let bag = &indices[b * bag_len..(b + 1) * bag_len];
+            let dst = &mut out_data[b * dim..(b + 1) * dim];
+            let mut count = 0usize;
+            for &raw_idx in bag {
+                if raw_idx < 0 {
+                    continue;
+                }
+                let idx = raw_idx as usize;
+                if Some(idx) == self.padding_idx || idx >= self.num_embeddings {
+                    continue;
+                }
+                let src = &self.weight.data[idx * dim..(idx + 1) * dim];
+                for d in 0..dim {
+                    dst[d] += src[d];
+                }
+                count += 1;
+            }
+            if mean_mode && count > 0 {
+                let inv = 1.0 / (count as f32);
+                for v in dst.iter_mut() {
+                    *v *= inv;
+                }
+            }
+            if let Some(ref bias) = self.bias {
+                for d in 0..dim {
+                    dst[d] += bias.data[d];
+                }
+            }
+        }
+        let out_shape = vec![batch, dim];
+        let grad_active = AutogradTape::is_grad_enabled()
+            && (self.weight.requires_grad
+                || self.bias.as_ref().is_some_and(|b| b.requires_grad));
+        let node_id = if grad_active {
+            Some(AutogradTape::record(Op::EmbeddingBag {
+                weight_id: self.weight.node_id,
+                bias_id: self.bias.as_ref().and_then(|b| b.node_id),
+                indices: indices.to_vec(),
+                batch,
+                bag_len,
+                num_embeddings: self.num_embeddings,
+                embedding_dim: dim,
+                mean_mode,
+                padding_idx: self.padding_idx,
+            }))
+        } else {
+            None
+        };
+        Ok(Tensor {
+            strides: compute_strides(&out_shape),
+            shape: out_shape,
+            data: out_data,
+            dtype: self.weight.dtype,
+            device: self.weight.device.clone(),
+            requires_grad: grad_active,
+            node_id,
+        })
+    }
+
+    /// Zero-allocation forward pass from `[batch, bag_len]` `f32`-encoded bag indices.
+    pub fn forward_raw_f32(
+        &self,
+        indices_f32: &[f32],
+        batch: usize,
+        bag_len: usize,
+        out: &mut [f32],
+    ) -> OchreResult<()> {
+        let dim = self.embedding_dim;
+        if indices_f32.len() != batch * bag_len || out.len() != batch * dim {
+            return Err(OchreError::DimensionMismatch {
+                expected_rows: batch,
+                expected_cols: dim,
+                actual_rows: out.len(),
+                actual_cols: 1,
+            });
+        }
+        let mean_mode = self.mode == EmbeddingBagMode::Mean;
+        let bias_slice = self.bias.as_ref().map(|b| b.data.as_slice());
+        for b in 0..batch {
+            let bag = &indices_f32[b * bag_len..(b + 1) * bag_len];
+            let dst = &mut out[b * dim..(b + 1) * dim];
+            dst.fill(0.0);
+            let mut count = 0usize;
+            for &raw_f in bag {
+                if !raw_f.is_finite() || raw_f < 0.0 {
+                    continue;
+                }
+                let idx = raw_f.round() as usize;
+                if Some(idx) == self.padding_idx || idx >= self.num_embeddings {
+                    continue;
+                }
+                let src = &self.weight.data[idx * dim..(idx + 1) * dim];
+                for d in 0..dim {
+                    dst[d] += src[d];
+                }
+                count += 1;
+            }
+            if mean_mode && count > 0 {
+                let inv = 1.0 / (count as f32);
+                for v in dst.iter_mut() {
+                    *v *= inv;
+                }
+            }
+            if let Some(bias) = bias_slice {
+                for d in 0..dim {
+                    dst[d] += bias[d];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation scatter-add backward from `[batch, bag_len]` `f32`-encoded bag indices.
+    pub fn backward_raw_f32(
+        &self,
+        indices_f32: &[f32],
+        batch: usize,
+        bag_len: usize,
+        dy: &[f32],
+        dw: &mut [f32],
+        db: Option<&mut [f32]>,
+    ) -> OchreResult<()> {
+        let dim = self.embedding_dim;
+        if indices_f32.len() != batch * bag_len
+            || dy.len() != batch * dim
+            || dw.len() != self.weight.data.len()
+        {
+            return Err(OchreError::DimensionMismatch {
+                expected_rows: batch,
+                expected_cols: dim,
+                actual_rows: dy.len(),
+                actual_cols: 1,
+            });
+        }
+        let mean_mode = self.mode == EmbeddingBagMode::Mean;
+        if let Some(db_buf) = db {
+            db_buf.fill(0.0);
+            for b in 0..batch {
+                let dy_row = &dy[b * dim..(b + 1) * dim];
+                for d in 0..dim {
+                    db_buf[d] += dy_row[d];
+                }
+            }
+        }
+        for b in 0..batch {
+            let bag = &indices_f32[b * bag_len..(b + 1) * bag_len];
+            let mut count = 0usize;
+            if mean_mode {
+                for &raw_f in bag {
+                    if raw_f.is_finite() && raw_f >= 0.0 {
+                        let idx = raw_f.round() as usize;
+                        if Some(idx) != self.padding_idx && idx < self.num_embeddings {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            let scale = if mean_mode && count > 0 {
+                1.0 / (count as f32)
+            } else {
+                1.0
+            };
+            let dy_row = &dy[b * dim..(b + 1) * dim];
+            for &raw_f in bag {
+                if !raw_f.is_finite() || raw_f < 0.0 {
+                    continue;
+                }
+                let idx = raw_f.round() as usize;
+                if Some(idx) == self.padding_idx || idx >= self.num_embeddings {
+                    continue;
+                }
+                let dst = &mut dw[idx * dim..(idx + 1) * dim];
+                for d in 0..dim {
+                    dst[d] += dy_row[d] * scale;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,5 +1194,114 @@ mod tests {
         assert_eq!(&dw[0..3], &[0.0, 0.0, 0.0]);
         assert_eq!(&dw[3..6], &[2.0, 2.0, 2.0]);
         assert_eq!(&dw[9..12], &[1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_clamp_crelu_screlu_autograd_finite_diff() {
+        let vals = vec![-0.75f32, -0.1, 0.25, 0.6, 0.85, 1.4];
+        let upstream = vec![0.4f32, -0.5, 1.2, -0.8, 0.7, 0.9];
+        let eps = 1e-3f32;
+
+        // CReLU forward & gradient check
+        AutogradTape::clear();
+        let x = Tensor::new(vals.clone(), vec![6], DType::F32, DeviceType::Cpu, true).unwrap();
+        let y = CReLU.forward(&x).unwrap();
+        let w = Tensor::new(upstream.clone(), vec![6], DType::F32, DeviceType::Cpu, false).unwrap();
+        let grads = y.mul(&w).unwrap().sum(None).unwrap().backward().unwrap();
+        let dx = grads.get(x.node_id.unwrap()).unwrap();
+        for i in 0..vals.len() {
+            let expected_y = vals[i].clamp(0.0, 1.0);
+            assert!((y.data[i] - expected_y).abs() < 1e-6);
+            let f_plus = (vals[i] + eps).clamp(0.0, 1.0) * upstream[i];
+            let f_minus = (vals[i] - eps).clamp(0.0, 1.0) * upstream[i];
+            let num = (f_plus - f_minus) / (2.0 * eps);
+            assert!((dx[i] - num).abs() < 1e-3, "crelu grad[{i}]: {} vs {num}", dx[i]);
+        }
+
+        // SCReLU forward & gradient check
+        AutogradTape::clear();
+        let x = Tensor::new(vals.clone(), vec![6], DType::F32, DeviceType::Cpu, true).unwrap();
+        let y = SCReLU.forward(&x).unwrap();
+        let w = Tensor::new(upstream.clone(), vec![6], DType::F32, DeviceType::Cpu, false).unwrap();
+        let grads = y.mul(&w).unwrap().sum(None).unwrap().backward().unwrap();
+        let dx = grads.get(x.node_id.unwrap()).unwrap();
+        for i in 0..vals.len() {
+            let c = vals[i].clamp(0.0, 1.0);
+            assert!((y.data[i] - c * c).abs() < 1e-6);
+            let c_p = (vals[i] + eps).clamp(0.0, 1.0);
+            let c_m = (vals[i] - eps).clamp(0.0, 1.0);
+            let num = ((c_p * c_p - c_m * c_m) * upstream[i]) / (2.0 * eps);
+            assert!((dx[i] - num).abs() < 1e-3, "screlu grad[{i}]: {} vs {num}", dx[i]);
+        }
+
+        // Generic Tensor::clamp(-0.5, 0.75) check
+        AutogradTape::clear();
+        let x = Tensor::new(vals.clone(), vec![6], DType::F32, DeviceType::Cpu, true).unwrap();
+        let y = x.clamp(-0.5, 0.75).unwrap();
+        let w = Tensor::new(upstream.clone(), vec![6], DType::F32, DeviceType::Cpu, false).unwrap();
+        let grads = y.mul(&w).unwrap().sum(None).unwrap().backward().unwrap();
+        let dx = grads.get(x.node_id.unwrap()).unwrap();
+        for i in 0..vals.len() {
+            let f_plus = (vals[i] + eps).clamp(-0.5, 0.75) * upstream[i];
+            let f_minus = (vals[i] - eps).clamp(-0.5, 0.75) * upstream[i];
+            let num = (f_plus - f_minus) / (2.0 * eps);
+            assert!((dx[i] - num).abs() < 1e-3, "clamp grad[{i}]: {} vs {num}", dx[i]);
+        }
+    }
+
+    #[test]
+    fn test_embedding_bag_sum_mean_padding_and_bias_backward() {
+        AutogradTape::clear();
+        let eb_sum = EmbeddingBag::new(
+            6,
+            4,
+            EmbeddingBagMode::Sum,
+            Some(0),
+            true,
+            DType::F32,
+            DeviceType::Cpu,
+            31,
+        )
+        .unwrap();
+        // Bag 0: [1, 3, 0(pad), -1(ignore)] -> sum of rows 1 + 3 + bias
+        // Bag 1: [3, 3, 2, 0(pad)] -> 2*row3 + row2 + bias
+        let indices = vec![1i64, 3, 0, -1, 3, 3, 2, 0];
+        let out = eb_sum.forward(&indices, 2, 4).unwrap();
+        assert_eq!(out.shape, vec![2, 4]);
+        let grads = out.sum(None).unwrap().backward().unwrap();
+        let dw = grads.get(eb_sum.weight.node_id.unwrap()).unwrap();
+        let db = grads
+            .get(eb_sum.bias.as_ref().unwrap().node_id.unwrap())
+            .unwrap();
+        assert_eq!(&dw[0..4], &[0.0; 4]); // padding_idx=0 receives 0 grad
+        assert_eq!(&dw[4..8], &[1.0; 4]); // idx 1 appears once
+        assert_eq!(&dw[8..12], &[1.0; 4]); // idx 2 appears once
+        assert_eq!(&dw[12..16], &[3.0; 4]); // idx 3 appears 3 times
+        assert_eq!(db, &[2.0; 4]);
+
+        // Mean mode check
+        AutogradTape::clear();
+        let eb_mean = EmbeddingBag::new(
+            6,
+            4,
+            EmbeddingBagMode::Mean,
+            Some(0),
+            false,
+            DType::F32,
+            DeviceType::Cpu,
+            32,
+        )
+        .unwrap();
+        let out_m = eb_mean.forward(&indices, 2, 4).unwrap();
+        let grads_m = out_m.sum(None).unwrap().backward().unwrap();
+        let dw_m = grads_m.get(eb_mean.weight.node_id.unwrap()).unwrap();
+        assert_eq!(&dw_m[0..4], &[0.0; 4]);
+        // Bag 0 has 2 valid items -> weight 0.5 for idx 1 and idx 3
+        // Bag 1 has 3 valid items -> weight 1/3 for idx 2 and 2/3 for idx 3
+        for d in 0..4 {
+            assert!((dw_m[4 + d] - 0.5).abs() < 1e-6);
+            assert!((dw_m[8 + d] - (1.0 / 3.0)).abs() < 1e-6);
+            assert!((dw_m[12 + d] - (0.5 + 2.0 / 3.0)).abs() < 1e-6);
+        }
     }
 }

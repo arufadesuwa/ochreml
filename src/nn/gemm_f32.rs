@@ -2440,6 +2440,8 @@ mod tests {
             EpilogueAct::Tanh,
             EpilogueAct::GELU,
             EpilogueAct::SiLU,
+            EpilogueAct::CReLU,
+            EpilogueAct::SCReLU,
         ];
 
         for &(m, n, k) in &shapes {

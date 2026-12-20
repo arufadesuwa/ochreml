@@ -15,7 +15,7 @@ use crate::nn::cnn::{
 use crate::nn::dataset::{TokenBinDType, TokenDataset};
 use crate::nn::dtype::DType;
 use crate::nn::gguf::{GgufFile, load_causal_lm_from_gguf};
-use crate::nn::layers::{Dropout, Embedding, Linear};
+use crate::nn::layers::{Dropout, Embedding, EmbeddingBag, EmbeddingBagMode, Linear};
 use crate::nn::lora::{LoRAAdapterState, LoRALinear};
 use crate::nn::losses::{CrossEntropyLoss, MSELoss, Reduction};
 use crate::nn::norm::{LayerNorm, RMSNorm};
@@ -27,7 +27,7 @@ use crate::nn::qlora_train::{LoRAOptimizerKind, LoRATrainOptions};
 use crate::nn::quant::QuantType;
 use crate::nn::rnn::{GRU, LSTM, RNN, RnnNonlinearity};
 use crate::nn::safetensors::load_causal_lm_from_safetensors;
-use crate::nn::sequential::{LossKind, OptimKind, Sequential, SequentialLayer};
+use crate::nn::sequential::{LossKind, LrSchedule, OptimKind, Sequential, SequentialLayer};
 use crate::nn::tensor::Tensor;
 use crate::nn::tokenizer::{BpeTokenizer, StreamDecoder};
 use crate::nn::transformer::{
@@ -127,6 +127,16 @@ fn parse_loss_kind(s: &str) -> OchreResult<LossKind> {
     }
 }
 
+fn parse_lr_schedule(s: &str, min_lr: f32) -> OchreResult<LrSchedule> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" | "constant" | "" => Ok(LrSchedule::None),
+        "cosine" | "cosine_annealing" => Ok(LrSchedule::Cosine { min_lr }),
+        other => Err(OchreError::InvalidParameter(format!(
+            "Unsupported lr_schedule '{other}'. Expected 'none' or 'cosine' ( >_< )"
+        ))),
+    }
+}
+
 fn parse_nonlinearity(s: &str) -> OchreResult<RnnNonlinearity> {
     match s.trim().to_ascii_lowercase().as_str() {
         "tanh" => Ok(RnnNonlinearity::Tanh),
@@ -201,6 +211,66 @@ fn ingest_f32_data(
         let shape = explicit_shape.unwrap_or_else(|| buf.shape().to_vec());
         let raw = buf.to_vec(py).map_err(|e| {
             PyValueError::new_err(format!("Failed to read int32 buffer: {e} ( >_< )"))
+        })?;
+        let data: Vec<f32> = raw.into_iter().map(|v| v as f32).collect();
+        return Ok((data, shape));
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(obj) {
+        let shape = explicit_shape.unwrap_or_else(|| buf.shape().to_vec());
+        let raw = buf.to_vec(py).map_err(|e| {
+            PyValueError::new_err(format!("Failed to read uint8 buffer: {e} ( >_< )"))
+        })?;
+        let data: Vec<f32> = raw.into_iter().map(f32::from).collect();
+        return Ok((data, shape));
+    }
+    if let Ok(buf) = pyo3::buffer::PyUntypedBuffer::get(obj)
+        && buf.format().to_bytes() == b"?"
+    {
+        let u8_obj = obj
+            .call_method1("view", ("uint8",))
+            .or_else(|_| obj.call_method1("astype", ("uint8",)));
+        if let Ok(u8_any) = u8_obj
+            && let Ok(u8_buf) = PyBuffer::<u8>::get(&u8_any)
+        {
+            let shape = explicit_shape.unwrap_or_else(|| buf.shape().to_vec());
+            let raw = u8_buf.to_vec(py).map_err(|e| {
+                PyValueError::new_err(format!("Failed to read bool buffer: {e} ( >_< )"))
+            })?;
+            let data: Vec<f32> = raw
+                .into_iter()
+                .map(|v| if v != 0 { 1.0f32 } else { 0.0f32 })
+                .collect();
+            return Ok((data, shape));
+        }
+    }
+    if let Ok(buf) = PyBuffer::<u16>::get(obj) {
+        let shape = explicit_shape.unwrap_or_else(|| buf.shape().to_vec());
+        let raw = buf.to_vec(py).map_err(|e| {
+            PyValueError::new_err(format!("Failed to read uint16 buffer: {e} ( >_< )"))
+        })?;
+        let data: Vec<f32> = raw.into_iter().map(f32::from).collect();
+        return Ok((data, shape));
+    }
+    if let Ok(buf) = PyBuffer::<i16>::get(obj) {
+        let shape = explicit_shape.unwrap_or_else(|| buf.shape().to_vec());
+        let raw = buf.to_vec(py).map_err(|e| {
+            PyValueError::new_err(format!("Failed to read int16 buffer: {e} ( >_< )"))
+        })?;
+        let data: Vec<f32> = raw.into_iter().map(f32::from).collect();
+        return Ok((data, shape));
+    }
+    if let Ok(buf) = PyBuffer::<u32>::get(obj) {
+        let shape = explicit_shape.unwrap_or_else(|| buf.shape().to_vec());
+        let raw = buf.to_vec(py).map_err(|e| {
+            PyValueError::new_err(format!("Failed to read uint32 buffer: {e} ( >_< )"))
+        })?;
+        let data: Vec<f32> = raw.into_iter().map(|v| v as f32).collect();
+        return Ok((data, shape));
+    }
+    if let Ok(buf) = PyBuffer::<u64>::get(obj) {
+        let shape = explicit_shape.unwrap_or_else(|| buf.shape().to_vec());
+        let raw = buf.to_vec(py).map_err(|e| {
+            PyValueError::new_err(format!("Failed to read uint64 buffer: {e} ( >_< )"))
         })?;
         let data: Vec<f32> = raw.into_iter().map(|v| v as f32).collect();
         return Ok((data, shape));
@@ -930,6 +1000,20 @@ impl PyTensor {
         Ok(Self::from_tensor(self.read_guard()?.silu()?))
     }
 
+    pub fn clamp(&self, min_val: f32, max_val: f32) -> PyResult<Self> {
+        Ok(Self::from_tensor(
+            self.read_guard()?.clamp(min_val, max_val)?,
+        ))
+    }
+
+    pub fn crelu(&self) -> PyResult<Self> {
+        Ok(Self::from_tensor(self.read_guard()?.crelu()?))
+    }
+
+    pub fn screlu(&self) -> PyResult<Self> {
+        Ok(Self::from_tensor(self.read_guard()?.screlu()?))
+    }
+
     #[pyo3(signature = (axis = None))]
     pub fn sum(&self, axis: Option<usize>) -> PyResult<Self> {
         Ok(Self::from_tensor(self.read_guard()?.sum(axis)?))
@@ -1411,6 +1495,72 @@ pub fn embedding_forward(
         _ => emb.forward(&idx)?,
     };
     Ok(PyTensor::from_tensor(out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (num_embeddings, embedding_dim, mode = "sum".to_string(), padding_idx = None, bias = false, dtype = "f32".to_string(), device = "auto".to_string(), seed = 42))]
+#[allow(clippy::too_many_arguments)]
+pub fn init_embedding_bag_params(
+    num_embeddings: usize,
+    embedding_dim: usize,
+    mode: String,
+    padding_idx: Option<usize>,
+    bias: bool,
+    dtype: String,
+    device: String,
+    seed: u64,
+) -> PyResult<(PyTensor, Option<PyTensor>)> {
+    let eb = EmbeddingBag::new(
+        num_embeddings,
+        embedding_dim,
+        EmbeddingBagMode::from_str_name(&mode)?,
+        padding_idx,
+        bias,
+        parse_dtype(&dtype)?,
+        parse_device(Some(&device))?,
+        seed,
+    )?;
+    Ok((
+        PyTensor::from_tensor(eb.weight),
+        eb.bias.map(PyTensor::from_tensor),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (indices, weight, bias = None, mode = "sum".to_string(), padding_idx = None))]
+pub fn embedding_bag_forward(
+    py: Python<'_>,
+    indices: &Bound<'_, PyAny>,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    mode: String,
+    padding_idx: Option<usize>,
+) -> PyResult<PyTensor> {
+    let (raw_f32, shape) = ingest_f32_data(py, indices, None)?;
+    let (batch, bag_len) = match shape.as_slice() {
+        [b, l] if *b > 0 && *l > 0 => (*b, *l),
+        [l] if *l > 0 => (1, *l),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "EmbeddingBag expects non-empty 1D [bag_len] or 2D [batch, bag_len] indices, got shape {:?} ( >_< )",
+                other
+            )));
+        }
+    };
+    let idx_i64: Vec<i64> = raw_f32
+        .into_iter()
+        .map(|v| {
+            if !v.is_finite() || v < 0.0 {
+                -1
+            } else {
+                v.round() as i64
+            }
+        })
+        .collect();
+    let w = weight.tensor()?;
+    let b = bias.map(PyTensor::tensor).transpose()?;
+    let eb = EmbeddingBag::from_weights(w, b, EmbeddingBagMode::from_str_name(&mode)?, padding_idx)?;
+    Ok(PyTensor::from_tensor(eb.forward(&idx_i64, batch, bag_len)?))
 }
 
 #[pyfunction]
@@ -2661,6 +2811,43 @@ impl PySequential {
         self.inner.layers.push(SequentialLayer::SiLU);
     }
 
+    pub fn add_crelu(&mut self) {
+        self.inner.layers.push(SequentialLayer::CReLU);
+    }
+
+    pub fn add_screlu(&mut self) {
+        self.inner.layers.push(SequentialLayer::SCReLU);
+    }
+
+    #[pyo3(signature = (num_embeddings, embedding_dim, mode = "sum".to_string(), padding_idx = None, bias = false, seed = None))]
+    pub fn add_embedding_bag(
+        &mut self,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        mode: String,
+        padding_idx: Option<usize>,
+        bias: bool,
+        seed: Option<u64>,
+    ) -> PyResult<()> {
+        let s = seed.unwrap_or(252 + self.inner.layers.len() as u64);
+        let eb = EmbeddingBag::new(
+            num_embeddings,
+            embedding_dim,
+            EmbeddingBagMode::from_str_name(&mode)?,
+            padding_idx,
+            bias,
+            self.inner.dtype,
+            self.inner.device.clone(),
+            s,
+        )?;
+        self.inner.layers.push(SequentialLayer::EmbeddingBag(eb));
+        Ok(())
+    }
+
+    pub fn reset_optimizer_state(&mut self) {
+        self.inner.reset_optimizer_state();
+    }
+
     #[pyo3(signature = (p = 0.5, seed = None))]
     pub fn add_dropout(&mut self, p: f32, seed: Option<u64>) -> PyResult<()> {
         let s = seed.unwrap_or(101 + self.inner.layers.len() as u64);
@@ -2872,7 +3059,7 @@ impl PySequential {
         Ok(PyTensor::from_tensor(self.inner.forward(&xt)?))
     }
 
-    #[pyo3(signature = (x, y, out_dim = None, epochs = 10, batch_size = 32, lr = 1e-3, optimizer = "adamw".to_string(), loss = "cross_entropy".to_string(), weight_decay = 0.0, grad_clip = None, shuffle = true, seed = 42))]
+    #[pyo3(signature = (x, y, out_dim = None, epochs = 10, batch_size = 32, lr = 1e-3, optimizer = "adamw".to_string(), loss = "cross_entropy".to_string(), weight_decay = 0.0, grad_clip = None, shuffle = true, seed = 42, lr_schedule = "none".to_string(), min_lr = 0.0, reset_optimizer = true))]
     #[allow(clippy::too_many_arguments)]
     pub fn fit(
         &mut self,
@@ -2889,6 +3076,9 @@ impl PySequential {
         grad_clip: Option<f32>,
         shuffle: bool,
         seed: u64,
+        lr_schedule: String,
+        min_lr: f32,
+        reset_optimizer: bool,
     ) -> PyResult<Vec<f32>> {
         let (x_data, x_shape) = ingest_f32_data(py, x, None)?;
         if x_shape.len() < 2 {
@@ -2901,6 +3091,7 @@ impl PySequential {
         let sample_shape = x_shape[1..].to_vec();
         let opt_kind = parse_optim_kind(&optimizer)?;
         let loss_kind = parse_loss_kind(&loss)?;
+        let schedule = parse_lr_schedule(&lr_schedule, min_lr)?;
 
         let (y_class, y_reg, resolved_out_dim) = match loss_kind {
             LossKind::CrossEntropy => {
@@ -2925,7 +3116,7 @@ impl PySequential {
 
         let model = &mut self.inner;
         let history = py.detach(|| {
-            model.fit_nd(
+            model.fit_nd_with_options(
                 &x_data,
                 n_samples,
                 &sample_shape,
@@ -2941,6 +3132,8 @@ impl PySequential {
                 grad_clip,
                 shuffle,
                 seed,
+                schedule,
+                reset_optimizer,
             )
         })?;
         Ok(history)
@@ -3079,8 +3272,10 @@ fn ingest_sequential_inputs(
 
 fn infer_last_linear_out(seq: &Sequential) -> Option<usize> {
     for layer in seq.layers.iter().rev() {
-        if let SequentialLayer::Linear(lin) = layer {
-            return Some(lin.out_features);
+        match layer {
+            SequentialLayer::Linear(lin) => return Some(lin.out_features),
+            SequentialLayer::EmbeddingBag(eb) => return Some(eb.embedding_dim),
+            _ => {}
         }
     }
     None
@@ -4750,6 +4945,8 @@ pub fn register_nn_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rms_norm_forward, m)?)?;
     m.add_function(wrap_pyfunction!(init_embedding_params, m)?)?;
     m.add_function(wrap_pyfunction!(embedding_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(init_embedding_bag_params, m)?)?;
+    m.add_function(wrap_pyfunction!(embedding_bag_forward, m)?)?;
     m.add_function(wrap_pyfunction!(dropout_forward, m)?)?;
     m.add_function(wrap_pyfunction!(positional_encoding_forward, m)?)?;
     m.add_function(wrap_pyfunction!(rope_forward, m)?)?;

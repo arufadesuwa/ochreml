@@ -302,6 +302,15 @@ class Tensor:
     def silu(self) -> "Tensor":
         return Tensor._from_rust(self._tensor.silu())
 
+    def clamp(self, min_val: float, max_val: float) -> "Tensor":
+        return Tensor._from_rust(self._tensor.clamp(float(min_val), float(max_val)))
+
+    def crelu(self) -> "Tensor":
+        return Tensor._from_rust(self._tensor.crelu())
+
+    def screlu(self) -> "Tensor":
+        return Tensor._from_rust(self._tensor.screlu())
+
     def sum(self, axis: Optional[int] = None) -> "Tensor":
         return Tensor._from_rust(self._tensor.sum(axis))
 
@@ -648,6 +657,20 @@ class SiLU(Module):
         return x.silu()
 
 
+class CReLU(Module):
+    """Clipped ReLU activation: `clamp(x, 0.0, 1.0)`."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x.crelu()
+
+
+class SCReLU(Module):
+    """Squared Clipped ReLU activation: `clamp(x, 0.0, 1.0) ** 2`."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x.screlu()
+
+
 class Dropout(Module):
     """Inverted dropout layer (*≧ω≦*)."""
 
@@ -704,6 +727,57 @@ class Embedding(Module):
         return Tensor._from_rust(
             _rust_nn.embedding_forward(
                 indices, self.weight._tensor, batch=batch, seq_len=seq_len
+            )
+        )
+
+
+class EmbeddingBag(Module):
+    """Pooled sparse embedding lookup (`sum` or `mean`) with optional `padding_idx` and `bias`."""
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        mode: str = "sum",
+        padding_idx: Optional[int] = None,
+        bias: bool = False,
+        dtype: str = "float32",
+        device: Optional[str] = None,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        self.num_embeddings = int(num_embeddings)
+        self.embedding_dim = int(embedding_dim)
+        self.mode = str(mode)
+        self.padding_idx = int(padding_idx) if padding_idx is not None else None
+        self.use_bias = bool(bias)
+        dt = _normalize_dtype(dtype)
+        dev = _resolve_device(device)
+        self.dtype = _public_dtype(dt)
+        self.device = dev
+        w, b = _rust_nn.init_embedding_bag_params(
+            self.num_embeddings,
+            self.embedding_dim,
+            mode=self.mode,
+            padding_idx=self.padding_idx,
+            bias=self.use_bias,
+            dtype=dt,
+            device=dev,
+            seed=int(seed),
+        )
+        self.weight = Parameter._from_rust(w)
+        self.bias = Parameter._from_rust(b) if b is not None else None
+
+    def forward(self, indices: Any) -> Tensor:
+        idx_arg = indices.numpy() if isinstance(indices, Tensor) else indices
+        b_tensor = self.bias._tensor if self.bias is not None else None
+        return Tensor._from_rust(
+            _rust_nn.embedding_bag_forward(
+                idx_arg,
+                self.weight._tensor,
+                bias=b_tensor,
+                mode=self.mode,
+                padding_idx=self.padding_idx,
             )
         )
 
@@ -1400,10 +1474,22 @@ def _add_layer_to_rust_seq(rust_seq: _rust_nn.Sequential, layer: Module) -> bool
         rust_seq.add_gelu()
     elif isinstance(layer, SiLU):
         rust_seq.add_silu()
+    elif isinstance(layer, CReLU):
+        rust_seq.add_crelu()
+    elif isinstance(layer, SCReLU):
+        rust_seq.add_screlu()
     elif isinstance(layer, Dropout):
         rust_seq.add_dropout(p=layer.p, seed=layer.seed)
     elif isinstance(layer, Embedding):
         rust_seq.add_embedding(layer.num_embeddings, layer.embedding_dim)
+    elif isinstance(layer, EmbeddingBag):
+        rust_seq.add_embedding_bag(
+            layer.num_embeddings,
+            layer.embedding_dim,
+            mode=layer.mode,
+            padding_idx=layer.padding_idx,
+            bias=layer.use_bias,
+        )
     elif isinstance(layer, LayerNorm):
         rust_seq.add_layernorm(
             layer.normalized_shape,
@@ -1523,6 +1609,11 @@ class Sequential(Module):
             cur = layer(cur)
         return cur
 
+    def reset_optimizer_state(self) -> None:
+        """Clear persisted optimizer moments and step counter across sharded `fit()` calls."""
+        if self._rust_seq is not None:
+            self._rust_seq.reset_optimizer_state()
+
     def fit(
         self,
         X: Any,
@@ -1537,6 +1628,9 @@ class Sequential(Module):
         grad_clip: Optional[float] = None,
         shuffle: bool = True,
         seed: int = 42,
+        lr_schedule: str = "none",
+        min_lr: float = 0.0,
+        reset_optimizer: bool = True,
     ) -> List[float]:
         """Train zero-GIL in Rust and return per-epoch mean loss history (＾▽＾)."""
         if self._rust_seq is None:
@@ -1557,6 +1651,9 @@ class Sequential(Module):
                 grad_clip=grad_clip,
                 shuffle=bool(shuffle),
                 seed=int(seed),
+                lr_schedule=str(lr_schedule),
+                min_lr=float(min_lr),
+                reset_optimizer=bool(reset_optimizer),
             )
         )
 

@@ -1000,6 +1000,100 @@ impl Tensor {
         })
     }
 
+    /// Element-wise clamp into `[min_val, max_val]`.
+    pub fn clamp(&self, min_val: f32, max_val: f32) -> OchreResult<Self> {
+        if min_val > max_val {
+            return Err(OchreError::InvalidParameter(format!(
+                "clamp requires min_val <= max_val, got [{min_val}, {max_val}] ( >_< )"
+            )));
+        }
+        let out_data = maybe_quantize(
+            self.data
+                .iter()
+                .map(|&x| x.clamp(min_val, max_val))
+                .collect(),
+            self.dtype,
+        );
+        let grad_active = AutogradTape::is_grad_enabled() && self.requires_grad;
+        let node_id = if grad_active {
+            Some(AutogradTape::record(Op::Clamp {
+                input_id: self.node_id,
+                input_data: self.data.clone(),
+                min_val,
+                max_val,
+            }))
+        } else {
+            None
+        };
+        Ok(Self {
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+            data: out_data,
+            dtype: self.dtype,
+            device: self.device.clone(),
+            requires_grad: grad_active,
+            node_id,
+        })
+    }
+
+    /// Clipped ReLU activation: `clamp(x, 0, 1)`.
+    pub fn crelu(&self) -> OchreResult<Self> {
+        let out_data = maybe_quantize(
+            self.data.iter().map(|&x| x.clamp(0.0, 1.0)).collect(),
+            self.dtype,
+        );
+        let grad_active = AutogradTape::is_grad_enabled() && self.requires_grad;
+        let node_id = if grad_active {
+            Some(AutogradTape::record(Op::CReLU {
+                input_id: self.node_id,
+                input_data: self.data.clone(),
+            }))
+        } else {
+            None
+        };
+        Ok(Self {
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+            data: out_data,
+            dtype: self.dtype,
+            device: self.device.clone(),
+            requires_grad: grad_active,
+            node_id,
+        })
+    }
+
+    /// Squared Clipped ReLU activation: `clamp(x, 0, 1)^2`.
+    pub fn screlu(&self) -> OchreResult<Self> {
+        let out_data = maybe_quantize(
+            self.data
+                .iter()
+                .map(|&x| {
+                    let c = x.clamp(0.0, 1.0);
+                    c * c
+                })
+                .collect(),
+            self.dtype,
+        );
+        let grad_active = AutogradTape::is_grad_enabled() && self.requires_grad;
+        let node_id = if grad_active {
+            Some(AutogradTape::record(Op::SCReLU {
+                input_id: self.node_id,
+                input_data: self.data.clone(),
+            }))
+        } else {
+            None
+        };
+        Ok(Self {
+            shape: self.shape.clone(),
+            strides: self.strides.clone(),
+            data: out_data,
+            dtype: self.dtype,
+            device: self.device.clone(),
+            requires_grad: grad_active,
+            node_id,
+        })
+    }
+
     /// Runs reverse-mode autodiff from this tensor and returns the accumulated `GradStore`.
     pub fn backward(&self) -> OchreResult<GradStore> {
         if !self.requires_grad {

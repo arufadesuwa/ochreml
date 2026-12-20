@@ -162,6 +162,16 @@ impl SGD {
         }
         Ok(())
     }
+
+    /// Exports internal velocity buffers for persistent optimizer state.
+    pub(crate) fn export_state(&self) -> Vec<Vec<f32>> {
+        self.velocities.clone()
+    }
+
+    /// Restores velocity buffers when lengths match.
+    pub(crate) fn restore_state(&mut self, velocities: &[Vec<f32>]) {
+        self.velocities = velocities.to_vec();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -331,6 +341,18 @@ impl Adam {
             );
         }
         Ok(())
+    }
+
+    /// Exports internal `(step_count, m, v)` state for persistent optimizer sessions.
+    pub(crate) fn export_state(&self) -> (usize, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        (self.step_count, self.m.clone(), self.v.clone())
+    }
+
+    /// Restores internal `(step_count, m, v)` state.
+    pub(crate) fn restore_state(&mut self, step_count: usize, m: &[Vec<f32>], v: &[Vec<f32>]) {
+        self.step_count = step_count;
+        self.m = m.to_vec();
+        self.v = v.to_vec();
     }
 }
 
@@ -507,6 +529,18 @@ impl AdamW {
             )?;
         }
         Ok(())
+    }
+
+    /// Exports internal `(step_count, m, v)` state for persistent optimizer sessions.
+    pub(crate) fn export_state(&self) -> (usize, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        (self.step_count, self.m.clone(), self.v.clone())
+    }
+
+    /// Restores internal `(step_count, m, v)` state.
+    pub(crate) fn restore_state(&mut self, step_count: usize, m: &[Vec<f32>], v: &[Vec<f32>]) {
+        self.step_count = step_count;
+        self.m = m.to_vec();
+        self.v = v.to_vec();
     }
 }
 

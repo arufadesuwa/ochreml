@@ -370,6 +370,8 @@ struct NnPtxFuncs {
     quant_dequant_f16: CuFunction,
     quant_dequant_q4_k: CuFunction,
     adamw8bit_step: CuFunction,
+    embedding_bag_fwd_f32: CuFunction,
+    embedding_bag_bwd_f32: CuFunction,
 }
 
 const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 8192;
@@ -2091,6 +2093,10 @@ SR_DONE:
     @%p2 bra AF_RELU;
     setp.eq.u32 %p3, %r4, 1;
     @%p3 bra AF_SIG;
+    setp.eq.u32 %p2, %r4, 5;
+    @%p2 bra AF_CRELU;
+    setp.eq.u32 %p3, %r4, 6;
+    @%p3 bra AF_SCRELU;
 
     // kind == 2: Tanh via ex2
     add.f32 %f2, %f1, %f1;
@@ -2121,6 +2127,21 @@ AF_SIG:
     div.rn.f32 %f1, %f7, %f8;
     bra AF_STORE;
 
+AF_CRELU:
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f3F800000;
+    max.f32 %f1, %f1, %f2;
+    min.f32 %f1, %f1, %f3;
+    bra AF_STORE;
+
+AF_SCRELU:
+    mov.f32 %f2, 0f00000000;
+    mov.f32 %f3, 0f3F800000;
+    max.f32 %f1, %f1, %f2;
+    min.f32 %f1, %f1, %f3;
+    mul.f32 %f1, %f1, %f1;
+    bra AF_STORE;
+
 AF_RELU:
     mov.f32 %f2, 0f00000000;
     max.f32 %f1, %f1, %f2;
@@ -2140,7 +2161,7 @@ AF_DONE:
     .param .u32 p_kind
 )
 {
-    .reg .pred %p<5>;
+    .reg .pred %p<6>;
     .reg .b32 %r<5>;
     .reg .b64 %rd<8>;
     .reg .f32 %f<7>;
@@ -2170,6 +2191,10 @@ AF_DONE:
     @%p2 bra AB_RELU;
     setp.eq.u32 %p3, %r4, 1;
     @%p3 bra AB_SIG;
+    setp.eq.u32 %p2, %r4, 5;
+    @%p2 bra AB_CRELU;
+    setp.eq.u32 %p3, %r4, 6;
+    @%p3 bra AB_SCRELU;
 
     // kind == 2: Tanh bwd: dy * (1 - y*y)
     ld.global.f32 %f2, [%rd5];     // y
@@ -2186,6 +2211,30 @@ AB_SIG:
     sub.f32 %f4, %f3, %f2;
     mul.f32 %f4, %f2, %f4;
     mul.f32 %f1, %f1, %f4;
+    bra AB_STORE;
+
+AB_CRELU:
+    // CReLU bwd: (x > 0 && x < 1) ? dy : 0
+    ld.global.f32 %f2, [%rd4];     // x
+    mov.f32 %f3, 0f00000000;
+    mov.f32 %f4, 0f3F800000;
+    setp.gt.f32 %p4, %f2, %f3;
+    setp.lt.f32 %p5, %f2, %f4;
+    and.pred %p4, %p4, %p5;
+    selp.f32 %f1, %f1, %f3, %p4;
+    bra AB_STORE;
+
+AB_SCRELU:
+    // SCReLU bwd: (x > 0 && x < 1) ? (2 * x * dy) : 0
+    ld.global.f32 %f2, [%rd4];     // x
+    mov.f32 %f3, 0f00000000;
+    mov.f32 %f4, 0f3F800000;
+    setp.gt.f32 %p4, %f2, %f3;
+    setp.lt.f32 %p5, %f2, %f4;
+    and.pred %p4, %p4, %p5;
+    add.f32 %f5, %f2, %f2;
+    mul.f32 %f5, %f5, %f1;
+    selp.f32 %f1, %f5, %f3, %p4;
     bra AB_STORE;
 
 AB_RELU:
@@ -7629,6 +7678,232 @@ ESA_DONE:
     ret;
 }
 
+.visible .entry ochre_embedding_bag_fwd_f32(
+    .param .u64 p_indices,
+    .param .u64 p_weight,
+    .param .u64 p_bias,
+    .param .u64 p_out,
+    .param .u64 p_batch,
+    .param .u64 p_bag_len,
+    .param .u64 p_dim,
+    .param .u64 p_num_emb,
+    .param .s64 p_pad_idx,
+    .param .u32 p_mode
+)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<16>;
+    .reg .s64 %sd<4>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_batch];
+    ld.param.u64 %rd3, [p_dim];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra EBF_DONE;
+
+    div.u64 %rd5, %rd1, %rd3;      // b
+    rem.u64 %rd6, %rd1, %rd3;      // col
+    ld.param.u64 %rd7, [p_bag_len];
+    ld.param.u64 %rd8, [p_indices];
+    mul.lo.u64 %rd9, %rd5, %rd7;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd8, %rd8, %rd9;      // &indices[b * bag_len]
+
+    ld.param.u64 %rd10, [p_weight];
+    ld.param.u64 %rd11, [p_num_emb];
+    ld.param.s64 %sd1, [p_pad_idx];
+    mov.f32 %f1, 0f00000000;       // acc = 0.0
+    mov.u32 %r4, 0;                // count = 0
+    mov.u64 %rd12, 0;              // k = 0
+
+EBF_LOOP:
+    setp.ge.u64 %p2, %rd12, %rd7;
+    @%p2 bra EBF_END_LOOP;
+    shl.b64 %rd13, %rd12, 2;
+    add.u64 %rd13, %rd8, %rd13;
+    ld.global.f32 %f2, [%rd13];
+    mov.f32 %f3, 0f00000000;
+    setp.lt.f32 %p3, %f2, %f3;
+    @%p3 bra EBF_NEXT;
+    cvt.rni.s64.f32 %sd2, %f2;
+    setp.lt.s64 %p3, %sd2, 0;
+    @%p3 bra EBF_NEXT;
+    setp.eq.s64 %p3, %sd2, %sd1;
+    @%p3 bra EBF_NEXT;
+    mov.b64 %rd14, %sd2;
+    setp.ge.u64 %p3, %rd14, %rd11;
+    @%p3 bra EBF_NEXT;
+
+    mul.lo.u64 %rd15, %rd14, %rd3;
+    add.u64 %rd15, %rd15, %rd6;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd15, %rd10, %rd15;
+    ld.global.f32 %f4, [%rd15];
+    add.f32 %f1, %f1, %f4;
+    add.u32 %r4, %r4, 1;
+
+EBF_NEXT:
+    add.u64 %rd12, %rd12, 1;
+    bra EBF_LOOP;
+
+EBF_END_LOOP:
+    ld.param.u32 %r5, [p_mode];
+    setp.eq.u32 %p4, %r5, 1;
+    setp.gt.u32 %p5, %r4, 0;
+    and.pred %p4, %p4, %p5;
+    @!%p4 bra EBF_BIAS;
+    cvt.rn.f32.u32 %f5, %r4;
+    div.rn.f32 %f1, %f1, %f5;
+
+EBF_BIAS:
+    ld.param.u64 %rd13, [p_bias];
+    setp.eq.u64 %p4, %rd13, 0;
+    @%p4 bra EBF_STORE;
+    shl.b64 %rd14, %rd6, 2;
+    add.u64 %rd13, %rd13, %rd14;
+    ld.global.f32 %f4, [%rd13];
+    add.f32 %f1, %f1, %f4;
+
+EBF_STORE:
+    ld.param.u64 %rd15, [p_out];
+    shl.b64 %rd14, %rd1, 2;
+    add.u64 %rd15, %rd15, %rd14;
+    st.global.f32 [%rd15], %f1;
+EBF_DONE:
+    ret;
+}
+
+.visible .entry ochre_embedding_bag_bwd_f32(
+    .param .u64 p_indices,
+    .param .u64 p_dy,
+    .param .u64 p_dweight,
+    .param .u64 p_dbias,
+    .param .u64 p_batch,
+    .param .u64 p_bag_len,
+    .param .u64 p_dim,
+    .param .u64 p_num_emb,
+    .param .s64 p_pad_idx,
+    .param .u32 p_mode
+)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<16>;
+    .reg .s64 %sd<4>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_batch];
+    ld.param.u64 %rd3, [p_dim];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra EBB_DONE;
+
+    div.u64 %rd5, %rd1, %rd3;      // b
+    rem.u64 %rd6, %rd1, %rd3;      // col
+
+    ld.param.u64 %rd10, [p_dy];
+    shl.b64 %rd9, %rd1, 2;
+    add.u64 %rd10, %rd10, %rd9;
+    ld.global.f32 %f1, [%rd10];    // dy[b, col]
+
+    // Accumulate dbias if present
+    ld.param.u64 %rd11, [p_dbias];
+    setp.eq.u64 %p2, %rd11, 0;
+    @%p2 bra EBB_SKIP_BIAS;
+    shl.b64 %rd12, %rd6, 2;
+    add.u64 %rd11, %rd11, %rd12;
+    atom.global.add.f32 %f2, [%rd11], %f1;
+
+EBB_SKIP_BIAS:
+    ld.param.u64 %rd7, [p_bag_len];
+    ld.param.u64 %rd8, [p_indices];
+    mul.lo.u64 %rd9, %rd5, %rd7;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd8, %rd8, %rd9;      // &indices[b * bag_len]
+    ld.param.u64 %rd11, [p_num_emb];
+    ld.param.s64 %sd1, [p_pad_idx];
+    ld.param.u32 %r5, [p_mode];
+
+    setp.eq.u32 %p4, %r5, 1;
+    @!%p4 bra EBB_SCATTER_INIT;
+
+    // Count valid items for Mean mode
+    mov.u32 %r4, 0;
+    mov.u64 %rd12, 0;
+EBB_CNT_LOOP:
+    setp.ge.u64 %p2, %rd12, %rd7;
+    @%p2 bra EBB_CNT_DONE;
+    shl.b64 %rd13, %rd12, 2;
+    add.u64 %rd13, %rd8, %rd13;
+    ld.global.f32 %f2, [%rd13];
+    mov.f32 %f3, 0f00000000;
+    setp.lt.f32 %p3, %f2, %f3;
+    @%p3 bra EBB_CNT_NEXT;
+    cvt.rni.s64.f32 %sd2, %f2;
+    setp.lt.s64 %p3, %sd2, 0;
+    @%p3 bra EBB_CNT_NEXT;
+    setp.eq.s64 %p3, %sd2, %sd1;
+    @%p3 bra EBB_CNT_NEXT;
+    mov.b64 %rd14, %sd2;
+    setp.ge.u64 %p3, %rd14, %rd11;
+    @%p3 bra EBB_CNT_NEXT;
+    add.u32 %r4, %r4, 1;
+EBB_CNT_NEXT:
+    add.u64 %rd12, %rd12, 1;
+    bra EBB_CNT_LOOP;
+
+EBB_CNT_DONE:
+    setp.eq.u32 %p5, %r4, 0;
+    @%p5 bra EBB_DONE;
+    cvt.rn.f32.u32 %f4, %r4;
+    div.rn.f32 %f1, %f1, %f4;
+
+EBB_SCATTER_INIT:
+    ld.param.u64 %rd10, [p_dweight];
+    mov.u64 %rd12, 0;
+EBB_SCATTER_LOOP:
+    setp.ge.u64 %p2, %rd12, %rd7;
+    @%p2 bra EBB_DONE;
+    shl.b64 %rd13, %rd12, 2;
+    add.u64 %rd13, %rd8, %rd13;
+    ld.global.f32 %f2, [%rd13];
+    mov.f32 %f3, 0f00000000;
+    setp.lt.f32 %p3, %f2, %f3;
+    @%p3 bra EBB_SCATTER_NEXT;
+    cvt.rni.s64.f32 %sd2, %f2;
+    setp.lt.s64 %p3, %sd2, 0;
+    @%p3 bra EBB_SCATTER_NEXT;
+    setp.eq.s64 %p3, %sd2, %sd1;
+    @%p3 bra EBB_SCATTER_NEXT;
+    mov.b64 %rd14, %sd2;
+    setp.ge.u64 %p3, %rd14, %rd11;
+    @%p3 bra EBB_SCATTER_NEXT;
+
+    mul.lo.u64 %rd15, %rd14, %rd3;
+    add.u64 %rd15, %rd15, %rd6;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd15, %rd10, %rd15;
+    atom.global.add.f32 %f5, [%rd15], %f1;
+
+EBB_SCATTER_NEXT:
+    add.u64 %rd12, %rd12, 1;
+    bra EBB_SCATTER_LOOP;
+EBB_DONE:
+    ret;
+}
+
 .visible .entry ochre_bshd_to_bhsd_f32(
     .param .u64 p_src,
     .param .u64 p_dst,
@@ -9712,6 +9987,8 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         quant_dequant_f16: get_fn("ochre_quant_dequant_f16_to_f32")?,
         quant_dequant_q4_k: get_fn("ochre_quant_dequant_q4_k_to_f32")?,
         adamw8bit_step: get_fn("ochre_adamw8bit_step_f32")?,
+        embedding_bag_fwd_f32: get_fn("ochre_embedding_bag_fwd_f32")?,
+        embedding_bag_bwd_f32: get_fn("ochre_embedding_bag_bwd_f32")?,
     })
 }
 
@@ -12101,7 +12378,7 @@ impl<'a> CudaVramSession<'a> {
         }
     }
 
-    /// Device-resident activation backward (`kind`: 0=ReLU, 1=Sigmoid, 2=Tanh, 3=GELU, 4=SiLU).
+    /// Device-resident activation backward (`kind`: 0=ReLU, 1=Sigmoid, 2=Tanh, 3=GELU, 4=SiLU, 5=CReLU, 6=SCReLU).
     pub fn act_bwd_f32(
         &self,
         mut d_x: CuDevicePtr,
@@ -12144,6 +12421,76 @@ impl<'a> CudaVramSession<'a> {
                 launch_1d_async(self.rt, ptx.act_bwd_f32, n, 256, &mut params)
             }
         }
+    }
+
+    /// Device-resident `EmbeddingBag` forward from `f32`-encoded `[batch, bag_len]` indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embedding_bag_fwd_dev_f32(
+        &self,
+        mut d_indices: CuDevicePtr,
+        mut d_weight: CuDevicePtr,
+        mut d_bias: CuDevicePtr,
+        mut d_out: CuDevicePtr,
+        batch: usize,
+        bag_len: usize,
+        dim: usize,
+        num_emb: usize,
+        mut pad_idx: i64,
+        mut mode: u32,
+    ) -> OchreResult<()> {
+        let ptx = self.ptx()?;
+        let mut batch_u64 = batch as u64;
+        let mut bag_u64 = bag_len as u64;
+        let mut dim_u64 = dim as u64;
+        let mut num_u64 = num_emb as u64;
+        let mut params: [*mut c_void; 10] = [
+            (&mut d_indices as *mut CuDevicePtr).cast(),
+            (&mut d_weight as *mut CuDevicePtr).cast(),
+            (&mut d_bias as *mut CuDevicePtr).cast(),
+            (&mut d_out as *mut CuDevicePtr).cast(),
+            (&mut batch_u64 as *mut u64).cast(),
+            (&mut bag_u64 as *mut u64).cast(),
+            (&mut dim_u64 as *mut u64).cast(),
+            (&mut num_u64 as *mut u64).cast(),
+            (&mut pad_idx as *mut i64).cast(),
+            (&mut mode as *mut u32).cast(),
+        ];
+        launch_1d_async(self.rt, ptx.embedding_bag_fwd_f32, batch * dim, 256, &mut params)
+    }
+
+    /// Device-resident `EmbeddingBag` scatter-add backward from `f32`-encoded `[batch, bag_len]` indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embedding_bag_bwd_dev_f32(
+        &self,
+        mut d_indices: CuDevicePtr,
+        mut d_dy: CuDevicePtr,
+        mut d_dweight: CuDevicePtr,
+        mut d_dbias: CuDevicePtr,
+        batch: usize,
+        bag_len: usize,
+        dim: usize,
+        num_emb: usize,
+        mut pad_idx: i64,
+        mut mode: u32,
+    ) -> OchreResult<()> {
+        let ptx = self.ptx()?;
+        let mut batch_u64 = batch as u64;
+        let mut bag_u64 = bag_len as u64;
+        let mut dim_u64 = dim as u64;
+        let mut num_u64 = num_emb as u64;
+        let mut params: [*mut c_void; 10] = [
+            (&mut d_indices as *mut CuDevicePtr).cast(),
+            (&mut d_dy as *mut CuDevicePtr).cast(),
+            (&mut d_dweight as *mut CuDevicePtr).cast(),
+            (&mut d_dbias as *mut CuDevicePtr).cast(),
+            (&mut batch_u64 as *mut u64).cast(),
+            (&mut bag_u64 as *mut u64).cast(),
+            (&mut dim_u64 as *mut u64).cast(),
+            (&mut num_u64 as *mut u64).cast(),
+            (&mut pad_idx as *mut i64).cast(),
+            (&mut mode as *mut u32).cast(),
+        ];
+        launch_1d_async(self.rt, ptx.embedding_bag_bwd_f32, batch * dim, 256, &mut params)
     }
 
     /// Device-resident fused CrossEntropy + gradient; accumulates `batch_loss * rows` into `d_epoch_loss`.
@@ -18638,6 +18985,8 @@ mod tests {
             "ochre_quant_dequant_f16_to_f32",
             "ochre_quant_dequant_q4_k_to_f32",
             "ochre_adamw8bit_step_f32",
+            "ochre_embedding_bag_fwd_f32",
+            "ochre_embedding_bag_bwd_f32",
         ];
         for entry in required_entries {
             assert!(
