@@ -852,7 +852,13 @@ impl Sequential {
                     let indices: Vec<i64> = cur
                         .data
                         .iter()
-                        .map(|&v| if !v.is_finite() || v < 0.0 { -1 } else { v.round() as i64 })
+                        .map(|&v| {
+                            if !v.is_finite() || v < 0.0 {
+                                -1
+                            } else {
+                                v.round() as i64
+                            }
+                        })
                         .collect();
                     eb.forward(&indices, batch, bag_len)?
                 }
@@ -3417,7 +3423,8 @@ impl Sequential {
     ) -> Option<OchreResult<Vec<f32>>> {
         let max_bs = batch_size.min(n_samples);
         let dtype = self.dtype;
-        let reuse_optim = !reset_optimizer && self.optim_state.matches(optimizer, &plan.param_ranges);
+        let reuse_optim =
+            !reset_optimizer && self.optim_state.matches(optimizer, &plan.param_ranges);
         let initial_opt_step = if reuse_optim {
             self.optim_state.step_count
         } else {
@@ -4567,11 +4574,12 @@ impl Sequential {
             // 5. Download updated weights/biases, optimizer moments & BN running stats ONCE after training finishes!
             let _ = (&mut d_grad_a, &mut d_grad_b);
             let mut host_opt_m: Vec<Vec<f32>> = Vec::with_capacity(n_params_total);
-            let mut host_opt_v: Vec<Vec<f32>> = if matches!(optimizer, OptimKind::Adam | OptimKind::AdamW) {
-                Vec::with_capacity(n_params_total)
-            } else {
-                Vec::new()
-            };
+            let mut host_opt_v: Vec<Vec<f32>> =
+                if matches!(optimizer, OptimKind::Adam | OptimKind::AdamW) {
+                    Vec::with_capacity(n_params_total)
+                } else {
+                    Vec::new()
+                };
             for (pi, &(layer_idx, sub_idx, len)) in plan.param_ranges.iter().enumerate() {
                 let mut host_p = vec![0.0f32; len];
                 sess.dtoh_f32(&mut host_p, &d_params[pi])?;

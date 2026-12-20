@@ -864,9 +864,7 @@ impl EmbeddingBag {
             weight.data[pad * embedding_dim..(pad + 1) * embedding_dim].fill(0.0);
         }
         let bias = if use_bias {
-            Some(
-                Tensor::zeros(vec![embedding_dim], dtype, device).with_requires_grad(true),
-            )
+            Some(Tensor::zeros(vec![embedding_dim], dtype, device).with_requires_grad(true))
         } else {
             None
         };
@@ -930,12 +928,7 @@ impl EmbeddingBag {
     }
 
     /// Forward pass for `[batch, bag_len]` integer indices (negative indices or `padding_idx` are ignored).
-    pub fn forward(
-        &self,
-        indices: &[i64],
-        batch: usize,
-        bag_len: usize,
-    ) -> OchreResult<Tensor> {
+    pub fn forward(&self, indices: &[i64], batch: usize, bag_len: usize) -> OchreResult<Tensor> {
         if indices.len() != batch * bag_len {
             return Err(OchreError::InvalidParameter(format!(
                 "EmbeddingBag indices length {} does not match {batch}x{bag_len} ( >_< )",
@@ -977,8 +970,7 @@ impl EmbeddingBag {
         }
         let out_shape = vec![batch, dim];
         let grad_active = AutogradTape::is_grad_enabled()
-            && (self.weight.requires_grad
-                || self.bias.as_ref().is_some_and(|b| b.requires_grad));
+            && (self.weight.requires_grad || self.bias.as_ref().is_some_and(|b| b.requires_grad));
         let node_id = if grad_active {
             Some(AutogradTape::record(Op::EmbeddingBag {
                 weight_id: self.weight.node_id,
@@ -1206,7 +1198,14 @@ mod tests {
         AutogradTape::clear();
         let x = Tensor::new(vals.clone(), vec![6], DType::F32, DeviceType::Cpu, true).unwrap();
         let y = CReLU.forward(&x).unwrap();
-        let w = Tensor::new(upstream.clone(), vec![6], DType::F32, DeviceType::Cpu, false).unwrap();
+        let w = Tensor::new(
+            upstream.clone(),
+            vec![6],
+            DType::F32,
+            DeviceType::Cpu,
+            false,
+        )
+        .unwrap();
         let grads = y.mul(&w).unwrap().sum(None).unwrap().backward().unwrap();
         let dx = grads.get(x.node_id.unwrap()).unwrap();
         for i in 0..vals.len() {
@@ -1215,14 +1214,25 @@ mod tests {
             let f_plus = (vals[i] + eps).clamp(0.0, 1.0) * upstream[i];
             let f_minus = (vals[i] - eps).clamp(0.0, 1.0) * upstream[i];
             let num = (f_plus - f_minus) / (2.0 * eps);
-            assert!((dx[i] - num).abs() < 1e-3, "crelu grad[{i}]: {} vs {num}", dx[i]);
+            assert!(
+                (dx[i] - num).abs() < 1e-3,
+                "crelu grad[{i}]: {} vs {num}",
+                dx[i]
+            );
         }
 
         // SCReLU forward & gradient check
         AutogradTape::clear();
         let x = Tensor::new(vals.clone(), vec![6], DType::F32, DeviceType::Cpu, true).unwrap();
         let y = SCReLU.forward(&x).unwrap();
-        let w = Tensor::new(upstream.clone(), vec![6], DType::F32, DeviceType::Cpu, false).unwrap();
+        let w = Tensor::new(
+            upstream.clone(),
+            vec![6],
+            DType::F32,
+            DeviceType::Cpu,
+            false,
+        )
+        .unwrap();
         let grads = y.mul(&w).unwrap().sum(None).unwrap().backward().unwrap();
         let dx = grads.get(x.node_id.unwrap()).unwrap();
         for i in 0..vals.len() {
@@ -1231,21 +1241,36 @@ mod tests {
             let c_p = (vals[i] + eps).clamp(0.0, 1.0);
             let c_m = (vals[i] - eps).clamp(0.0, 1.0);
             let num = ((c_p * c_p - c_m * c_m) * upstream[i]) / (2.0 * eps);
-            assert!((dx[i] - num).abs() < 1e-3, "screlu grad[{i}]: {} vs {num}", dx[i]);
+            assert!(
+                (dx[i] - num).abs() < 1e-3,
+                "screlu grad[{i}]: {} vs {num}",
+                dx[i]
+            );
         }
 
         // Generic Tensor::clamp(-0.5, 0.75) check
         AutogradTape::clear();
         let x = Tensor::new(vals.clone(), vec![6], DType::F32, DeviceType::Cpu, true).unwrap();
         let y = x.clamp(-0.5, 0.75).unwrap();
-        let w = Tensor::new(upstream.clone(), vec![6], DType::F32, DeviceType::Cpu, false).unwrap();
+        let w = Tensor::new(
+            upstream.clone(),
+            vec![6],
+            DType::F32,
+            DeviceType::Cpu,
+            false,
+        )
+        .unwrap();
         let grads = y.mul(&w).unwrap().sum(None).unwrap().backward().unwrap();
         let dx = grads.get(x.node_id.unwrap()).unwrap();
         for i in 0..vals.len() {
             let f_plus = (vals[i] + eps).clamp(-0.5, 0.75) * upstream[i];
             let f_minus = (vals[i] - eps).clamp(-0.5, 0.75) * upstream[i];
             let num = (f_plus - f_minus) / (2.0 * eps);
-            assert!((dx[i] - num).abs() < 1e-3, "clamp grad[{i}]: {} vs {num}", dx[i]);
+            assert!(
+                (dx[i] - num).abs() < 1e-3,
+                "clamp grad[{i}]: {} vs {num}",
+                dx[i]
+            );
         }
     }
 

@@ -1559,7 +1559,8 @@ pub fn embedding_bag_forward(
         .collect();
     let w = weight.tensor()?;
     let b = bias.map(PyTensor::tensor).transpose()?;
-    let eb = EmbeddingBag::from_weights(w, b, EmbeddingBagMode::from_str_name(&mode)?, padding_idx)?;
+    let eb =
+        EmbeddingBag::from_weights(w, b, EmbeddingBagMode::from_str_name(&mode)?, padding_idx)?;
     Ok(PyTensor::from_tensor(eb.forward(&idx_i64, batch, bag_len)?))
 }
 

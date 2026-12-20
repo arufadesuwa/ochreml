@@ -12455,7 +12455,13 @@ impl<'a> CudaVramSession<'a> {
             (&mut pad_idx as *mut i64).cast(),
             (&mut mode as *mut u32).cast(),
         ];
-        launch_1d_async(self.rt, ptx.embedding_bag_fwd_f32, batch * dim, 256, &mut params)
+        launch_1d_async(
+            self.rt,
+            ptx.embedding_bag_fwd_f32,
+            batch * dim,
+            256,
+            &mut params,
+        )
     }
 
     /// Device-resident `EmbeddingBag` scatter-add backward from `f32`-encoded `[batch, bag_len]` indices.
@@ -12490,7 +12496,13 @@ impl<'a> CudaVramSession<'a> {
             (&mut pad_idx as *mut i64).cast(),
             (&mut mode as *mut u32).cast(),
         ];
-        launch_1d_async(self.rt, ptx.embedding_bag_bwd_f32, batch * dim, 256, &mut params)
+        launch_1d_async(
+            self.rt,
+            ptx.embedding_bag_bwd_f32,
+            batch * dim,
+            256,
+            &mut params,
+        )
     }
 
     /// Device-resident fused CrossEntropy + gradient; accumulates `batch_loss * rows` into `d_epoch_loss`.

@@ -788,13 +788,11 @@ fn backward_op(op: &Op, d_out: &[f32], grads: &mut GradStore) -> OchreResult<()>
                 let dx: Vec<f32> = d_out
                     .iter()
                     .zip(input_data.iter())
-                    .map(|(&g, &x)| {
-                        if x > *min_val && x < *max_val {
-                            g
-                        } else {
-                            0.0
-                        }
-                    })
+                    .map(
+                        |(&g, &x)| {
+                            if x > *min_val && x < *max_val { g } else { 0.0 }
+                        },
+                    )
                     .collect();
                 grads.accumulate(*id, &dx)?;
             }
