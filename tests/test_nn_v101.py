@@ -9,7 +9,7 @@ from ochreml import nn
 
 
 def test_version_tag_sync():
-    assert ochreml.__version__ == "1.0.1a1"
+    assert ochreml.__version__ == "1.0.1a2"
 
 
 def test_tensor_clamp_crelu_screlu_autograd():

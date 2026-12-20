@@ -3718,8 +3718,8 @@ impl Sequential {
                                     d_out,
                                     bs,
                                     bag_len,
-                                    eb.num_embeddings,
                                     eb.embedding_dim,
+                                    eb.num_embeddings,
                                     pad_idx,
                                     eb.mode as u32,
                                 )?;
@@ -4157,8 +4157,8 @@ impl Sequential {
                                     d_dbias,
                                     bs,
                                     bag_len,
-                                    eb.num_embeddings,
                                     eb.embedding_dim,
+                                    eb.num_embeddings,
                                     pad_idx,
                                     eb.mode as u32,
                                 )?;
@@ -4834,8 +4834,8 @@ impl Sequential {
                                 d_out,
                                 bs,
                                 bag_len,
-                                eb.num_embeddings,
                                 eb.embedding_dim,
+                                eb.num_embeddings,
                                 pad_idx,
                                 eb.mode as u32,
                             )?;
