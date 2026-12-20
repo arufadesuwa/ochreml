@@ -903,3 +903,78 @@ def test_train_dataset_and_train_lora_dataset_persistent_streaming(tmp_path: Pat
     assert all(math.isfinite(x) for x in lora_losses)
     assert lora_losses[-1] < lora_losses[0], f"train_lora_dataset loss did not drop: {lora_losses}"
     assert ds_lora.checkpoint_offset() == 8
+
+
+def test_causallm_lazy_params_optimizer_api_and_stream_parity(tmp_path):
+    """Verify lazy parameter caching (no 3x host RSS clone), optimizer_step API, and stream parity."""
+    model = nn.CausalLM(
+        vocab_size=64,
+        d_model=32,
+        num_layers=2,
+        num_heads=4,
+        num_kv_heads=2,
+        ffn_hidden_dim=64,
+        max_seq_len=32,
+        dtype="bf16",
+        device="cpu",
+        seed=42,
+    )
+    # Must NOT eagerly clone all Rust weights into Python on construction.
+    assert model._cached_params is None
+    assert model.optimizer_step() == 0
+
+    ids = [1, 2, 3, 4, 5, 6, 7, 8]
+    tgts = [2, 3, 4, 5, 6, 7, 8, 9]
+    losses = model.train_steps(ids, tgts, batch=1, seq_len=8, steps=2, lr=1e-3)
+    assert len(losses) == 2
+    # Still lazy after train_steps (invalidated, never eagerly re-cloned).
+    assert model._cached_params is None
+
+    # Requesting `.parameters()` lazily populates the cache with updated weights.
+    params = list(model.parameters())
+    assert len(params) > 0
+    assert model._cached_params is not None
+
+    # Another training step invalidates the stale cache instead of holding 2x/3x copies.
+    model.train_steps(ids, tgts, batch=1, seq_len=8, steps=1, lr=1e-3)
+    assert model._cached_params is None
+
+    model.reset_optimizer_state()
+    assert model.optimizer_step() == 0
+
+    # Stream decode and generate must agree with kv_dtype="f16" and stop tokens.
+    prompt = [1, 2, 3]
+    gen_full = model.generate(
+        prompt, max_new_tokens=6, temperature=0.0, kv_dtype="f16", seed=7
+    )
+    stream_toks = list(
+        model.generate_stream(
+            prompt, max_new_tokens=6, temperature=0.0, kv_dtype="f16", seed=7
+        )
+    )
+    assert gen_full[len(prompt) :] == stream_toks
+    assert model.last_generation_stats is not None
+    assert model.last_generation_stats["tokens"] == len(stream_toks)
+
+    if len(stream_toks) >= 2:
+        stop_tok = stream_toks[1]
+        stopped_gen = model.generate(
+            prompt,
+            max_new_tokens=6,
+            temperature=0.0,
+            stop_token_ids=[stop_tok],
+            kv_dtype="f16",
+            seed=7,
+        )
+        stopped_stream = list(
+            model.generate_stream(
+                prompt,
+                max_new_tokens=6,
+                temperature=0.0,
+                stop_token_ids=[stop_tok],
+                kv_dtype="f16",
+                seed=7,
+            )
+        )
+        assert stopped_gen[len(prompt) :] == stopped_stream == stream_toks[:1]
+

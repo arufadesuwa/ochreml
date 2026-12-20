@@ -1461,6 +1461,127 @@ pub struct TrainableCausalWeights {
     pub layers: Vec<CausalLMBlock>,
     pub final_norm: RMSNorm,
     pub lm_head: Linear,
+    /// Accelerator-resident AdamW moments kept alive between `train_steps`/`train_dataset` calls.
+    pub opt_cache: OptimizerStateCache,
+}
+
+/// VRAM-resident AdamW / 8-bit AdamW moments persisted across CUDA training calls.
+///
+/// In 8-bit mode `m`/`v` hold packed quantized states and `m_sc`/`v_sc` the blockwise scales;
+/// in FP32 mode `m_sc`/`v_sc` stay empty.
+#[cfg(feature = "cuda-dynamic")]
+struct CudaOptState {
+    gpu_id: usize,
+    optimizer_8bit: bool,
+    param_lens: Vec<usize>,
+    m: Vec<CudaDeviceBuf>,
+    v: Vec<CudaDeviceBuf>,
+    m_sc: Vec<CudaDeviceBuf>,
+    v_sc: Vec<CudaDeviceBuf>,
+    opt_step: usize,
+}
+
+#[cfg(feature = "cuda-dynamic")]
+impl CudaOptState {
+    fn alloc(
+        sess: &cuda_nn::CudaVramSession<'_>,
+        gpu_id: usize,
+        optimizer_8bit: bool,
+        param_lens: &[usize],
+    ) -> OchreResult<Self> {
+        let n = param_lens.len();
+        let mut state = Self {
+            gpu_id,
+            optimizer_8bit,
+            param_lens: param_lens.to_vec(),
+            m: Vec::with_capacity(n),
+            v: Vec::with_capacity(n),
+            m_sc: Vec::with_capacity(if optimizer_8bit { n } else { 0 }),
+            v_sc: Vec::with_capacity(if optimizer_8bit { n } else { 0 }),
+            opt_step: 0,
+        };
+        for &len in param_lens {
+            if !optimizer_8bit {
+                state.m.push(sess.alloc_zeros_f32(len)?);
+                state.v.push(sess.alloc_zeros_f32(len)?);
+                continue;
+            }
+            let num_blocks = len.div_ceil(256);
+            // Zero-init quantized 8-bit states on GPU (4-byte padded) without host RAM.
+            state.m.push(sess.alloc_zeros_f32(len.div_ceil(4))?);
+            state.v.push(sess.alloc_zeros_f32(len.div_ceil(4))?);
+            state.m_sc.push(sess.alloc_zeros_f32(num_blocks)?);
+            let v_sc = sess.alloc_f32(num_blocks)?;
+            if num_blocks > 0 {
+                sess.fill_f32(v_sc.ptr(), 1e-12, num_blocks)?;
+            }
+            state.v_sc.push(v_sc);
+        }
+        Ok(state)
+    }
+
+    fn matches(&self, gpu_id: usize, optimizer_8bit: bool, param_lens: &[usize]) -> bool {
+        self.gpu_id == gpu_id
+            && self.optimizer_8bit == optimizer_8bit
+            && self.param_lens == param_lens
+    }
+}
+
+/// Shared handle to persisted optimizer state (cheap to clone; clones share the same state).
+///
+/// Without this cache every `train_dataset` call restarted AdamW from zero moments and
+/// `t = 0`, producing large bias-corrected updates and loss spikes at each chunk boundary.
+#[derive(Clone, Default)]
+pub struct OptimizerStateCache {
+    #[cfg(feature = "cuda-dynamic")]
+    cuda: Arc<std::sync::Mutex<Option<CudaOptState>>>,
+}
+
+impl std::fmt::Debug for OptimizerStateCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OptimizerStateCache")
+            .field("step", &self.step())
+            .finish()
+    }
+}
+
+impl OptimizerStateCache {
+    /// Drops any persisted optimizer state, releasing its accelerator memory.
+    pub fn clear(&self) {
+        #[cfg(feature = "cuda-dynamic")]
+        if let Ok(mut guard) = self.cuda.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Number of optimizer steps accumulated in the persisted state (`0` if none).
+    pub fn step(&self) -> usize {
+        #[cfg(feature = "cuda-dynamic")]
+        if let Ok(guard) = self.cuda.lock() {
+            return guard.as_ref().map_or(0, |s| s.opt_step);
+        }
+        0
+    }
+
+    #[cfg(feature = "cuda-dynamic")]
+    fn take_cuda(
+        &self,
+        gpu_id: usize,
+        optimizer_8bit: bool,
+        param_lens: &[usize],
+    ) -> Option<CudaOptState> {
+        let state = self.cuda.lock().ok()?.take()?;
+        state
+            .matches(gpu_id, optimizer_8bit, param_lens)
+            .then_some(state)
+    }
+
+    #[cfg(feature = "cuda-dynamic")]
+    fn store_cuda(&self, state: CudaOptState) {
+        if let Ok(mut guard) = self.cuda.lock() {
+            *guard = Some(state);
+        }
+    }
 }
 
 struct TrainableGradOptState {
@@ -1716,6 +1837,7 @@ impl CausalLM {
                 layers,
                 final_norm,
                 lm_head,
+                opt_cache: OptimizerStateCache::default(),
             })),
             device,
             embedded_tokenizer: None,
@@ -2110,6 +2232,32 @@ impl CausalLM {
         top_p: f32,
         seed: u64,
     ) -> Option<OchreResult<Vec<usize>>> {
+        self.generate_cuda_vram_inner(
+            gpu_id,
+            prompt_ids,
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            &[],
+            seed,
+        )
+    }
+
+    /// Internal 100% VRAM-resident autoregressive generation supporting early stop tokens and tied embeddings.
+    #[cfg(feature = "cuda-dynamic")]
+    #[allow(clippy::too_many_arguments)]
+    fn generate_cuda_vram_inner(
+        &self,
+        gpu_id: usize,
+        prompt_ids: &[usize],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        stop_token_ids: &[usize],
+        seed: u64,
+    ) -> Option<OchreResult<Vec<usize>>> {
         let CausalLMWeights::Trainable(trainable) = &self.weights else {
             return None;
         };
@@ -2186,7 +2334,12 @@ impl CausalLM {
                 });
             }
             let d_final_g = sess.upload_f32(&trainable.final_norm.gamma.data)?;
-            let d_lm_head = sess.upload_f32(&trainable.lm_head.weight.data)?;
+            let d_lm_head = if self.config.tie_word_embeddings {
+                None
+            } else {
+                Some(sess.upload_f32(&trainable.lm_head.weight.data)?)
+            };
+            let d_lm_head_ptr = d_lm_head.as_ref().map_or(d_emb.ptr(), CudaDeviceBuf::ptr);
 
             let prompt_u64: Vec<u64> = prompt_ids.iter().map(|&id| id as u64).collect();
             let d_prompt_ids = sess.upload_u64(&prompt_u64)?;
@@ -2515,7 +2668,7 @@ impl CausalLM {
                     vocab_size,
                     d_model,
                     d_final_h.ptr(),
-                    d_lm_head.ptr(),
+                    d_lm_head_ptr,
                     d_logits.ptr(),
                     false,
                     true,
@@ -2533,6 +2686,9 @@ impl CausalLM {
                     &mut rng,
                     &mut sample_buf,
                 );
+                if stop_token_ids.contains(&next_tok) {
+                    break;
+                }
                 output.push(next_tok);
 
                 if step_idx + 1 < max_new_tokens {
@@ -2593,30 +2749,17 @@ impl CausalLM {
 
         let effective_kv = kv_dtype.unwrap_or(self.config.kv_dtype);
         #[cfg(feature = "cuda-dynamic")]
-        if matches!(self.weights, CausalLMWeights::Trainable(_))
-            && matches!(self.device, DeviceType::Gpu(_) | DeviceType::MultiGpu(_))
-            && !self.has_linear_bias()
-            && self.lora.is_none()
-            && !self.config.tie_word_embeddings
-            && stop_token_ids.is_empty()
-            && effective_kv == KVCacheDType::F32
-        {
-            let gpu_id = match &self.device {
-                DeviceType::Gpu(id) => *id,
-                DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
-                _ => 0,
-            };
-            if let Some(res) = self.generate_cuda_vram(
-                gpu_id,
-                prompt_ids,
-                max_new_tokens,
-                temperature,
-                top_k,
-                top_p,
-                seed,
-            ) {
-                return res;
-            }
+        if let Some(res) = self.try_generate_trainable_vram(
+            prompt_ids,
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            stop_token_ids,
+            seed,
+        ) {
+            output.extend(res?);
+            return Ok(output);
         }
 
         let mut session = self.begin_decode(
@@ -2633,6 +2776,62 @@ impl CausalLM {
             output.push(tok);
         }
         Ok(output)
+    }
+
+    /// Runs 100% VRAM-resident generation for eligible trainable CUDA models and returns only the
+    /// newly generated tokens, truncated before the first stop token (matching `DecodeSession`).
+    ///
+    /// The VRAM path keeps its KV cache in FP32, so any requested `kv_dtype` is satisfied at equal or
+    /// higher precision; this avoids the host-RAM CPU decode that re-reads all FP32 weights per token.
+    #[cfg(feature = "cuda-dynamic")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_generate_trainable_vram(
+        &self,
+        prompt_ids: &[usize],
+        max_new_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        stop_token_ids: &[usize],
+        seed: u64,
+    ) -> Option<OchreResult<Vec<usize>>> {
+        let gpu_id = match &self.device {
+            DeviceType::Gpu(id) => *id,
+            DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
+            _ => return None,
+        };
+        let eligible = matches!(self.weights, CausalLMWeights::Trainable(_))
+            && !self.has_linear_bias()
+            && self.lora.is_none();
+        if !eligible || max_new_tokens == 0 {
+            return None;
+        }
+        let res = self.generate_cuda_vram_inner(
+            gpu_id,
+            prompt_ids,
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            stop_token_ids,
+            seed,
+        )?;
+        Some(res.map(|full| full.into_iter().skip(prompt_ids.len()).collect()))
+    }
+
+    /// Number of optimizer steps held in the persisted accelerator optimizer state (`0` if none).
+    pub fn optimizer_step(&self) -> usize {
+        match &self.weights {
+            CausalLMWeights::Trainable(t) => t.opt_cache.step(),
+            CausalLMWeights::Compact(_) => 0,
+        }
+    }
+
+    /// Drops persisted AdamW moments (frees their VRAM); the next training call restarts at `t = 0`.
+    pub fn reset_optimizer_state(&self) {
+        if let CausalLMWeights::Trainable(t) = &self.weights {
+            t.opt_cache.clear();
+        }
     }
 
     /// Starts a streaming incremental token decoding session (`DecodeSession`) (*≧ω≦*).
@@ -2653,7 +2852,28 @@ impl CausalLM {
         let effective_kv = kv_dtype.unwrap_or(self.config.kv_dtype);
 
         #[cfg(feature = "cuda-dynamic")]
-        let cuda_compact = self.try_init_cuda_compact_decode(total_len);
+        let precomputed = match self.try_generate_trainable_vram(
+            prompt_ids,
+            max_new_tokens,
+            temperature,
+            top_k,
+            top_p,
+            stop_token_ids,
+            seed,
+        ) {
+            Some(res) => Some(std::collections::VecDeque::from(res?)),
+            None => None,
+        };
+        #[cfg(not(feature = "cuda-dynamic"))]
+        let precomputed: Option<std::collections::VecDeque<usize>> = None;
+        let use_precomputed = precomputed.is_some();
+
+        #[cfg(feature = "cuda-dynamic")]
+        let cuda_compact = if use_precomputed {
+            None
+        } else {
+            self.try_init_cuda_compact_decode(total_len)
+        };
         #[cfg(feature = "tpu-pjrt")]
         let tpu_compact = match (&self.device, &self.weights) {
             (DeviceType::Tpu(tpu_id), CausalLMWeights::Compact(c)) => {
@@ -2677,7 +2897,7 @@ impl CausalLM {
         #[cfg(not(feature = "tpu-pjrt"))]
         let use_tpu_compact = false;
 
-        let (caches, scratch) = if use_cuda_compact || use_tpu_compact {
+        let (caches, scratch) = if use_cuda_compact || use_tpu_compact || use_precomputed {
             (Vec::new(), DecodeScratch::None)
         } else {
             let head_dim = self.config.effective_head_dim();
@@ -2694,7 +2914,7 @@ impl CausalLM {
             }
             (vc, DecodeScratch::new(&self.config, prompt_ids.len()))
         };
-        let sample_buf = if temperature > 1e-6 {
+        let sample_buf = if temperature > 1e-6 && !use_precomputed {
             Vec::with_capacity(self.config.vocab_size)
         } else {
             Vec::new()
@@ -2703,6 +2923,7 @@ impl CausalLM {
             model: self.clone(),
             caches,
             scratch,
+            precomputed,
             #[cfg(feature = "cuda-dynamic")]
             cuda_compact,
             #[cfg(feature = "tpu-pjrt")]
@@ -4218,6 +4439,7 @@ impl TrainableCausalWeights {
         let num_layers = self.layers.len();
         let dtype = config.dtype;
         let c_max = opts.chunk_tokens.min(rows).max(1);
+        let opt_cache = self.opt_cache.clone();
 
         cuda_nn::with_vram_session(gpu_id, |sess| {
             struct CudaLayerActs {
@@ -4258,33 +4480,17 @@ impl TrainableCausalWeights {
             let mut param_lens = Vec::with_capacity(n_params);
             let mut d_params = Vec::with_capacity(n_params);
             let mut d_grads = Vec::with_capacity(n_params);
-            let mut d_opt_m = Vec::with_capacity(if opts.optimizer_8bit { 0 } else { n_params });
-            let mut d_opt_v = Vec::with_capacity(if opts.optimizer_8bit { 0 } else { n_params });
-            let mut d_opt_m_q = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
-            let mut d_opt_v_q = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
-            let mut d_opt_m_sc = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
-            let mut d_opt_v_sc = Vec::with_capacity(if opts.optimizer_8bit { n_params } else { 0 });
             for p in params_host {
                 let len = p.data.len();
                 param_lens.push(len);
                 d_params.push(sess.upload_f32(&p.data)?);
                 d_grads.push(sess.alloc_zeros_f32(len)?);
-                if opts.optimizer_8bit {
-                    let num_blocks = len.div_ceil(256);
-                    // Zero-init quantized 8-bit states on GPU (4-byte padded) without host RAM.
-                    d_opt_m_q.push(sess.alloc_zeros_f32(len.div_ceil(4))?);
-                    d_opt_v_q.push(sess.alloc_zeros_f32(len.div_ceil(4))?);
-                    d_opt_m_sc.push(sess.alloc_zeros_f32(num_blocks)?);
-                    let v_sc = sess.alloc_f32(num_blocks)?;
-                    if num_blocks > 0 {
-                        sess.fill_f32(v_sc.ptr(), 1e-12, num_blocks)?;
-                    }
-                    d_opt_v_sc.push(v_sc);
-                } else {
-                    d_opt_m.push(sess.alloc_zeros_f32(len)?);
-                    d_opt_v.push(sess.alloc_zeros_f32(len)?);
-                }
             }
+            let mut opt_state = match opt_cache.take_cuda(gpu_id, opts.optimizer_8bit, &param_lens)
+            {
+                Some(state) => state,
+                None => CudaOptState::alloc(sess, gpu_id, opts.optimizer_8bit, &param_lens)?,
+            };
 
             let mut d_layer_x_in = Vec::with_capacity(num_layers);
             for _ in 0..num_layers {
@@ -4355,7 +4561,7 @@ impl TrainableCausalWeights {
             } else {
                 DynamicLossScaler::disabled()
             };
-            let mut opt_step = 0usize;
+            let mut opt_step = opt_state.opt_step;
             let mut m_ids_u64 = vec![0u64; rows];
             let mut m_tgts_u64 = vec![0u64; rows];
             let mut host_grads_scratch: Vec<Vec<f32>> = if opts.use_loss_scaler {
@@ -5155,10 +5361,10 @@ impl TrainableCausalWeights {
                         sess.adamw8bit_step_dev_f32(
                             d_params[i].ptr(),
                             d_grads[i].ptr(),
-                            d_opt_m_q[i].ptr(),
-                            d_opt_v_q[i].ptr(),
-                            d_opt_m_sc[i].ptr(),
-                            d_opt_v_sc[i].ptr(),
+                            opt_state.m[i].ptr(),
+                            opt_state.v[i].ptr(),
+                            opt_state.m_sc[i].ptr(),
+                            opt_state.v_sc[i].ptr(),
                             param_lens[i],
                             step_lr,
                             0.9,
@@ -5173,8 +5379,8 @@ impl TrainableCausalWeights {
                         sess.adamw_step_dev_f32(
                             d_params[i].ptr(),
                             d_grads[i].ptr(),
-                            d_opt_m[i].ptr(),
-                            d_opt_v[i].ptr(),
+                            opt_state.m[i].ptr(),
+                            opt_state.v[i].ptr(),
                             param_lens[i],
                             step_lr,
                             0.9,
@@ -5194,16 +5400,11 @@ impl TrainableCausalWeights {
                 }
             }
 
+            // Download FP32 master weights directly into host buffers (zero temporary host clones
+            // and preserves full FP32 master precision across chunked mixed-precision training calls).
             let mut params_mut = self.parameters_mut();
             for (i, p) in params_mut.iter_mut().enumerate() {
-                let mut host_p = vec![0.0f32; param_lens[i]];
-                sess.dtoh_f32(&mut host_p, &d_params[i])?;
-                let final_p = if dtype != DType::F32 {
-                    TensorStorage::from_f32_slice(&host_p, dtype).to_f32_vec()
-                } else {
-                    host_p
-                };
-                p.data.copy_from_slice(&final_p);
+                sess.dtoh_f32(&mut p.data, &d_params[i])?;
             }
             if config.tie_word_embeddings {
                 self.lm_head
@@ -5211,6 +5412,8 @@ impl TrainableCausalWeights {
                     .data
                     .copy_from_slice(&self.tok_embeddings.weight.data);
             }
+            opt_state.opt_step = opt_step;
+            opt_cache.store_cuda(opt_state);
 
             Ok(loss_history)
         })
@@ -6001,6 +6204,7 @@ impl CausalLM {
                 layers,
                 final_norm,
                 lm_head,
+                opt_cache: OptimizerStateCache::default(),
             })),
             device,
             embedded_tokenizer: None,
@@ -7138,6 +7342,8 @@ pub struct DecodeSession {
     model: CausalLM,
     caches: Vec<KVCache>,
     scratch: DecodeScratch,
+    /// Tokens already produced by the VRAM-resident fast path, drained one per `next_token` call.
+    precomputed: Option<std::collections::VecDeque<usize>>,
     #[cfg(feature = "cuda-dynamic")]
     cuda_compact: Option<CudaCompactDecodeState>,
     #[cfg(feature = "tpu-pjrt")]
@@ -7163,6 +7369,14 @@ impl DecodeSession {
         if self.finished || self.generated_count >= self.max_new_tokens {
             self.finished = true;
             return Ok(None);
+        }
+        if let Some(queue) = self.precomputed.as_mut() {
+            let next = queue.pop_front();
+            match next {
+                Some(_) => self.generated_count += 1,
+                None => self.finished = true,
+            }
+            return Ok(next);
         }
 
         let d_model = self.model.config.d_model;

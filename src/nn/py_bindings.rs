@@ -3831,6 +3831,23 @@ impl PyCausalLM {
         Ok(guard.weight_bytes())
     }
 
+    pub fn optimizer_step(&self) -> PyResult<usize> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| PyValueError::new_err("CausalLM lock poisoned ( >_< )"))?;
+        Ok(guard.optimizer_step())
+    }
+
+    pub fn reset_optimizer_state(&self) -> PyResult<()> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| PyValueError::new_err("CausalLM lock poisoned ( >_< )"))?;
+        guard.reset_optimizer_state();
+        Ok(())
+    }
+
     pub fn quant_summary(&self) -> PyResult<String> {
         let guard = self
             .inner

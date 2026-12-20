@@ -436,6 +436,10 @@ class MultiHeadAttention(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def forward(
@@ -478,6 +482,10 @@ class SwiGLU(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def forward(self, x: Tensor) -> Tensor:
@@ -507,6 +515,10 @@ class FeedForward(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def forward(self, x: Tensor) -> Tensor:
@@ -545,6 +557,10 @@ class TransformerEncoderLayer(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def forward(self, x: Tensor) -> Tensor:
@@ -585,6 +601,10 @@ class TransformerEncoder(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def forward(self, x: Tensor) -> Tensor:
@@ -627,6 +647,10 @@ class TransformerDecoderLayer(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def forward(
@@ -682,6 +706,10 @@ class TransformerDecoder(Module):
         self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def forward(
@@ -759,7 +787,8 @@ class CausalLM(Module):
             BpeTokenizer._from_rust(rust_tok) if rust_tok is not None else None
         )
         self.last_generation_stats: Optional[Dict[str, Any]] = None
-        self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
+        # Lazy cache: avoid eagerly cloning multi-GB Rust weights into Python unless `.parameters()` is requested.
+        self._cached_params: Optional[List[Parameter]] = None
 
     @property
     def tokenizer(self) -> Optional[BpeTokenizer]:
@@ -951,6 +980,10 @@ class CausalLM(Module):
             }
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     def new_kv_caches(self, batch: int = 1) -> List[KVCache]:
@@ -1000,6 +1033,22 @@ class CausalLM(Module):
     def weight_bytes(self) -> int:
         return int(self._rust.weight_bytes())
 
+    def optimizer_step(self) -> int:
+        """Return the AdamW step count persisted on the accelerator (``0`` if none) (＾▽＾).
+
+        On CUDA, AdamW moments stay in VRAM between ``train_steps`` / ``train_dataset``
+        calls, so chunked training loops continue the same optimizer trajectory.
+        """
+        return int(self._rust.optimizer_step())
+
+    def reset_optimizer_state(self) -> None:
+        """Drop persisted AdamW moments and free their VRAM (＾▽＾).
+
+        Call this after a throwaway benchmark run, before switching datasets, or before
+        inference when VRAM is tight. The next training call restarts AdamW at ``t = 0``.
+        """
+        self._rust.reset_optimizer_state()
+
     def quant_summary(self) -> str:
         return str(self._rust.quant_summary())
 
@@ -1043,7 +1092,7 @@ class CausalLM(Module):
                 zero_stage=int(zero_stage),
             )
         )
-        self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
+        self._cached_params = None
         return losses
 
     def train_dataset(
@@ -1084,7 +1133,7 @@ class CausalLM(Module):
                 zero_stage=int(zero_stage),
             )
         )
-        self._cached_params = [Parameter._from_rust(p) for p in self._rust.parameters()]
+        self._cached_params = None
         return losses
 
     def attach_lora(
@@ -1277,6 +1326,10 @@ class LoRALinear(Module):
         return obj
 
     def _rust_owned_parameters(self) -> List[Parameter]:
+        if self._cached_params is None:
+            self._cached_params = [
+                Parameter._from_rust(p) for p in self._rust.parameters()
+            ]
         return self._cached_params
 
     @property
