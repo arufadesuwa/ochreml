@@ -125,6 +125,7 @@ pub enum OptimKind {
 pub enum LossKind {
     CrossEntropy,
     MSE,
+    BCEWithLogits,
 }
 
 /// Declarative layer specification for constructing a `Sequential` model.
@@ -1016,6 +1017,7 @@ impl Sequential {
 
         #[cfg(feature = "cuda-dynamic")]
         if matches!(self.device, DeviceType::Gpu(_) | DeviceType::MultiGpu(_))
+            && loss != LossKind::BCEWithLogits
             && can_use_cuda_vram(&self.layers)
         {
             let gpu_id = match &self.device {
@@ -1275,6 +1277,13 @@ impl Sequential {
                     LossKind::MSE => {
                         mse.forward_into(logits, &batch_y_reg[..bs * out_dim], d_loss_slice)?
                     }
+                    LossKind::BCEWithLogits => cpu_bce_with_logits_grad_into(
+                        logits,
+                        &batch_y_reg[..bs * out_dim],
+                        bs,
+                        out_dim,
+                        d_loss_slice,
+                    ),
                 };
                 epoch_loss += (batch_loss as f64) * (bs as f64);
 
@@ -1403,6 +1412,7 @@ impl Sequential {
 
         #[cfg(feature = "cuda-dynamic")]
         if matches!(self.device, DeviceType::Gpu(_) | DeviceType::MultiGpu(_))
+            && loss != LossKind::BCEWithLogits
             && can_use_cuda_vram(&self.layers)
         {
             let gpu_id = match &self.device {
@@ -1949,9 +1959,11 @@ fn validate_fit_inputs(
                 }
             }
         }
-        LossKind::MSE => {
+        LossKind::MSE | LossKind::BCEWithLogits => {
             let yr = y_reg.ok_or_else(|| {
-                OchreError::InvalidParameter("MSE loss requires y_reg targets ( >_< )".to_string())
+                OchreError::InvalidParameter(format!(
+                    "{loss:?} loss requires y_reg targets ( >_< )"
+                ))
             })?;
             if yr.len() != n_samples * out_dim {
                 return Err(OchreError::DimensionMismatch {
@@ -2838,6 +2850,35 @@ fn cpu_cross_entropy_grad_into(
     (total_loss * inv_rows) as f32
 }
 
+/// Numerically stable Binary Cross-Entropy with Logits for soft targets in `[0, 1]`.
+/// Loss: `max(x, 0) - x * y + log(1 + exp(-|x|))`; Grad: `(sigmoid(x) - y) / N`.
+fn cpu_bce_with_logits_grad_into(
+    logits: &[f32],
+    targets: &[f32],
+    rows: usize,
+    cols: usize,
+    d_logits: &mut [f32],
+) -> f32 {
+    let n = rows * cols;
+    let inv_n = 1.0f32 / (n.max(1) as f32);
+    let mut total_loss = 0.0f64;
+    for i in 0..n {
+        let x = logits[i];
+        let y = targets[i];
+        let abs_x = x.abs();
+        let loss_i = x.max(0.0) - x * y + (-abs_x).exp().ln_1p();
+        total_loss += loss_i as f64;
+        let sig = if x >= 0.0 {
+            1.0 / (1.0 + (-x).exp())
+        } else {
+            let ex = x.exp();
+            ex / (1.0 + ex)
+        };
+        d_logits[i] = (sig - y) * inv_n;
+    }
+    (total_loss / (rows.max(1) as f64)) as f32
+}
+
 /// Fuses `Linear` (`sgemm` + `add_bias`) + `Activation` inside the L1-hot GEMM epilogue on CPU.
 fn linear_fused_act_cpu(
     lin: &Linear,
@@ -3501,7 +3542,7 @@ impl Sequential {
             };
             let loss_buf_len = match loss {
                 LossKind::CrossEntropy => max_bs,
-                LossKind::MSE => max_bs * out_dim,
+                LossKind::MSE | LossKind::BCEWithLogits => max_bs * out_dim,
             };
             let d_losses = sess.alloc_f32(loss_buf_len)?;
             let d_epoch_loss = sess.alloc_zeros_f32(1)?;
@@ -4043,7 +4084,7 @@ impl Sequential {
                                 out_dim,
                             )?;
                         }
-                        LossKind::MSE => {
+                        LossKind::MSE | LossKind::BCEWithLogits => {
                             let d_tgt = if shuffle {
                                 d_batch_y_reg.as_ref().map_or(0, CudaDeviceBuf::ptr)
                             } else {

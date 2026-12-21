@@ -121,8 +121,9 @@ fn parse_loss_kind(s: &str) -> OchreResult<LossKind> {
     match s.trim().to_ascii_lowercase().as_str() {
         "cross_entropy" | "crossentropy" | "ce" => Ok(LossKind::CrossEntropy),
         "mse" | "mse_loss" => Ok(LossKind::MSE),
+        "bce_with_logits" | "bce" | "soft_bce" => Ok(LossKind::BCEWithLogits),
         other => Err(OchreError::InvalidParameter(format!(
-            "Unsupported loss '{other}'. Expected 'cross_entropy' or 'mse' ( >_< )"
+            "Unsupported loss '{other}'. Expected 'cross_entropy', 'mse', or 'bce_with_logits' ( >_< )"
         ))),
     }
 }
@@ -3102,7 +3103,7 @@ impl PySequential {
                     .unwrap_or_else(|| infer_last_linear_out(&self.inner).unwrap_or(inferred_out));
                 (Some(classes), None, od)
             }
-            LossKind::MSE => {
+            LossKind::MSE | LossKind::BCEWithLogits => {
                 let (yr, y_shape) = ingest_f32_data(py, y, None)?;
                 let od = out_dim.unwrap_or_else(|| {
                     if y_shape.len() >= 2 {

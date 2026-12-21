@@ -1,6 +1,6 @@
 [package]
 name = "ochreml-py"
-version = "1.0.1-alpha.2"
+version = "1.0.1-alpha.3"
 edition = "2024"
 description = "Thin PyO3 Python extension bindings for OchreML (*≧ω≦*)"
 license = "MIT OR Apache-2.0"

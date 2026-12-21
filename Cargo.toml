@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "ochreml"
-version = "1.0.1-alpha.2"
+version = "1.0.1-alpha.3"
 edition = "2024"
 description = "Fast Pure-Rust Machine Learning, Deep Learning & RL library with CUDA/wgpu/TPU acceleration (*^▽^*)"
 license = "MIT OR Apache-2.0"
