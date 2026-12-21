@@ -206,6 +206,18 @@ pub enum Op {
         mean_mode: bool,
         padding_idx: Option<usize>,
     },
+    RoutedLinear {
+        input_id: Option<usize>,
+        weight_id: Option<usize>,
+        bias_id: Option<usize>,
+        input_data: Vec<f32>,
+        weight_data: Vec<f32>,
+        route_ids: Vec<usize>,
+        batch: usize,
+        in_features: usize,
+        out_features: usize,
+        num_routes: usize,
+    },
     Custom {
         inputs: Vec<Option<usize>>,
         backward: CustomBackward,
@@ -305,6 +317,22 @@ impl Op {
             Op::EmbeddingBag {
                 weight_id, bias_id, ..
             } => {
+                if let Some(id) = weight_id {
+                    out.push(*id);
+                }
+                if let Some(id) = bias_id {
+                    out.push(*id);
+                }
+            }
+            Op::RoutedLinear {
+                input_id,
+                weight_id,
+                bias_id,
+                ..
+            } => {
+                if let Some(id) = input_id {
+                    out.push(*id);
+                }
                 if let Some(id) = weight_id {
                     out.push(*id);
                 }
@@ -1088,6 +1116,74 @@ fn backward_op(op: &Op, d_out: &[f32], grads: &mut GradStore) -> OchreResult<()>
                     let dy_row = &d_out[b * dim..(b + 1) * dim];
                     for d in 0..dim {
                         db[d] += dy_row[d];
+                    }
+                }
+                grads.accumulate(*id, &db)?;
+            }
+            Ok(())
+        }
+        Op::RoutedLinear {
+            input_id,
+            weight_id,
+            bias_id,
+            input_data,
+            weight_data,
+            route_ids,
+            batch,
+            in_features,
+            out_features,
+            num_routes,
+        } => {
+            let bs = *batch;
+            let in_f = *in_features;
+            let out_f = *out_features;
+            let nr = *num_routes;
+            let route_stride = out_f * in_f;
+
+            if let Some(id) = input_id {
+                let mut dx = vec![0.0f32; bs * in_f];
+                for b in 0..bs {
+                    let r = route_ids[b].min(nr - 1);
+                    let dy_row = &d_out[b * out_f..(b + 1) * out_f];
+                    let w_route = &weight_data[r * route_stride..(r + 1) * route_stride];
+                    let dx_row = &mut dx[b * in_f..(b + 1) * in_f];
+                    for oc in 0..out_f {
+                        let g = dy_row[oc];
+                        let w_row = &w_route[oc * in_f..(oc + 1) * in_f];
+                        for k in 0..in_f {
+                            dx_row[k] += g * w_row[k];
+                        }
+                    }
+                }
+                grads.accumulate(*id, &dx)?;
+            }
+
+            if let Some(id) = weight_id {
+                let mut dw = vec![0.0f32; nr * route_stride];
+                for b in 0..bs {
+                    let r = route_ids[b].min(nr - 1);
+                    let x_row = &input_data[b * in_f..(b + 1) * in_f];
+                    let dy_row = &d_out[b * out_f..(b + 1) * out_f];
+                    let dw_route = &mut dw[r * route_stride..(r + 1) * route_stride];
+                    for oc in 0..out_f {
+                        let g = dy_row[oc];
+                        let dw_row = &mut dw_route[oc * in_f..(oc + 1) * in_f];
+                        for k in 0..in_f {
+                            dw_row[k] += g * x_row[k];
+                        }
+                    }
+                }
+                grads.accumulate(*id, &dw)?;
+            }
+
+            if let Some(id) = bias_id {
+                let mut db = vec![0.0f32; nr * out_f];
+                for b in 0..bs {
+                    let r = route_ids[b].min(nr - 1);
+                    let dy_row = &d_out[b * out_f..(b + 1) * out_f];
+                    let db_route = &mut db[r * out_f..(r + 1) * out_f];
+                    for oc in 0..out_f {
+                        db_route[oc] += dy_row[oc];
                     }
                 }
                 grads.accumulate(*id, &db)?;

@@ -9,7 +9,7 @@ from ochreml import nn
 
 
 def test_version_tag_sync():
-    assert ochreml.__version__ == "1.0.1a3"
+    assert ochreml.__version__ == "1.0.1a4"
 
 
 def test_tensor_clamp_crelu_screlu_autograd():
@@ -184,3 +184,122 @@ def test_sequential_embedding_bag_cosine_persistent_and_dit_roundtrip():
     restored = nn.Sequential.from_dit_bytes(dit_bytes, device="cpu")
     preds_after = restored.predict(x_bags)
     np.testing.assert_allclose(preds_before, preds_after, atol=1e-6)
+
+
+def test_grouped_embedding_bag_and_routed_linear_autograd():
+    geb = nn.GroupedEmbeddingBag(
+        num_embeddings=12,
+        embedding_dim=4,
+        num_groups=2,
+        mode="sum",
+        padding_idx=0,
+        bias=True,
+        device="cpu",
+        seed=31,
+    )
+    bags = np.array([[1, 2, 0, 3, 4, 0], [2, 0, 0, 1, 3, 5]], dtype=np.uint16)
+    out = geb(bags)
+    assert out.shape == (2, 8)
+    w = geb.weight.numpy()
+    b = geb.bias.numpy()
+    expected = np.stack(
+        [
+            np.concatenate([w[1] + w[2] + b, w[3] + w[4] + b]),
+            np.concatenate([w[2] + b, w[1] + w[3] + w[5] + b]),
+        ],
+        axis=0,
+    )
+    np.testing.assert_allclose(out.numpy(), expected, atol=1e-5)
+
+    # RoutedLinear forward & finite-difference gradient check
+    rl = nn.RoutedLinear(in_features=8, out_features=2, num_routes=3, bias=True, device="cpu", seed=32)
+    routes = np.array([0, 2], dtype=np.uint8)
+    x_np = np.linspace(-0.6, 0.8, 16, dtype=np.float32).reshape(2, 8)
+    x = nn.Tensor(x_np, device="cpu", requires_grad=True)
+    y = rl(x, route_ids=routes)
+    assert y.shape == (2, 2)
+
+    rw = rl.weight.numpy()
+    rb = rl.bias.numpy()
+    expected_y = np.stack(
+        [x_np[0] @ rw[0].T + rb[0], x_np[1] @ rw[2].T + rb[2]],
+        axis=0,
+    )
+    np.testing.assert_allclose(y.numpy(), expected_y, atol=1e-5)
+
+    upstream = np.array([[1.2, -0.5], [0.7, 0.9]], dtype=np.float32)
+    (y * nn.Tensor(upstream, device="cpu")).sum().backward()
+    assert rl.weight.grad is not None and rl.bias.grad is not None and x.grad is not None
+    # Route 1 was inactive -> zero gradient
+    np.testing.assert_allclose(rl.weight.grad.numpy()[1], 0.0, atol=1e-6)
+    np.testing.assert_allclose(rl.bias.grad.numpy()[1], 0.0, atol=1e-6)
+    # Route 0 and 2 exact analytical gradients
+    np.testing.assert_allclose(rl.bias.grad.numpy()[0], upstream[0], atol=1e-5)
+    np.testing.assert_allclose(rl.bias.grad.numpy()[2], upstream[1], atol=1e-5)
+    np.testing.assert_allclose(
+        x.grad.numpy(),
+        np.stack([upstream[0] @ rw[0], upstream[1] @ rw[2]], axis=0),
+        atol=1e-5,
+    )
+
+
+def test_sequential_grouped_eb_routed_linear_and_bce_dit_roundtrip():
+    rng = np.random.default_rng(123)
+    n_samples = 96
+    bag_len = 8  # 2 groups of 4
+    x_bags = rng.integers(1, 20, size=(n_samples, bag_len), dtype=np.uint16)
+    x_bags[:, 3] = 0
+    x_bags[:, 7] = 0
+    routes = rng.integers(0, 4, size=(n_samples,), dtype=np.uint8)
+    raw = (
+        x_bags[:, :3].astype(np.float32).sum(axis=1)
+        - x_bags[:, 4:7].astype(np.float32).sum(axis=1)
+    ) / 30.0
+    sign = np.where((routes % 2) == 0, 1.0, -1.0)
+    y = (1.0 / (1.0 + np.exp(-raw * sign)))[:, None].astype(np.float32)
+
+    # 1. Probability-target MSE with Sigmoid + GroupedEmbeddingBag + RoutedLinear
+    model_mse = nn.Sequential(
+        nn.GroupedEmbeddingBag(20, 8, num_groups=2, mode="sum", padding_idx=0, bias=True),
+        nn.SCReLU(),
+        nn.RoutedLinear(16, 1, num_routes=4, bias=True),
+        nn.Sigmoid(),
+        device="cpu",
+    )
+    h_mse = model_mse.fit(
+        x_bags,
+        y,
+        epochs=20,
+        batch_size=16,
+        lr=0.03,
+        optimizer="adamw",
+        loss="mse",
+        lr_schedule="cosine",
+        min_lr=0.003,
+        route_ids=routes,
+    )
+    assert len(h_mse) == 20 and h_mse[-1] < h_mse[0]
+
+    preds_before = model_mse.predict(x_bags, route_ids=routes)
+    restored = nn.Sequential.from_dit_bytes(model_mse.to_dit_bytes(), device="cpu")
+    preds_after = restored.predict(x_bags, route_ids=routes)
+    np.testing.assert_allclose(preds_before, preds_after, atol=1e-6)
+
+    # 2. BCEWithLogits training convergence
+    model_bce = nn.Sequential(
+        nn.GroupedEmbeddingBag(20, 8, num_groups=2, mode="sum", padding_idx=0, bias=True),
+        nn.SCReLU(),
+        nn.RoutedLinear(16, 1, num_routes=4, bias=True),
+        device="cpu",
+    )
+    h_bce = model_bce.fit(
+        x_bags,
+        y,
+        epochs=15,
+        batch_size=16,
+        lr=0.03,
+        optimizer="adamw",
+        loss="bce_with_logits",
+        route_ids=routes,
+    )
+    assert len(h_bce) == 15 and h_bce[-1] < h_bce[0]

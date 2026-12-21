@@ -15,7 +15,9 @@ use crate::nn::cnn::{
 use crate::nn::dataset::{TokenBinDType, TokenDataset};
 use crate::nn::dtype::DType;
 use crate::nn::gguf::{GgufFile, load_causal_lm_from_gguf};
-use crate::nn::layers::{Dropout, Embedding, EmbeddingBag, EmbeddingBagMode, Linear};
+use crate::nn::layers::{
+    Dropout, Embedding, EmbeddingBag, EmbeddingBagMode, GroupedEmbeddingBag, Linear, RoutedLinear,
+};
 use crate::nn::lora::{LoRAAdapterState, LoRALinear};
 use crate::nn::losses::{CrossEntropyLoss, MSELoss, Reduction};
 use crate::nn::norm::{LayerNorm, RMSNorm};
@@ -374,6 +376,28 @@ fn ingest_usize_vec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<usiz
     if let Ok(buf) = PyBuffer::<u64>::get(obj) {
         let raw = buf.to_vec(py)?;
         return Ok(raw.into_iter().map(|v| v as usize).collect());
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(obj) {
+        let raw = buf.to_vec(py)?;
+        return Ok(raw.into_iter().map(usize::from).collect());
+    }
+    if let Ok(buf) = PyBuffer::<u16>::get(obj) {
+        let raw = buf.to_vec(py)?;
+        return Ok(raw.into_iter().map(usize::from).collect());
+    }
+    if let Ok(buf) = PyBuffer::<u32>::get(obj) {
+        let raw = buf.to_vec(py)?;
+        return Ok(raw.into_iter().map(|v| v as usize).collect());
+    }
+    if let Ok(buf) = PyBuffer::<i16>::get(obj) {
+        let raw = buf.to_vec(py)?;
+        return raw
+            .into_iter()
+            .map(|v| {
+                usize::try_from(v)
+                    .map_err(|_| PyValueError::new_err("Target index cannot be negative ( >_< )"))
+            })
+            .collect();
     }
     if let Ok(v) = obj.extract::<Vec<usize>>() {
         return Ok(v);
@@ -1563,6 +1587,139 @@ pub fn embedding_bag_forward(
     let eb =
         EmbeddingBag::from_weights(w, b, EmbeddingBagMode::from_str_name(&mode)?, padding_idx)?;
     Ok(PyTensor::from_tensor(eb.forward(&idx_i64, batch, bag_len)?))
+}
+
+#[pyfunction]
+#[pyo3(signature = (num_embeddings, embedding_dim, num_groups = 2, mode = "sum".to_string(), padding_idx = None, bias = false, dtype = "f32".to_string(), device = "auto".to_string(), seed = 42))]
+#[allow(clippy::too_many_arguments)]
+pub fn init_grouped_embedding_bag_params(
+    num_embeddings: usize,
+    embedding_dim: usize,
+    num_groups: usize,
+    mode: String,
+    padding_idx: Option<usize>,
+    bias: bool,
+    dtype: String,
+    device: String,
+    seed: u64,
+) -> PyResult<(PyTensor, Option<PyTensor>)> {
+    let geb = GroupedEmbeddingBag::new(
+        num_embeddings,
+        embedding_dim,
+        num_groups,
+        EmbeddingBagMode::from_str_name(&mode)?,
+        padding_idx,
+        bias,
+        parse_dtype(&dtype)?,
+        parse_device(Some(&device))?,
+        seed,
+    )?;
+    Ok((
+        PyTensor::from_tensor(geb.inner.weight),
+        geb.inner.bias.map(PyTensor::from_tensor),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (indices, weight, bias = None, num_groups = 2, mode = "sum".to_string(), padding_idx = None))]
+pub fn grouped_embedding_bag_forward(
+    py: Python<'_>,
+    indices: &Bound<'_, PyAny>,
+    weight: &PyTensor,
+    bias: Option<&PyTensor>,
+    num_groups: usize,
+    mode: String,
+    padding_idx: Option<usize>,
+) -> PyResult<PyTensor> {
+    let (raw_f32, shape) = ingest_f32_data(py, indices, None)?;
+    let (batch, bag_len) = match shape.as_slice() {
+        [b, l] if *b > 0 && *l > 0 => (*b, *l),
+        [l] if *l > 0 => (1, *l),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "GroupedEmbeddingBag expects non-empty 1D [bag_len] or 2D [batch, bag_len] indices, got shape {:?} ( >_< )",
+                other
+            )));
+        }
+    };
+    let idx_i64: Vec<i64> = raw_f32
+        .into_iter()
+        .map(|v| {
+            if !v.is_finite() || v < 0.0 {
+                -1
+            } else {
+                v.round() as i64
+            }
+        })
+        .collect();
+    let w = weight.tensor()?;
+    let b = bias.map(PyTensor::tensor).transpose()?;
+    let geb = GroupedEmbeddingBag::from_weights(
+        w,
+        b,
+        num_groups,
+        EmbeddingBagMode::from_str_name(&mode)?,
+        padding_idx,
+    )?;
+    Ok(PyTensor::from_tensor(
+        geb.forward(&idx_i64, batch, bag_len)?,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (in_features, out_features, num_routes, bias = true, dtype = "f32".to_string(), device = "auto".to_string(), seed = 42))]
+pub fn init_routed_linear_params(
+    in_features: usize,
+    out_features: usize,
+    num_routes: usize,
+    bias: bool,
+    dtype: String,
+    device: String,
+    seed: u64,
+) -> PyResult<(PyTensor, Option<PyTensor>)> {
+    let rl = RoutedLinear::new(
+        in_features,
+        out_features,
+        num_routes,
+        bias,
+        parse_dtype(&dtype)?,
+        parse_device(Some(&device))?,
+        seed,
+    )?;
+    Ok((
+        PyTensor::from_tensor(rl.weight),
+        rl.bias.map(PyTensor::from_tensor),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (x, weight, route_ids = None, bias = None))]
+pub fn routed_linear_forward(
+    py: Python<'_>,
+    x: &PyTensor,
+    weight: &PyTensor,
+    route_ids: Option<&Bound<'_, PyAny>>,
+    bias: Option<&PyTensor>,
+) -> PyResult<PyTensor> {
+    let xt = x.read_guard()?;
+    let batch = match xt.shape.as_slice() {
+        [b, _] => *b,
+        [_] => 1,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "RoutedLinear expects 1D or 2D input, got shape {:?} ( >_< )",
+                other
+            )));
+        }
+    };
+    let routes = match route_ids {
+        Some(obj) => ingest_usize_vec(py, obj)?,
+        None => vec![0usize; batch],
+    };
+    let w = weight.tensor()?;
+    let b = bias.map(PyTensor::tensor).transpose()?;
+    let rl = RoutedLinear::from_weights(w, b)?;
+    Ok(PyTensor::from_tensor(rl.forward(&xt, &routes)?))
 }
 
 #[pyfunction]
@@ -2846,6 +3003,59 @@ impl PySequential {
         Ok(())
     }
 
+    #[pyo3(signature = (num_embeddings, embedding_dim, num_groups = 2, mode = "sum".to_string(), padding_idx = None, bias = false, seed = None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_grouped_embedding_bag(
+        &mut self,
+        num_embeddings: usize,
+        embedding_dim: usize,
+        num_groups: usize,
+        mode: String,
+        padding_idx: Option<usize>,
+        bias: bool,
+        seed: Option<u64>,
+    ) -> PyResult<()> {
+        let s = seed.unwrap_or(262 + self.inner.layers.len() as u64);
+        let geb = GroupedEmbeddingBag::new(
+            num_embeddings,
+            embedding_dim,
+            num_groups,
+            EmbeddingBagMode::from_str_name(&mode)?,
+            padding_idx,
+            bias,
+            self.inner.dtype,
+            self.inner.device.clone(),
+            s,
+        )?;
+        self.inner
+            .layers
+            .push(SequentialLayer::GroupedEmbeddingBag(geb));
+        Ok(())
+    }
+
+    #[pyo3(signature = (in_features, out_features, num_routes, bias = true, seed = None))]
+    pub fn add_routed_linear(
+        &mut self,
+        in_features: usize,
+        out_features: usize,
+        num_routes: usize,
+        bias: bool,
+        seed: Option<u64>,
+    ) -> PyResult<()> {
+        let s = seed.unwrap_or(272 + self.inner.layers.len() as u64);
+        let rl = RoutedLinear::new(
+            in_features,
+            out_features,
+            num_routes,
+            bias,
+            self.inner.dtype,
+            self.inner.device.clone(),
+            s,
+        )?;
+        self.inner.layers.push(SequentialLayer::RoutedLinear(rl));
+        Ok(())
+    }
+
     pub fn reset_optimizer_state(&mut self) {
         self.inner.reset_optimizer_state();
     }
@@ -3056,12 +3266,24 @@ impl PySequential {
         ))
     }
 
-    pub fn forward(&mut self, x: &PyTensor) -> PyResult<PyTensor> {
+    #[pyo3(signature = (x, route_ids = None))]
+    pub fn forward(
+        &mut self,
+        py: Python<'_>,
+        x: &PyTensor,
+        route_ids: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyTensor> {
+        let routes = match route_ids {
+            Some(obj) => Some(ingest_usize_vec(py, obj)?),
+            None => None,
+        };
         let xt = x.read_guard()?;
-        Ok(PyTensor::from_tensor(self.inner.forward(&xt)?))
+        Ok(PyTensor::from_tensor(
+            self.inner.forward_with_routes(&xt, routes.as_deref())?,
+        ))
     }
 
-    #[pyo3(signature = (x, y, out_dim = None, epochs = 10, batch_size = 32, lr = 1e-3, optimizer = "adamw".to_string(), loss = "cross_entropy".to_string(), weight_decay = 0.0, grad_clip = None, shuffle = true, seed = 42, lr_schedule = "none".to_string(), min_lr = 0.0, reset_optimizer = true))]
+    #[pyo3(signature = (x, y, out_dim = None, epochs = 10, batch_size = 32, lr = 1e-3, optimizer = "adamw".to_string(), loss = "cross_entropy".to_string(), weight_decay = 0.0, grad_clip = None, shuffle = true, seed = 42, lr_schedule = "none".to_string(), min_lr = 0.0, reset_optimizer = true, route_ids = None))]
     #[allow(clippy::too_many_arguments)]
     pub fn fit(
         &mut self,
@@ -3081,6 +3303,7 @@ impl PySequential {
         lr_schedule: String,
         min_lr: f32,
         reset_optimizer: bool,
+        route_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<f32>> {
         let (x_data, x_shape) = ingest_f32_data(py, x, None)?;
         if x_shape.len() < 2 {
@@ -3094,6 +3317,10 @@ impl PySequential {
         let opt_kind = parse_optim_kind(&optimizer)?;
         let loss_kind = parse_loss_kind(&loss)?;
         let schedule = parse_lr_schedule(&lr_schedule, min_lr)?;
+        let routes = match route_ids {
+            Some(obj) => Some(ingest_usize_vec(py, obj)?),
+            None => None,
+        };
 
         let (y_class, y_reg, resolved_out_dim) = match loss_kind {
             LossKind::CrossEntropy => {
@@ -3118,7 +3345,7 @@ impl PySequential {
 
         let model = &mut self.inner;
         let history = py.detach(|| {
-            model.fit_nd_with_options(
+            model.fit_nd_with_routes(
                 &x_data,
                 n_samples,
                 &sample_shape,
@@ -3136,41 +3363,61 @@ impl PySequential {
                 seed,
                 schedule,
                 reset_optimizer,
+                routes.as_deref(),
             )
         })?;
         Ok(history)
     }
 
-    #[pyo3(signature = (x, batch_size = 8192))]
+    #[pyo3(signature = (x, batch_size = 8192, route_ids = None))]
     pub fn predict<'py>(
         &self,
         py: Python<'py>,
         x: &Bound<'_, PyAny>,
         batch_size: usize,
+        route_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyBytes>)> {
         let (x_data, n_samples, sample_shape) =
             ingest_sequential_inputs(py, x, "Sequential.predict")?;
+        let routes = match route_ids {
+            Some(obj) => Some(ingest_usize_vec(py, obj)?),
+            None => None,
+        };
         let (preds, out_dim) = py.detach(|| {
-            self.inner
-                .predict_nd(&x_data, n_samples, &sample_shape, batch_size)
+            self.inner.predict_nd_with_routes(
+                &x_data,
+                n_samples,
+                &sample_shape,
+                batch_size,
+                routes.as_deref(),
+            )
         })?;
         let bytes = f32_slice_to_pybytes(py, &preds)?;
         Ok((vec![n_samples, out_dim], bytes))
     }
 
-    #[pyo3(signature = (x, batch_size = 8192))]
+    #[pyo3(signature = (x, batch_size = 8192, route_ids = None))]
     pub fn predict_proba<'py>(
         &self,
         py: Python<'py>,
         x: &Bound<'_, PyAny>,
         batch_size: usize,
+        route_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(Vec<usize>, Bound<'py, PyBytes>)> {
         let (x_data, n_samples, sample_shape) =
             ingest_sequential_inputs(py, x, "Sequential.predict_proba")?;
+        let routes = match route_ids {
+            Some(obj) => Some(ingest_usize_vec(py, obj)?),
+            None => None,
+        };
         let (logits, out_dim) = py.detach(|| {
-            let (mut out, out_dim) =
-                self.inner
-                    .predict_nd(&x_data, n_samples, &sample_shape, batch_size)?;
+            let (mut out, out_dim) = self.inner.predict_nd_with_routes(
+                &x_data,
+                n_samples,
+                &sample_shape,
+                batch_size,
+                routes.as_deref(),
+            )?;
             crate::nn::simd_math::simd_softmax_rows_inplace(&mut out, n_samples, out_dim);
             OchreResult::Ok((out, out_dim))
         })?;
@@ -3178,18 +3425,28 @@ impl PySequential {
         Ok((vec![n_samples, out_dim], bytes))
     }
 
-    #[pyo3(signature = (x, batch_size = 8192))]
+    #[pyo3(signature = (x, batch_size = 8192, route_ids = None))]
     pub fn predict_classes(
         &self,
         py: Python<'_>,
         x: &Bound<'_, PyAny>,
         batch_size: usize,
+        route_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<usize>> {
         let (x_data, n_samples, sample_shape) =
             ingest_sequential_inputs(py, x, "Sequential.predict_classes")?;
+        let routes = match route_ids {
+            Some(obj) => Some(ingest_usize_vec(py, obj)?),
+            None => None,
+        };
         let classes = py.detach(|| {
-            self.inner
-                .predict_classes(&x_data, n_samples, &sample_shape, batch_size)
+            self.inner.predict_classes_with_routes(
+                &x_data,
+                n_samples,
+                &sample_shape,
+                batch_size,
+                routes.as_deref(),
+            )
         })?;
         Ok(classes)
     }
@@ -3276,7 +3533,9 @@ fn infer_last_linear_out(seq: &Sequential) -> Option<usize> {
     for layer in seq.layers.iter().rev() {
         match layer {
             SequentialLayer::Linear(lin) => return Some(lin.out_features),
+            SequentialLayer::RoutedLinear(rl) => return Some(rl.out_features),
             SequentialLayer::EmbeddingBag(eb) => return Some(eb.embedding_dim),
+            SequentialLayer::GroupedEmbeddingBag(geb) => return Some(geb.out_dim()),
             _ => {}
         }
     }
@@ -4949,6 +5208,10 @@ pub fn register_nn_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(embedding_forward, m)?)?;
     m.add_function(wrap_pyfunction!(init_embedding_bag_params, m)?)?;
     m.add_function(wrap_pyfunction!(embedding_bag_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(init_grouped_embedding_bag_params, m)?)?;
+    m.add_function(wrap_pyfunction!(grouped_embedding_bag_forward, m)?)?;
+    m.add_function(wrap_pyfunction!(init_routed_linear_params, m)?)?;
+    m.add_function(wrap_pyfunction!(routed_linear_forward, m)?)?;
     m.add_function(wrap_pyfunction!(dropout_forward, m)?)?;
     m.add_function(wrap_pyfunction!(positional_encoding_forward, m)?)?;
     m.add_function(wrap_pyfunction!(rope_forward, m)?)?;

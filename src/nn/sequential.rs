@@ -16,7 +16,10 @@ use crate::nn::cnn::{
 };
 use crate::nn::dtype::{DType, TensorStorage};
 use crate::nn::gemm_f32::sgemm_bias_act;
-use crate::nn::layers::{Activation, Dropout, Embedding, EmbeddingBag, EmbeddingBagMode, Linear};
+use crate::nn::layers::{
+    Activation, Dropout, Embedding, EmbeddingBag, EmbeddingBagMode, GroupedEmbeddingBag, Linear,
+    RoutedLinear,
+};
 use crate::nn::losses::{MSELoss, Reduction};
 use crate::nn::norm::{LayerNorm, RMSNorm};
 use crate::nn::optim::{Adam, AdamW, SGD, clip_grad_norm_};
@@ -52,6 +55,8 @@ const LAYER_TAG_RESIDUAL_BLOCK: u8 = 18;
 const LAYER_TAG_CRELU: u8 = 19;
 const LAYER_TAG_SCRELU: u8 = 20;
 const LAYER_TAG_EMBEDDING_BAG: u8 = 21;
+const LAYER_TAG_GROUPED_EMBEDDING_BAG: u8 = 22;
+const LAYER_TAG_ROUTED_LINEAR: u8 = 23;
 
 /// Learning-rate schedule for `Sequential::fit_nd_with_options`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,6 +162,20 @@ pub enum LayerSpec {
         padding_idx: Option<usize>,
         bias: bool,
     },
+    GroupedEmbeddingBag {
+        num_embeddings: usize,
+        embedding_dim: usize,
+        num_groups: usize,
+        mode: EmbeddingBagMode,
+        padding_idx: Option<usize>,
+        bias: bool,
+    },
+    RoutedLinear {
+        in_features: usize,
+        out_features: usize,
+        num_routes: usize,
+        bias: bool,
+    },
     LayerNorm {
         normalized_shape: usize,
         eps: f32,
@@ -229,6 +248,8 @@ pub enum SequentialLayer {
     Dropout(Dropout),
     Embedding(Embedding),
     EmbeddingBag(EmbeddingBag),
+    GroupedEmbeddingBag(GroupedEmbeddingBag),
+    RoutedLinear(RoutedLinear),
     LayerNorm(LayerNorm),
     RMSNorm(RMSNorm),
     Conv2d(Conv2d),
@@ -299,6 +320,24 @@ impl SequentialLayer {
                 DimState::Flat(bag_len) if bag_len > 0 => Ok(DimState::Flat(eb.embedding_dim)),
                 _ => Err(OchreError::InvalidParameter(format!(
                     "EmbeddingBag in Sequential expects flat bag index vector [bag_len] per sample, got {current:?} ( >_< )"
+                ))),
+            },
+            SequentialLayer::GroupedEmbeddingBag(geb) => match current {
+                DimState::Flat(total_bag_len)
+                    if total_bag_len > 0 && total_bag_len.is_multiple_of(geb.num_groups) =>
+                {
+                    Ok(DimState::Flat(geb.out_dim()))
+                }
+                _ => Err(OchreError::InvalidParameter(format!(
+                    "GroupedEmbeddingBag(num_groups={}) expects flat bag index vector divisible by num_groups, got {current:?} ( >_< )",
+                    geb.num_groups
+                ))),
+            },
+            SequentialLayer::RoutedLinear(rl) => match current {
+                DimState::Flat(d) if d == rl.in_features => Ok(DimState::Flat(rl.out_features)),
+                _ => Err(OchreError::InvalidParameter(format!(
+                    "RoutedLinear expected flat input dim {}, got {current:?} ( >_< )",
+                    rl.in_features
                 ))),
             },
             SequentialLayer::LayerNorm(ln) => {
@@ -436,6 +475,8 @@ impl SequentialLayer {
             }
             SequentialLayer::Embedding(emb) => vec![&emb.weight],
             SequentialLayer::EmbeddingBag(eb) => eb.parameters(),
+            SequentialLayer::GroupedEmbeddingBag(geb) => geb.parameters(),
+            SequentialLayer::RoutedLinear(rl) => rl.parameters(),
             SequentialLayer::LayerNorm(ln) => ln.parameters(),
             SequentialLayer::RMSNorm(rn) => rn.parameters(),
             SequentialLayer::Conv2d(c) => c.parameters(),
@@ -457,6 +498,8 @@ impl SequentialLayer {
             }
             SequentialLayer::Embedding(emb) => vec![&mut emb.weight],
             SequentialLayer::EmbeddingBag(eb) => eb.parameters_mut(),
+            SequentialLayer::GroupedEmbeddingBag(geb) => geb.parameters_mut(),
+            SequentialLayer::RoutedLinear(rl) => rl.parameters_mut(),
             SequentialLayer::LayerNorm(ln) => ln.parameters_mut(),
             SequentialLayer::RMSNorm(rn) => rn.parameters_mut(),
             SequentialLayer::Conv2d(c) => c.parameters_mut(),
@@ -662,6 +705,38 @@ impl Sequential {
                     device.clone(),
                     layer_seed,
                 )?),
+                LayerSpec::GroupedEmbeddingBag {
+                    num_embeddings,
+                    embedding_dim,
+                    num_groups,
+                    mode,
+                    padding_idx,
+                    bias,
+                } => SequentialLayer::GroupedEmbeddingBag(GroupedEmbeddingBag::new(
+                    *num_embeddings,
+                    *embedding_dim,
+                    *num_groups,
+                    *mode,
+                    *padding_idx,
+                    *bias,
+                    dtype,
+                    device.clone(),
+                    layer_seed,
+                )?),
+                LayerSpec::RoutedLinear {
+                    in_features,
+                    out_features,
+                    num_routes,
+                    bias,
+                } => SequentialLayer::RoutedLinear(RoutedLinear::new(
+                    *in_features,
+                    *out_features,
+                    *num_routes,
+                    *bias,
+                    dtype,
+                    device.clone(),
+                    layer_seed,
+                )?),
                 LayerSpec::LayerNorm {
                     normalized_shape,
                     eps,
@@ -822,6 +897,15 @@ impl Sequential {
 
     /// Autograd-compatible forward pass on a `Tensor`.
     pub fn forward(&mut self, x: &Tensor) -> OchreResult<Tensor> {
+        self.forward_with_routes(x, None)
+    }
+
+    /// Autograd-compatible forward pass on a `Tensor` with optional per-sample `route_ids`.
+    pub fn forward_with_routes(
+        &mut self,
+        x: &Tensor,
+        route_ids: Option<&[usize]>,
+    ) -> OchreResult<Tensor> {
         let mut cur = x.clone();
         for layer in &mut self.layers {
             cur = match layer {
@@ -862,6 +946,49 @@ impl Sequential {
                         })
                         .collect();
                     eb.forward(&indices, batch, bag_len)?
+                }
+                SequentialLayer::GroupedEmbeddingBag(geb) => {
+                    let (batch, bag_len) = match cur.shape.as_slice() {
+                        [b, l] => (*b, *l),
+                        [l] => (1, *l),
+                        other => {
+                            return Err(OchreError::InvalidParameter(format!(
+                                "GroupedEmbeddingBag expects 1D [bag_len] or 2D [batch, bag_len] input, got {:?} ( >_< )",
+                                other
+                            )));
+                        }
+                    };
+                    let indices: Vec<i64> = cur
+                        .data
+                        .iter()
+                        .map(|&v| {
+                            if !v.is_finite() || v < 0.0 {
+                                -1
+                            } else {
+                                v.round() as i64
+                            }
+                        })
+                        .collect();
+                    geb.forward(&indices, batch, bag_len)?
+                }
+                SequentialLayer::RoutedLinear(rl) => {
+                    let batch = match cur.shape.as_slice() {
+                        [b, _] => *b,
+                        [_] => 1,
+                        other => {
+                            return Err(OchreError::InvalidParameter(format!(
+                                "RoutedLinear expects 1D or 2D input, got {:?} ( >_< )",
+                                other
+                            )));
+                        }
+                    };
+                    match route_ids {
+                        Some(r) => rl.forward(&cur, r)?,
+                        None => {
+                            let zeros = vec![0usize; batch];
+                            rl.forward(&cur, &zeros)?
+                        }
+                    }
                 }
                 SequentialLayer::LayerNorm(ln) => ln.forward(&cur)?,
                 SequentialLayer::RMSNorm(rn) => rn.forward(&cur)?,
@@ -980,6 +1107,51 @@ impl Sequential {
         lr_schedule: LrSchedule,
         reset_optimizer: bool,
     ) -> OchreResult<Vec<f32>> {
+        self.fit_nd_with_routes(
+            x,
+            n_samples,
+            sample_shape,
+            y_class,
+            y_reg,
+            out_dim,
+            epochs,
+            batch_size,
+            lr,
+            optimizer,
+            loss,
+            weight_decay,
+            grad_clip,
+            shuffle,
+            seed,
+            lr_schedule,
+            reset_optimizer,
+            None,
+        )
+    }
+
+    /// Zero-GIL Rust training loop with optional LR schedule, persistent optimizer state, and per-sample `route_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fit_nd_with_routes(
+        &mut self,
+        x: &[f32],
+        n_samples: usize,
+        sample_shape: &[usize],
+        y_class: Option<&[usize]>,
+        y_reg: Option<&[f32]>,
+        out_dim: usize,
+        epochs: usize,
+        batch_size: usize,
+        lr: f32,
+        optimizer: OptimKind,
+        loss: LossKind,
+        weight_decay: f32,
+        grad_clip: Option<f32>,
+        shuffle: bool,
+        seed: u64,
+        lr_schedule: LrSchedule,
+        reset_optimizer: bool,
+        route_ids: Option<&[usize]>,
+    ) -> OchreResult<Vec<f32>> {
         if let LrSchedule::Cosine { min_lr } = lr_schedule
             && (!min_lr.is_finite() || min_lr < 0.0)
         {
@@ -1001,6 +1173,7 @@ impl Sequential {
             batch_size,
             loss,
         )?;
+        validate_route_ids(&self.layers, route_ids, n_samples)?;
 
         let plan = build_plan(&self.layers, in_state)?;
         if plan.out_dim != out_dim {
@@ -1017,7 +1190,6 @@ impl Sequential {
 
         #[cfg(feature = "cuda-dynamic")]
         if matches!(self.device, DeviceType::Gpu(_) | DeviceType::MultiGpu(_))
-            && loss != LossKind::BCEWithLogits
             && can_use_cuda_vram(&self.layers)
         {
             let gpu_id = match &self.device {
@@ -1045,6 +1217,7 @@ impl Sequential {
                 seed,
                 lr_schedule,
                 reset_optimizer,
+                route_ids,
             ) {
                 return res;
             }
@@ -1066,6 +1239,7 @@ impl Sequential {
         let mut batch_y_class = vec![0usize; max_bs];
         let mut batch_y_reg = vec![0.0f32; max_bs * out_dim];
         let mut batch_indices = vec![0usize; max_bs];
+        let mut batch_routes = vec![0usize; max_bs];
 
         let mut dropout_masks: Vec<Vec<f32>> = self
             .layers
@@ -1148,6 +1322,11 @@ impl Sequential {
                         start,
                         &mut batch_y_reg[..bs * out_dim],
                     );
+                }
+                if let Some(r_all) = route_ids {
+                    gather_batch_class(r_all, batch_perm, shuffle, start, &mut batch_routes[..bs]);
+                } else {
+                    batch_routes[..bs].fill(0);
                 }
 
                 let mut li = 0usize;
@@ -1241,6 +1420,7 @@ impl Sequential {
                         out_slice,
                         &mut dropout_masks[li][..mask_len],
                         &mut batch_indices[..bs],
+                        &batch_routes[..bs],
                         &mut scratches[li],
                         bs,
                         true,
@@ -1329,6 +1509,7 @@ impl Sequential {
                             bs * in_d
                         }],
                         &batch_indices[..bs],
+                        &batch_routes[..bs],
                         &mut scratches[li],
                         bs,
                         &self.device,
@@ -1394,6 +1575,18 @@ impl Sequential {
         sample_shape: &[usize],
         batch_size: usize,
     ) -> OchreResult<(Vec<f32>, usize)> {
+        self.predict_nd_with_routes(x, n_samples, sample_shape, batch_size, None)
+    }
+
+    /// Runs batched inference in eval mode with optional per-sample `route_ids` for `RoutedLinear` layers.
+    pub fn predict_nd_with_routes(
+        &self,
+        x: &[f32],
+        n_samples: usize,
+        sample_shape: &[usize],
+        batch_size: usize,
+        route_ids: Option<&[usize]>,
+    ) -> OchreResult<(Vec<f32>, usize)> {
         let in_state = parse_sample_shape(sample_shape)?;
         let in_dim = in_state.elems();
         if n_samples == 0 || in_dim == 0 || batch_size == 0 {
@@ -1407,6 +1600,7 @@ impl Sequential {
                 actual_cols: 1,
             });
         }
+        validate_route_ids(&self.layers, route_ids, n_samples)?;
         let plan = build_plan(&self.layers, in_state)?;
         let out_dim = plan.out_dim;
 
@@ -1419,8 +1613,8 @@ impl Sequential {
                 DeviceType::MultiGpu(ids) => ids.first().copied().unwrap_or(0),
                 _ => 0,
             };
-            if let Some(res) =
-                self.predict_nd_cuda_vram(gpu_id, &plan, x, n_samples, in_dim, batch_size)
+            if let Some(res) = self
+                .predict_nd_cuda_vram(gpu_id, &plan, x, n_samples, in_dim, batch_size, route_ids)
             {
                 return res;
             }
@@ -1437,6 +1631,7 @@ impl Sequential {
         let mut buf_a = vec![0.0f32; max_bs * plan.max_dim.max(in_dim)];
         let mut buf_b = vec![0.0f32; max_bs * plan.max_dim.max(in_dim)];
         let mut batch_indices = vec![0usize; max_bs];
+        let mut batch_routes = vec![0usize; max_bs];
         let mut scratch = LayerScratch::default();
         let mut outputs = vec![0.0f32; n_samples * out_dim];
 
@@ -1444,6 +1639,11 @@ impl Sequential {
             let end = (start + max_bs).min(n_samples);
             let bs = end - start;
             buf_a[..bs * in_dim].copy_from_slice(&x[start * in_dim..end * in_dim]);
+            if let Some(r_all) = route_ids {
+                batch_routes[..bs].copy_from_slice(&r_all[start..end]);
+            } else {
+                batch_routes[..bs].fill(0);
+            }
             let mut cur_is_a = true;
 
             let mut li = 0usize;
@@ -1490,6 +1690,7 @@ impl Sequential {
                     in_slice,
                     out_slice,
                     &mut batch_indices[..bs],
+                    &batch_routes[..bs],
                     &mut scratch,
                     bs,
                     &backend,
@@ -1518,7 +1719,20 @@ impl Sequential {
         sample_shape: &[usize],
         batch_size: usize,
     ) -> OchreResult<Vec<usize>> {
-        let (logits, out_dim) = self.predict_nd(x, n_samples, sample_shape, batch_size)?;
+        self.predict_classes_with_routes(x, n_samples, sample_shape, batch_size, None)
+    }
+
+    /// Runs batched inference with optional per-sample `route_ids` and returns per-row `argmax` classes.
+    pub fn predict_classes_with_routes(
+        &self,
+        x: &[f32],
+        n_samples: usize,
+        sample_shape: &[usize],
+        batch_size: usize,
+        route_ids: Option<&[usize]>,
+    ) -> OchreResult<Vec<usize>> {
+        let (logits, out_dim) =
+            self.predict_nd_with_routes(x, n_samples, sample_shape, batch_size, route_ids)?;
         if out_dim == 0 {
             return Err(OchreError::EmptyData);
         }
@@ -1585,6 +1799,30 @@ impl Sequential {
                     }
                     write_f32_vec(&mut buf, &eb.weight.data);
                     write_opt_tensor_data(&mut buf, &eb.bias);
+                }
+                SequentialLayer::GroupedEmbeddingBag(geb) => {
+                    write_u8(&mut buf, LAYER_TAG_GROUPED_EMBEDDING_BAG);
+                    write_usize(&mut buf, geb.inner.num_embeddings);
+                    write_usize(&mut buf, geb.inner.embedding_dim);
+                    write_usize(&mut buf, geb.num_groups);
+                    write_u8(&mut buf, geb.inner.mode as u8);
+                    match geb.inner.padding_idx {
+                        Some(pad) => {
+                            write_bool(&mut buf, true);
+                            write_usize(&mut buf, pad);
+                        }
+                        None => write_bool(&mut buf, false),
+                    }
+                    write_f32_vec(&mut buf, &geb.inner.weight.data);
+                    write_opt_tensor_data(&mut buf, &geb.inner.bias);
+                }
+                SequentialLayer::RoutedLinear(rl) => {
+                    write_u8(&mut buf, LAYER_TAG_ROUTED_LINEAR);
+                    write_usize(&mut buf, rl.in_features);
+                    write_usize(&mut buf, rl.out_features);
+                    write_usize(&mut buf, rl.num_routes);
+                    write_f32_vec(&mut buf, &rl.weight.data);
+                    write_opt_tensor_data(&mut buf, &rl.bias);
                 }
                 SequentialLayer::LayerNorm(ln) => {
                     write_u8(&mut buf, LAYER_TAG_LAYERNORM);
@@ -1750,6 +1988,47 @@ impl Sequential {
                         mode,
                         padding_idx,
                     )?)
+                }
+                LAYER_TAG_GROUPED_EMBEDDING_BAG => {
+                    let num_embeddings = r.read_usize()?;
+                    let embedding_dim = r.read_usize()?;
+                    let num_groups = r.read_usize()?;
+                    let mode = EmbeddingBagMode::from_u8(r.read_u8()?)?;
+                    let padding_idx = if r.read_bool()? {
+                        Some(r.read_usize()?)
+                    } else {
+                        None
+                    };
+                    let w_data = r.read_f32_vec()?;
+                    let weight = Tensor::parameter(
+                        w_data,
+                        vec![num_embeddings, embedding_dim],
+                        dtype,
+                        device.clone(),
+                    )?;
+                    let bias = read_opt_tensor(&mut r, vec![embedding_dim], dtype, &device)?;
+                    SequentialLayer::GroupedEmbeddingBag(GroupedEmbeddingBag::from_weights(
+                        weight,
+                        bias,
+                        num_groups,
+                        mode,
+                        padding_idx,
+                    )?)
+                }
+                LAYER_TAG_ROUTED_LINEAR => {
+                    let in_features = r.read_usize()?;
+                    let out_features = r.read_usize()?;
+                    let num_routes = r.read_usize()?;
+                    let w_data = r.read_f32_vec()?;
+                    let weight = Tensor::parameter(
+                        w_data,
+                        vec![num_routes, out_features, in_features],
+                        dtype,
+                        device.clone(),
+                    )?;
+                    let bias =
+                        read_opt_tensor(&mut r, vec![num_routes, out_features], dtype, &device)?;
+                    SequentialLayer::RoutedLinear(RoutedLinear::from_weights(weight, bias)?)
                 }
                 LAYER_TAG_LAYERNORM => {
                     let normalized_shape = r.read_usize()?;
@@ -2006,6 +2285,35 @@ fn build_plan(layers: &[SequentialLayer], in_state: DimState) -> OchreResult<Seq
     })
 }
 
+fn validate_route_ids(
+    layers: &[SequentialLayer],
+    route_ids: Option<&[usize]>,
+    n_samples: usize,
+) -> OchreResult<()> {
+    let Some(routes) = route_ids else {
+        return Ok(());
+    };
+    if routes.len() != n_samples {
+        return Err(OchreError::InvalidParameter(format!(
+            "route_ids length {} does not match n_samples={n_samples} ( >_< )",
+            routes.len()
+        )));
+    }
+    for layer in layers {
+        if let SequentialLayer::RoutedLinear(rl) = layer {
+            for &r in routes {
+                if r >= rl.num_routes {
+                    return Err(OchreError::InvalidParameter(format!(
+                        "route_id {r} out of range for RoutedLinear(num_routes={}) ( >_< )",
+                        rl.num_routes
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_layer_raw(
     layer: &mut SequentialLayer,
@@ -2015,6 +2323,7 @@ fn forward_layer_raw(
     out_slice: &mut [f32],
     mask_slice: &mut [f32],
     indices_buf: &mut [usize],
+    batch_routes: &[usize],
     scratch: &mut LayerScratch,
     bs: usize,
     training: bool,
@@ -2053,6 +2362,11 @@ fn forward_layer_raw(
             let bag_len = in_st.elems();
             eb.forward_raw_f32(in_slice, bs, bag_len, out_slice)
         }
+        SequentialLayer::GroupedEmbeddingBag(geb) => {
+            let bag_len = in_st.elems();
+            geb.forward_raw_f32(in_slice, bs, bag_len, out_slice)
+        }
+        SequentialLayer::RoutedLinear(rl) => rl.forward_raw(in_slice, batch_routes, bs, out_slice),
         SequentialLayer::ReLU => {
             if matches!(backend, Backend::Cpu) {
                 out_slice.copy_from_slice(in_slice);
@@ -2206,6 +2520,7 @@ fn backward_layer_raw(
     param_grads: &mut [Vec<f32>],
     dropout_mask: &[f32],
     batch_indices: &[usize],
+    batch_routes: &[usize],
     scratch: &mut LayerScratch,
     bs: usize,
     device: &DeviceType,
@@ -2236,6 +2551,29 @@ fn backward_layer_raw(
                 dx.fill(0.0);
             }
             Ok(())
+        }
+        SequentialLayer::GroupedEmbeddingBag(geb) => {
+            let bag_len = in_st.elems();
+            let (dw, db) = if geb.inner.bias.is_some() {
+                let (w_part, b_part) = param_grads.split_at_mut(1);
+                (&mut w_part[0][..], Some(&mut b_part[0][..]))
+            } else {
+                (&mut param_grads[0][..], None)
+            };
+            geb.backward_raw_f32(x_act, bs, bag_len, dy_slice, dw, db)?;
+            if let Some(dx) = dx_slice {
+                dx.fill(0.0);
+            }
+            Ok(())
+        }
+        SequentialLayer::RoutedLinear(rl) => {
+            let (dw, db) = if rl.bias.is_some() {
+                let (w_part, b_part) = param_grads.split_at_mut(1);
+                (&mut w_part[0][..], Some(&mut b_part[0][..]))
+            } else {
+                (&mut param_grads[0][..], None)
+            };
+            rl.backward_raw(x_act, dy_slice, batch_routes, bs, dx_slice, dw, db)
         }
         SequentialLayer::Dropout(drop) => {
             if let Some(dx) = dx_slice {
@@ -2968,6 +3306,7 @@ fn forward_layer_eval_ref(
     in_slice: &[f32],
     out_slice: &mut [f32],
     indices_buf: &mut [usize],
+    batch_routes: &[usize],
     scratch: &mut LayerScratch,
     bs: usize,
     backend: &Backend<'_>,
@@ -3006,6 +3345,11 @@ fn forward_layer_eval_ref(
             let bag_len = in_st.elems();
             eb.forward_raw_f32(in_slice, bs, bag_len, out_slice)
         }
+        SequentialLayer::GroupedEmbeddingBag(geb) => {
+            let bag_len = in_st.elems();
+            geb.forward_raw_f32(in_slice, bs, bag_len, out_slice)
+        }
+        SequentialLayer::RoutedLinear(rl) => rl.forward_raw(in_slice, batch_routes, bs, out_slice),
         SequentialLayer::ReLU => {
             if matches!(backend, Backend::Cpu) {
                 out_slice.copy_from_slice(in_slice);
@@ -3158,6 +3502,8 @@ fn can_use_cuda_vram(layers: &[SequentialLayer]) -> bool {
         | SequentialLayer::CReLU
         | SequentialLayer::SCReLU
         | SequentialLayer::EmbeddingBag(_)
+        | SequentialLayer::GroupedEmbeddingBag(_)
+        | SequentialLayer::RoutedLinear(_)
         | SequentialLayer::Dropout(_)
         | SequentialLayer::LayerNorm(_)
         | SequentialLayer::RMSNorm(_)
@@ -3460,6 +3806,7 @@ impl Sequential {
         seed: u64,
         lr_schedule: LrSchedule,
         reset_optimizer: bool,
+        route_ids: Option<&[usize]>,
     ) -> Option<OchreResult<Vec<f32>>> {
         let max_bs = batch_size.min(n_samples);
         let dtype = self.dtype;
@@ -3483,6 +3830,13 @@ impl Sequential {
             };
             let d_y_reg_all = match y_reg {
                 Some(yr) => Some(sess.upload_f32(yr)?),
+                None => None,
+            };
+            let d_routes_all = match route_ids {
+                Some(r) => {
+                    let u64s: Vec<u64> = r.iter().map(|&v| v as u64).collect();
+                    Some(sess.upload_u64(&u64s)?)
+                }
                 None => None,
             };
 
@@ -3531,6 +3885,11 @@ impl Sequential {
             };
             let d_batch_y_reg = if y_reg.is_some() {
                 Some(sess.alloc_f32(max_bs * out_dim)?)
+            } else {
+                None
+            };
+            let d_batch_routes = if route_ids.is_some() && shuffle {
+                Some(sess.alloc_u64(max_bs)?)
             } else {
                 None
             };
@@ -3687,6 +4046,9 @@ impl Sequential {
                                     out_dim,
                                 )?;
                             }
+                            if let (Some(r_all), Some(r_b)) = (&d_routes_all, &d_batch_routes) {
+                                sess.gather_u64(r_all.ptr(), idx_ptr, r_b.ptr(), bs)?;
+                            }
                         }
                     } else {
                         sess.copy_f32(
@@ -3695,6 +4057,11 @@ impl Sequential {
                             bs * in_dim,
                         )?;
                     }
+                    let d_routes_ptr = if shuffle {
+                        d_batch_routes.as_ref().map_or(0, CudaDeviceBuf::ptr)
+                    } else {
+                        d_routes_all.as_ref().map_or(0, |b| b.ptr_offset_u64(start))
+                    };
 
                     // Forward pass in VRAM
                     for (li, layer) in self.layers.iter().enumerate() {
@@ -3762,6 +4129,45 @@ impl Sequential {
                                     eb.num_embeddings,
                                     pad_idx,
                                     eb.mode as u32,
+                                )?;
+                            }
+                            SequentialLayer::GroupedEmbeddingBag(geb) => {
+                                let bag_len = in_st.elems() / geb.num_groups;
+                                let d_bias = if geb.inner.bias.is_some() {
+                                    d_params[po + 1].ptr()
+                                } else {
+                                    0
+                                };
+                                let pad_idx = geb.inner.padding_idx.map(|p| p as i64).unwrap_or(-1);
+                                sess.embedding_bag_fwd_dev_f32(
+                                    d_in,
+                                    d_params[po].ptr(),
+                                    d_bias,
+                                    d_out,
+                                    bs * geb.num_groups,
+                                    bag_len,
+                                    geb.inner.embedding_dim,
+                                    geb.inner.num_embeddings,
+                                    pad_idx,
+                                    geb.inner.mode as u32,
+                                )?;
+                            }
+                            SequentialLayer::RoutedLinear(rl) => {
+                                let d_bias = if rl.bias.is_some() {
+                                    d_params[po + 1].ptr()
+                                } else {
+                                    0
+                                };
+                                sess.routed_linear_fwd_dev_f32(
+                                    d_in,
+                                    d_params[po].ptr(),
+                                    d_bias,
+                                    d_routes_ptr,
+                                    d_out,
+                                    bs,
+                                    rl.in_features,
+                                    rl.out_features,
+                                    rl.num_routes,
                                 )?;
                             }
                             SequentialLayer::Dropout(drop) => {
@@ -4083,7 +4489,7 @@ impl Sequential {
                                 out_dim,
                             )?;
                         }
-                        LossKind::MSE | LossKind::BCEWithLogits => {
+                        LossKind::MSE => {
                             let d_tgt = if shuffle {
                                 d_batch_y_reg.as_ref().map_or(0, CudaDeviceBuf::ptr)
                             } else {
@@ -4092,6 +4498,24 @@ impl Sequential {
                                     .map_or(0, |b| b.ptr_offset_f32(start * out_dim))
                             };
                             sess.mse_grad_dev_f32(
+                                d_logits,
+                                d_tgt,
+                                d_grad_a.ptr(),
+                                d_losses.ptr(),
+                                d_epoch_loss.ptr(),
+                                bs,
+                                out_dim,
+                            )?;
+                        }
+                        LossKind::BCEWithLogits => {
+                            let d_tgt = if shuffle {
+                                d_batch_y_reg.as_ref().map_or(0, CudaDeviceBuf::ptr)
+                            } else {
+                                d_y_reg_all
+                                    .as_ref()
+                                    .map_or(0, |b| b.ptr_offset_f32(start * out_dim))
+                            };
+                            sess.bce_with_logits_grad_dev_f32(
                                 d_logits,
                                 d_tgt,
                                 d_grad_a.ptr(),
@@ -4205,6 +4629,58 @@ impl Sequential {
                                 if need_dx {
                                     sess.fill_f32(d_dx, 0.0, bs * bag_len)?;
                                 }
+                            }
+                            SequentialLayer::GroupedEmbeddingBag(geb) => {
+                                let total_bag_len = in_st.elems();
+                                let bag_len = total_bag_len / geb.num_groups;
+                                sess.fill_f32(d_grads[po].ptr(), 0.0, geb.inner.weight.data.len())?;
+                                let d_dbias = if geb.inner.bias.is_some() {
+                                    sess.fill_f32(
+                                        d_grads[po + 1].ptr(),
+                                        0.0,
+                                        geb.inner.embedding_dim,
+                                    )?;
+                                    d_grads[po + 1].ptr()
+                                } else {
+                                    0
+                                };
+                                let pad_idx = geb.inner.padding_idx.map(|p| p as i64).unwrap_or(-1);
+                                sess.embedding_bag_bwd_dev_f32(
+                                    d_x,
+                                    d_dy,
+                                    d_grads[po].ptr(),
+                                    d_dbias,
+                                    bs * geb.num_groups,
+                                    bag_len,
+                                    geb.inner.embedding_dim,
+                                    geb.inner.num_embeddings,
+                                    pad_idx,
+                                    geb.inner.mode as u32,
+                                )?;
+                                if need_dx {
+                                    sess.fill_f32(d_dx, 0.0, bs * total_bag_len)?;
+                                }
+                            }
+                            SequentialLayer::RoutedLinear(rl) => {
+                                let d_dbias = if rl.bias.is_some() {
+                                    d_grads[po + 1].ptr()
+                                } else {
+                                    0
+                                };
+                                sess.routed_linear_bwd_dev_f32(
+                                    d_dy,
+                                    d_x,
+                                    d_params[po].ptr(),
+                                    d_routes_ptr,
+                                    d_dx,
+                                    d_grads[po].ptr(),
+                                    d_dbias,
+                                    bs,
+                                    rl.in_features,
+                                    rl.out_features,
+                                    rl.num_routes,
+                                    need_dx,
+                                )?;
                             }
                             SequentialLayer::Dropout(drop) => {
                                 if need_dx {
@@ -4668,6 +5144,7 @@ impl Sequential {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn predict_nd_cuda_vram(
         &self,
         gpu_id: usize,
@@ -4676,6 +5153,7 @@ impl Sequential {
         n_samples: usize,
         in_dim: usize,
         batch_size: usize,
+        route_ids: Option<&[usize]>,
     ) -> Option<OchreResult<(Vec<f32>, usize)>> {
         let out_dim = plan.out_dim;
         let max_bs = batch_size.min(n_samples);
@@ -4793,6 +5271,13 @@ impl Sequential {
 
             // Upload full X ONCE, allocate ping-pong + full output buffer ONCE
             let d_x_all = sess.upload_f32(x)?;
+            let d_routes_all = match route_ids {
+                Some(r) => {
+                    let u64s: Vec<u64> = r.iter().map(|&v| v as u64).collect();
+                    Some(sess.upload_u64(&u64s)?)
+                }
+                None => None,
+            };
             let d_buf_a = sess.alloc_f32(max_bs * plan.max_dim.max(in_dim))?;
             let d_buf_b = sess.alloc_f32(max_bs * plan.max_dim.max(in_dim))?;
             let d_out_all = sess.alloc_f32(n_samples * out_dim)?;
@@ -4878,6 +5363,47 @@ impl Sequential {
                                 eb.num_embeddings,
                                 pad_idx,
                                 eb.mode as u32,
+                            )?;
+                        }
+                        SequentialLayer::GroupedEmbeddingBag(geb) => {
+                            let bag_len = in_st.elems() / geb.num_groups;
+                            let d_bias = if geb.inner.bias.is_some() {
+                                d_params[po + 1]
+                            } else {
+                                0
+                            };
+                            let pad_idx = geb.inner.padding_idx.map(|p| p as i64).unwrap_or(-1);
+                            sess.embedding_bag_fwd_dev_f32(
+                                d_in,
+                                d_params[po],
+                                d_bias,
+                                d_out,
+                                bs * geb.num_groups,
+                                bag_len,
+                                geb.inner.embedding_dim,
+                                geb.inner.num_embeddings,
+                                pad_idx,
+                                geb.inner.mode as u32,
+                            )?;
+                        }
+                        SequentialLayer::RoutedLinear(rl) => {
+                            let d_bias = if rl.bias.is_some() {
+                                d_params[po + 1]
+                            } else {
+                                0
+                            };
+                            let d_routes_ptr =
+                                d_routes_all.as_ref().map_or(0, |b| b.ptr_offset_u64(start));
+                            sess.routed_linear_fwd_dev_f32(
+                                d_in,
+                                d_params[po],
+                                d_bias,
+                                d_routes_ptr,
+                                d_out,
+                                bs,
+                                rl.in_features,
+                                rl.out_features,
+                                rl.num_routes,
                             )?;
                         }
                         SequentialLayer::Dropout(_) | SequentialLayer::Flatten(_) => {
@@ -5718,5 +6244,119 @@ mod tests {
         for (a, b) in pred_before.iter().zip(pred_after.iter()) {
             assert!((a - b).abs() < 1e-6, "dit roundtrip mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn test_sequential_grouped_embedding_bag_routed_linear_and_dit() {
+        let specs = [
+            LayerSpec::GroupedEmbeddingBag {
+                num_embeddings: 24,
+                embedding_dim: 8,
+                num_groups: 2,
+                mode: EmbeddingBagMode::Sum,
+                padding_idx: Some(0),
+                bias: true,
+            },
+            LayerSpec::SCReLU,
+            LayerSpec::RoutedLinear {
+                in_features: 16,
+                out_features: 1,
+                num_routes: 3,
+                bias: true,
+            },
+            LayerSpec::Sigmoid,
+        ];
+
+        // 2-group sparse bag regression with 3 regime routes (routes 0 and 1 active, route 2 unused)
+        let n_samples = 64usize;
+        let bag_len = 6usize; // 2 groups x 3 slots each
+        let mut x = vec![0.0f32; n_samples * bag_len];
+        let mut y = vec![0.0f32; n_samples];
+        let mut routes = vec![0usize; n_samples];
+        for i in 0..n_samples {
+            let g0_a = 1 + (i % 10);
+            let g0_b = 11 + ((i * 3) % 10);
+            let g1_a = 1 + ((i * 5) % 10);
+            let g1_b = 11 + ((i * 7) % 10);
+            x[i * bag_len] = g0_a as f32;
+            x[i * bag_len + 1] = g0_b as f32;
+            x[i * bag_len + 2] = 0.0;
+            x[i * bag_len + 3] = g1_a as f32;
+            x[i * bag_len + 4] = g1_b as f32;
+            x[i * bag_len + 5] = 0.0;
+            let r = i % 2; // only routes 0 and 1 used during training
+            routes[i] = r;
+            let raw = if r == 0 {
+                (g0_a as f32 - g1_a as f32) / 10.0
+            } else {
+                (g1_a as f32 - g0_a as f32) / 10.0
+            };
+            y[i] = 1.0 / (1.0 + (-raw).exp());
+        }
+
+        let mut model = Sequential::from_specs(&specs, DType::F32, DeviceType::Cpu, 909).unwrap();
+        let route2_w_before = match &model.layers[2] {
+            SequentialLayer::RoutedLinear(rl) => rl.weight.data[32..48].to_vec(),
+            _ => unreachable!(),
+        };
+
+        let hist = model
+            .fit_nd_with_routes(
+                &x,
+                n_samples,
+                &[bag_len],
+                None,
+                Some(&y),
+                1,
+                25,
+                16,
+                0.03,
+                OptimKind::AdamW,
+                LossKind::MSE,
+                0.0,
+                Some(2.0),
+                true,
+                21,
+                LrSchedule::Cosine { min_lr: 0.003 },
+                true,
+                Some(&routes),
+            )
+            .unwrap();
+        assert_eq!(hist.len(), 25);
+        assert!(hist.last().unwrap() < hist.first().unwrap());
+
+        // Inactive route 2 weights must remain untouched when weight_decay = 0.0
+        let route2_w_after = match &model.layers[2] {
+            SequentialLayer::RoutedLinear(rl) => rl.weight.data[32..48].to_vec(),
+            _ => unreachable!(),
+        };
+        assert_eq!(route2_w_before, route2_w_after);
+
+        // .dit roundtrip parity with route_ids
+        let (pred_before, out_dim) = model
+            .predict_nd_with_routes(&x, n_samples, &[bag_len], 16, Some(&routes))
+            .unwrap();
+        assert_eq!(out_dim, 1);
+        let bytes = model.to_dit_bytes();
+        let restored = Sequential::from_dit_bytes(&bytes, DeviceType::Cpu).unwrap();
+        let (pred_after, out_dim2) = restored
+            .predict_nd_with_routes(&x, n_samples, &[bag_len], 16, Some(&routes))
+            .unwrap();
+        assert_eq!(out_dim2, 1);
+        for (a, b) in pred_before.iter().zip(pred_after.iter()) {
+            assert!((a - b).abs() < 1e-6, "dit roundtrip mismatch: {a} vs {b}");
+        }
+
+        // Different route IDs must produce distinct outputs
+        let flipped_routes: Vec<usize> = routes.iter().map(|&r| 1 - r).collect();
+        let (pred_flipped, _) = restored
+            .predict_nd_with_routes(&x, n_samples, &[bag_len], 16, Some(&flipped_routes))
+            .unwrap();
+        let max_route_diff = pred_before
+            .iter()
+            .zip(pred_flipped.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_route_diff > 1e-3);
     }
 }

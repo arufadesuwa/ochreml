@@ -372,6 +372,11 @@ struct NnPtxFuncs {
     adamw8bit_step: CuFunction,
     embedding_bag_fwd_f32: CuFunction,
     embedding_bag_bwd_f32: CuFunction,
+    routed_linear_fwd_f32: CuFunction,
+    routed_linear_bwd_dx_f32: CuFunction,
+    routed_linear_bwd_dw_f32: CuFunction,
+    routed_linear_bwd_db_f32: CuFunction,
+    bce_with_logits_grad_f32: CuFunction,
 }
 
 const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 8192;
@@ -7904,6 +7909,398 @@ EBB_DONE:
     ret;
 }
 
+.visible .entry ochre_routed_linear_fwd_f32(
+    .param .u64 p_x,
+    .param .u64 p_w,
+    .param .u64 p_b,
+    .param .u64 p_routes,
+    .param .u64 p_out,
+    .param .u64 p_bs,
+    .param .u64 p_in_f,
+    .param .u64 p_out_f,
+    .param .u64 p_num_routes
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<19>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_bs];
+    ld.param.u64 %rd3, [p_out_f];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra RLF_DONE;
+
+    div.u64 %rd5, %rd1, %rd3;      // row
+    rem.u64 %rd6, %rd1, %rd3;      // oc
+    ld.param.u64 %rd7, [p_in_f];
+    ld.param.u64 %rd8, [p_num_routes];
+    ld.param.u64 %rd9, [p_routes];
+    mov.u64 %rd10, 0;
+    setp.eq.u64 %p2, %rd9, 0;
+    @%p2 bra RLF_HAVE_ROUTE;
+    shl.b64 %rd11, %rd5, 3;
+    add.u64 %rd11, %rd9, %rd11;
+    ld.global.u64 %rd10, [%rd11];
+    sub.u64 %rd12, %rd8, 1;
+    setp.ge.u64 %p2, %rd10, %rd8;
+    @%p2 mov.u64 %rd10, %rd12;
+
+RLF_HAVE_ROUTE:
+    // w_row_idx = r * out_f + oc
+    mul.lo.u64 %rd11, %rd10, %rd3;
+    add.u64 %rd11, %rd11, %rd6;
+
+    // acc = bias[w_row_idx] if bias != 0 else 0.0
+    mov.f32 %f1, 0f00000000;
+    ld.param.u64 %rd12, [p_b];
+    setp.eq.u64 %p2, %rd12, 0;
+    @%p2 bra RLF_NO_BIAS;
+    shl.b64 %rd13, %rd11, 2;
+    add.u64 %rd12, %rd12, %rd13;
+    ld.global.f32 %f1, [%rd12];
+
+RLF_NO_BIAS:
+    // x_ptr = p_x + row * in_f * 4
+    ld.param.u64 %rd12, [p_x];
+    mul.lo.u64 %rd13, %rd5, %rd7;
+    shl.b64 %rd13, %rd13, 2;
+    add.u64 %rd12, %rd12, %rd13;
+
+    // w_ptr = p_w + (w_row_idx * in_f) * 4
+    ld.param.u64 %rd14, [p_w];
+    mul.lo.u64 %rd15, %rd11, %rd7;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd14, %rd14, %rd15;
+
+    mov.u64 %rd16, 0;
+RLF_LOOP:
+    setp.ge.u64 %p3, %rd16, %rd7;
+    @%p3 bra RLF_STORE;
+    shl.b64 %rd17, %rd16, 2;
+    add.u64 %rd18, %rd12, %rd17;
+    ld.global.f32 %f2, [%rd18];
+    add.u64 %rd18, %rd14, %rd17;
+    ld.global.f32 %f3, [%rd18];
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u64 %rd16, %rd16, 1;
+    bra RLF_LOOP;
+
+RLF_STORE:
+    ld.param.u64 %rd15, [p_out];
+    shl.b64 %rd17, %rd1, 2;
+    add.u64 %rd15, %rd15, %rd17;
+    st.global.f32 [%rd15], %f1;
+RLF_DONE:
+    ret;
+}
+
+.visible .entry ochre_routed_linear_bwd_dx_f32(
+    .param .u64 p_dy,
+    .param .u64 p_w,
+    .param .u64 p_routes,
+    .param .u64 p_dx,
+    .param .u64 p_bs,
+    .param .u64 p_in_f,
+    .param .u64 p_out_f,
+    .param .u64 p_num_routes
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<19>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_bs];
+    ld.param.u64 %rd3, [p_in_f];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra RLDX_DONE;
+
+    div.u64 %rd5, %rd1, %rd3;      // row
+    rem.u64 %rd6, %rd1, %rd3;      // k
+    ld.param.u64 %rd7, [p_out_f];
+    ld.param.u64 %rd8, [p_num_routes];
+    ld.param.u64 %rd9, [p_routes];
+    mov.u64 %rd10, 0;
+    setp.eq.u64 %p2, %rd9, 0;
+    @%p2 bra RLDX_HAVE_ROUTE;
+    shl.b64 %rd11, %rd5, 3;
+    add.u64 %rd11, %rd9, %rd11;
+    ld.global.u64 %rd10, [%rd11];
+    sub.u64 %rd12, %rd8, 1;
+    setp.ge.u64 %p2, %rd10, %rd8;
+    @%p2 mov.u64 %rd10, %rd12;
+
+RLDX_HAVE_ROUTE:
+    // dy_ptr = p_dy + row * out_f * 4
+    ld.param.u64 %rd12, [p_dy];
+    mul.lo.u64 %rd13, %rd5, %rd7;
+    shl.b64 %rd13, %rd13, 2;
+    add.u64 %rd12, %rd12, %rd13;
+
+    // w_base = p_w + (r * out_f * in_f + k) * 4, step per oc = in_f * 4
+    ld.param.u64 %rd14, [p_w];
+    mul.lo.u64 %rd15, %rd10, %rd7;
+    mul.lo.u64 %rd15, %rd15, %rd3;
+    add.u64 %rd15, %rd15, %rd6;
+    shl.b64 %rd15, %rd15, 2;
+    add.u64 %rd14, %rd14, %rd15;
+    shl.b64 %rd18, %rd3, 2;        // in_f * 4 byte stride
+
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd16, 0;
+RLDX_LOOP:
+    setp.ge.u64 %p3, %rd16, %rd7;
+    @%p3 bra RLDX_STORE;
+    shl.b64 %rd17, %rd16, 2;
+    add.u64 %rd17, %rd12, %rd17;
+    ld.global.f32 %f2, [%rd17];
+    ld.global.f32 %f3, [%rd14];
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+    add.u64 %rd14, %rd14, %rd18;
+    add.u64 %rd16, %rd16, 1;
+    bra RLDX_LOOP;
+
+RLDX_STORE:
+    ld.param.u64 %rd15, [p_dx];
+    shl.b64 %rd17, %rd1, 2;
+    add.u64 %rd15, %rd15, %rd17;
+    st.global.f32 [%rd15], %f1;
+RLDX_DONE:
+    ret;
+}
+
+.visible .entry ochre_routed_linear_bwd_dw_f32(
+    .param .u64 p_dy,
+    .param .u64 p_x,
+    .param .u64 p_routes,
+    .param .u64 p_dw,
+    .param .u64 p_bs,
+    .param .u64 p_in_f,
+    .param .u64 p_out_f,
+    .param .u64 p_num_routes
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<20>;
+    .reg .f32 %f<4>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_num_routes];
+    ld.param.u64 %rd3, [p_out_f];
+    ld.param.u64 %rd4, [p_in_f];
+    mul.lo.u64 %rd5, %rd3, %rd4;   // route_stride = out_f * in_f
+    mul.lo.u64 %rd6, %rd2, %rd5;   // total = num_routes * out_f * in_f
+    setp.ge.u64 %p1, %rd1, %rd6;
+    @%p1 bra RLDW_DONE;
+
+    div.u64 %rd7, %rd1, %rd5;      // target route r
+    rem.u64 %rd8, %rd1, %rd5;
+    div.u64 %rd9, %rd8, %rd4;      // oc
+    rem.u64 %rd10, %rd8, %rd4;     // k
+
+    ld.param.u64 %rd11, [p_bs];
+    ld.param.u64 %rd12, [p_routes];
+    ld.param.u64 %rd13, [p_dy];
+    ld.param.u64 %rd14, [p_x];
+    sub.u64 %rd15, %rd2, 1;        // num_routes - 1
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd16, 0;              // row = 0
+
+RLDW_LOOP:
+    setp.ge.u64 %p2, %rd16, %rd11;
+    @%p2 bra RLDW_STORE;
+    mov.u64 %rd17, 0;
+    setp.eq.u64 %p3, %rd12, 0;
+    @%p3 bra RLDW_CHECK_R;
+    shl.b64 %rd18, %rd16, 3;
+    add.u64 %rd18, %rd12, %rd18;
+    ld.global.u64 %rd17, [%rd18];
+    setp.ge.u64 %p3, %rd17, %rd2;
+    @%p3 mov.u64 %rd17, %rd15;
+
+RLDW_CHECK_R:
+    setp.ne.u64 %p3, %rd17, %rd7;
+    @%p3 bra RLDW_NEXT;
+
+    mul.lo.u64 %rd18, %rd16, %rd3;
+    add.u64 %rd18, %rd18, %rd9;
+    shl.b64 %rd18, %rd18, 2;
+    add.u64 %rd18, %rd13, %rd18;
+    ld.global.f32 %f2, [%rd18];
+
+    mul.lo.u64 %rd19, %rd16, %rd4;
+    add.u64 %rd19, %rd19, %rd10;
+    shl.b64 %rd19, %rd19, 2;
+    add.u64 %rd19, %rd14, %rd19;
+    ld.global.f32 %f3, [%rd19];
+
+    fma.rn.f32 %f1, %f2, %f3, %f1;
+
+RLDW_NEXT:
+    add.u64 %rd16, %rd16, 1;
+    bra RLDW_LOOP;
+
+RLDW_STORE:
+    ld.param.u64 %rd18, [p_dw];
+    shl.b64 %rd19, %rd1, 2;
+    add.u64 %rd18, %rd18, %rd19;
+    st.global.f32 [%rd18], %f1;
+RLDW_DONE:
+    ret;
+}
+
+.visible .entry ochre_routed_linear_bwd_db_f32(
+    .param .u64 p_dy,
+    .param .u64 p_routes,
+    .param .u64 p_db,
+    .param .u64 p_bs,
+    .param .u64 p_out_f,
+    .param .u64 p_num_routes
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<3>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_num_routes];
+    ld.param.u64 %rd3, [p_out_f];
+    mul.lo.u64 %rd4, %rd2, %rd3;
+    setp.ge.u64 %p1, %rd1, %rd4;
+    @%p1 bra RLDB_DONE;
+
+    div.u64 %rd5, %rd1, %rd3;      // target route r
+    rem.u64 %rd6, %rd1, %rd3;      // oc
+    ld.param.u64 %rd7, [p_bs];
+    ld.param.u64 %rd8, [p_routes];
+    ld.param.u64 %rd9, [p_dy];
+    sub.u64 %rd10, %rd2, 1;
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd11, 0;
+
+RLDB_LOOP:
+    setp.ge.u64 %p2, %rd11, %rd7;
+    @%p2 bra RLDB_STORE;
+    mov.u64 %rd12, 0;
+    setp.eq.u64 %p3, %rd8, 0;
+    @%p3 bra RLDB_CHECK_R;
+    shl.b64 %rd13, %rd11, 3;
+    add.u64 %rd13, %rd8, %rd13;
+    ld.global.u64 %rd12, [%rd13];
+    setp.ge.u64 %p3, %rd12, %rd2;
+    @%p3 mov.u64 %rd12, %rd10;
+
+RLDB_CHECK_R:
+    setp.ne.u64 %p3, %rd12, %rd5;
+    @%p3 bra RLDB_NEXT;
+
+    mul.lo.u64 %rd14, %rd11, %rd3;
+    add.u64 %rd14, %rd14, %rd6;
+    shl.b64 %rd14, %rd14, 2;
+    add.u64 %rd14, %rd9, %rd14;
+    ld.global.f32 %f2, [%rd14];
+    add.f32 %f1, %f1, %f2;
+
+RLDB_NEXT:
+    add.u64 %rd11, %rd11, 1;
+    bra RLDB_LOOP;
+
+RLDB_STORE:
+    ld.param.u64 %rd14, [p_db];
+    shl.b64 %rd15, %rd1, 2;
+    add.u64 %rd14, %rd14, %rd15;
+    st.global.f32 [%rd14], %f1;
+RLDB_DONE:
+    ret;
+}
+
+.visible .entry ochre_bce_with_logits_grad_f32(
+    .param .u64 p_logits,
+    .param .u64 p_target,
+    .param .u64 p_dlogits,
+    .param .u64 p_losses,
+    .param .u64 p_n,
+    .param .f32 p_inv_n
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<13>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra BCE_DONE;
+
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd4, [p_logits];
+    ld.param.u64 %rd5, [p_target];
+    ld.param.u64 %rd6, [p_dlogits];
+    ld.param.u64 %rd7, [p_losses];
+    add.u64 %rd4, %rd4, %rd3;
+    add.u64 %rd5, %rd5, %rd3;
+    add.u64 %rd6, %rd6, %rd3;
+    add.u64 %rd7, %rd7, %rd3;
+
+    ld.global.f32 %f1, [%rd4];     // z
+    ld.global.f32 %f2, [%rd5];     // y
+    ld.param.f32 %f3, [p_inv_n];
+
+    abs.f32 %f4, %f1;              // |z|
+    neg.f32 %f5, %f4;              // -|z|
+    mul.f32 %f5, %f5, 0f3FB8AA3B;  // -|z| * log2(e)
+    ex2.approx.f32 %f6, %f5;       // e = exp(-|z|)
+    add.f32 %f7, %f6, 0f3F800000;  // 1 + e
+
+    // Stable loss = max(z, 0) - z*y + ln(1 + exp(-|z|))
+    lg2.approx.f32 %f8, %f7;
+    mul.f32 %f8, %f8, 0f3F317218;  // ln(1 + e)
+    max.f32 %f9, %f1, 0f00000000;  // max(z, 0)
+    mul.f32 %f10, %f1, %f2;        // z * y
+    sub.f32 %f9, %f9, %f10;
+    add.f32 %f9, %f9, %f8;         // loss
+
+    // Stable sigmoid(z) = (z >= 0 ? 1.0 : e) / (1 + e)
+    setp.ge.f32 %p2, %f1, 0f00000000;
+    selp.f32 %f11, 0f3F800000, %f6, %p2;
+    div.rn.f32 %f11, %f11, %f7;    // sigmoid(z)
+    sub.f32 %f12, %f11, %f2;       // sigmoid(z) - y
+    mul.f32 %f12, %f12, %f3;       // (sigmoid(z) - y) * inv_n
+
+    st.global.f32 [%rd6], %f12;
+    st.global.f32 [%rd7], %f9;
+BCE_DONE:
+    ret;
+}
+
 .visible .entry ochre_bshd_to_bhsd_f32(
     .param .u64 p_src,
     .param .u64 p_dst,
@@ -9989,6 +10386,11 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         adamw8bit_step: get_fn("ochre_adamw8bit_step_f32")?,
         embedding_bag_fwd_f32: get_fn("ochre_embedding_bag_fwd_f32")?,
         embedding_bag_bwd_f32: get_fn("ochre_embedding_bag_bwd_f32")?,
+        routed_linear_fwd_f32: get_fn("ochre_routed_linear_fwd_f32")?,
+        routed_linear_bwd_dx_f32: get_fn("ochre_routed_linear_bwd_dx_f32")?,
+        routed_linear_bwd_dw_f32: get_fn("ochre_routed_linear_bwd_dw_f32")?,
+        routed_linear_bwd_db_f32: get_fn("ochre_routed_linear_bwd_db_f32")?,
+        bce_with_logits_grad_f32: get_fn("ochre_bce_with_logits_grad_f32")?,
     })
 }
 
@@ -12566,6 +12968,151 @@ impl<'a> CudaVramSession<'a> {
         ];
         launch_1d_async(self.rt, ptx.mse_grad_f32, n, 256, &mut params)?;
         self.reduce_sum_add_f32(d_sq, d_epoch_loss, n, 1.0f32 / (cols as f32))
+    }
+
+    /// Device-resident fused BCEWithLogits loss + gradient; accumulates `batch_loss * rows` into `d_epoch_loss`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bce_with_logits_grad_dev_f32(
+        &self,
+        mut d_logits: CuDevicePtr,
+        mut d_target: CuDevicePtr,
+        mut d_dlogits: CuDevicePtr,
+        mut d_losses: CuDevicePtr,
+        d_epoch_loss: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+    ) -> OchreResult<()> {
+        let ptx = self.ptx()?;
+        let n = rows * cols;
+        let mut n_u64 = n as u64;
+        let mut inv_n = 1.0f32 / (n as f32);
+        let mut params: [*mut c_void; 6] = [
+            (&mut d_logits as *mut CuDevicePtr).cast(),
+            (&mut d_target as *mut CuDevicePtr).cast(),
+            (&mut d_dlogits as *mut CuDevicePtr).cast(),
+            (&mut d_losses as *mut CuDevicePtr).cast(),
+            (&mut n_u64 as *mut u64).cast(),
+            (&mut inv_n as *mut f32).cast(),
+        ];
+        launch_1d_async(self.rt, ptx.bce_with_logits_grad_f32, n, 256, &mut params)?;
+        self.reduce_sum_add_f32(d_losses, d_epoch_loss, n, 1.0f32 / (cols as f32))
+    }
+
+    /// Device-resident `RoutedLinear` forward (`[batch, in_f] -> [batch, out_f]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_linear_fwd_dev_f32(
+        &self,
+        mut d_x: CuDevicePtr,
+        mut d_w: CuDevicePtr,
+        mut d_b: CuDevicePtr,
+        mut d_routes: CuDevicePtr,
+        mut d_out: CuDevicePtr,
+        bs: usize,
+        in_f: usize,
+        out_f: usize,
+        num_routes: usize,
+    ) -> OchreResult<()> {
+        let ptx = self.ptx()?;
+        let mut bs_u64 = bs as u64;
+        let mut in_u64 = in_f as u64;
+        let mut out_u64 = out_f as u64;
+        let mut nr_u64 = num_routes as u64;
+        let mut params: [*mut c_void; 9] = [
+            (&mut d_x as *mut CuDevicePtr).cast(),
+            (&mut d_w as *mut CuDevicePtr).cast(),
+            (&mut d_b as *mut CuDevicePtr).cast(),
+            (&mut d_routes as *mut CuDevicePtr).cast(),
+            (&mut d_out as *mut CuDevicePtr).cast(),
+            (&mut bs_u64 as *mut u64).cast(),
+            (&mut in_u64 as *mut u64).cast(),
+            (&mut out_u64 as *mut u64).cast(),
+            (&mut nr_u64 as *mut u64).cast(),
+        ];
+        launch_1d_async(
+            self.rt,
+            ptx.routed_linear_fwd_f32,
+            bs * out_f,
+            256,
+            &mut params,
+        )
+    }
+
+    /// Device-resident `RoutedLinear` backward (`dx`, `dw`, optional `db`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn routed_linear_bwd_dev_f32(
+        &self,
+        mut d_dy: CuDevicePtr,
+        mut d_x: CuDevicePtr,
+        mut d_w: CuDevicePtr,
+        mut d_routes: CuDevicePtr,
+        mut d_dx: CuDevicePtr,
+        mut d_dw: CuDevicePtr,
+        mut d_db: CuDevicePtr,
+        bs: usize,
+        in_f: usize,
+        out_f: usize,
+        num_routes: usize,
+        need_dx: bool,
+    ) -> OchreResult<()> {
+        let ptx = self.ptx()?;
+        let mut bs_u64 = bs as u64;
+        let mut in_u64 = in_f as u64;
+        let mut out_u64 = out_f as u64;
+        let mut nr_u64 = num_routes as u64;
+        if need_dx {
+            let mut params_dx: [*mut c_void; 8] = [
+                (&mut d_dy as *mut CuDevicePtr).cast(),
+                (&mut d_w as *mut CuDevicePtr).cast(),
+                (&mut d_routes as *mut CuDevicePtr).cast(),
+                (&mut d_dx as *mut CuDevicePtr).cast(),
+                (&mut bs_u64 as *mut u64).cast(),
+                (&mut in_u64 as *mut u64).cast(),
+                (&mut out_u64 as *mut u64).cast(),
+                (&mut nr_u64 as *mut u64).cast(),
+            ];
+            launch_1d_async(
+                self.rt,
+                ptx.routed_linear_bwd_dx_f32,
+                bs * in_f,
+                256,
+                &mut params_dx,
+            )?;
+        }
+        let mut params_dw: [*mut c_void; 8] = [
+            (&mut d_dy as *mut CuDevicePtr).cast(),
+            (&mut d_x as *mut CuDevicePtr).cast(),
+            (&mut d_routes as *mut CuDevicePtr).cast(),
+            (&mut d_dw as *mut CuDevicePtr).cast(),
+            (&mut bs_u64 as *mut u64).cast(),
+            (&mut in_u64 as *mut u64).cast(),
+            (&mut out_u64 as *mut u64).cast(),
+            (&mut nr_u64 as *mut u64).cast(),
+        ];
+        launch_1d_async(
+            self.rt,
+            ptx.routed_linear_bwd_dw_f32,
+            num_routes * out_f * in_f,
+            256,
+            &mut params_dw,
+        )?;
+        if d_db != 0 {
+            let mut params_db: [*mut c_void; 6] = [
+                (&mut d_dy as *mut CuDevicePtr).cast(),
+                (&mut d_routes as *mut CuDevicePtr).cast(),
+                (&mut d_db as *mut CuDevicePtr).cast(),
+                (&mut bs_u64 as *mut u64).cast(),
+                (&mut out_u64 as *mut u64).cast(),
+                (&mut nr_u64 as *mut u64).cast(),
+            ];
+            launch_1d_async(
+                self.rt,
+                ptx.routed_linear_bwd_db_f32,
+                num_routes * out_f,
+                256,
+                &mut params_db,
+            )?;
+        }
+        Ok(())
     }
 
     /// Reduces `d_src[0..n]` and adds `sum * scale` into scalar `d_accum[0]` on GPU.
@@ -18999,6 +19546,11 @@ mod tests {
             "ochre_adamw8bit_step_f32",
             "ochre_embedding_bag_fwd_f32",
             "ochre_embedding_bag_bwd_f32",
+            "ochre_routed_linear_fwd_f32",
+            "ochre_routed_linear_bwd_dx_f32",
+            "ochre_routed_linear_bwd_dw_f32",
+            "ochre_routed_linear_bwd_db_f32",
+            "ochre_bce_with_logits_grad_f32",
         ];
         for entry in required_entries {
             assert!(

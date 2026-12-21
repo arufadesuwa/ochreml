@@ -782,6 +782,117 @@ class EmbeddingBag(Module):
         )
 
 
+class GroupedEmbeddingBag(Module):
+    """Multi-group shared-weight pooled sparse embedding lookup (`sum` or `mean`) (＾▽＾).
+
+    Splits each sample's `[num_groups * group_bag_len]` index vector into `num_groups` equal
+    sparse bags sharing the same embedding table and optional bias, concatenating the pooled
+    outputs into `[batch, num_groups * embedding_dim]`.
+    """
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        num_groups: int = 2,
+        mode: str = "sum",
+        padding_idx: Optional[int] = None,
+        bias: bool = False,
+        dtype: str = "float32",
+        device: Optional[str] = None,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        self.num_embeddings = int(num_embeddings)
+        self.embedding_dim = int(embedding_dim)
+        self.num_groups = int(num_groups)
+        self.mode = str(mode)
+        self.padding_idx = int(padding_idx) if padding_idx is not None else None
+        self.use_bias = bool(bias)
+        dt = _normalize_dtype(dtype)
+        dev = _resolve_device(device)
+        self.dtype = _public_dtype(dt)
+        self.device = dev
+        w, b = _rust_nn.init_grouped_embedding_bag_params(
+            self.num_embeddings,
+            self.embedding_dim,
+            num_groups=self.num_groups,
+            mode=self.mode,
+            padding_idx=self.padding_idx,
+            bias=self.use_bias,
+            dtype=dt,
+            device=dev,
+            seed=int(seed),
+        )
+        self.weight = Parameter._from_rust(w)
+        self.bias = Parameter._from_rust(b) if b is not None else None
+
+    def forward(self, indices: Any) -> Tensor:
+        idx_arg = indices.numpy() if isinstance(indices, Tensor) else indices
+        b_tensor = self.bias._tensor if self.bias is not None else None
+        return Tensor._from_rust(
+            _rust_nn.grouped_embedding_bag_forward(
+                idx_arg,
+                self.weight._tensor,
+                bias=b_tensor,
+                num_groups=self.num_groups,
+                mode=self.mode,
+                padding_idx=self.padding_idx,
+            )
+        )
+
+
+class RoutedLinear(Module):
+    """Regime-routed linear head selecting per-sample weights by `route_ids` (*≧ω≦*).
+
+    Stores `num_routes` linear heads of shape `[num_routes, out_features, in_features]`
+    with optional bias `[num_routes, out_features]`. Each sample evaluates only its
+    selected route `route_ids[b]`.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        num_routes: int,
+        bias: bool = True,
+        dtype: str = "float32",
+        device: Optional[str] = None,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.num_routes = int(num_routes)
+        self.use_bias = bool(bias)
+        dt = _normalize_dtype(dtype)
+        dev = _resolve_device(device)
+        self.dtype = _public_dtype(dt)
+        self.device = dev
+        w, b = _rust_nn.init_routed_linear_params(
+            self.in_features,
+            self.out_features,
+            self.num_routes,
+            bias=self.use_bias,
+            dtype=dt,
+            device=dev,
+            seed=int(seed),
+        )
+        self.weight = Parameter._from_rust(w)
+        self.bias = Parameter._from_rust(b) if b is not None else None
+
+    def forward(self, x: Tensor, route_ids: Optional[Any] = None) -> Tensor:
+        b_tensor = self.bias._tensor if self.bias is not None else None
+        return Tensor._from_rust(
+            _rust_nn.routed_linear_forward(
+                _unwrap_tensor(x),
+                self.weight._tensor,
+                route_ids=route_ids,
+                bias=b_tensor,
+            )
+        )
+
+
 class LayerNorm(Module):
     """Layer Normalization backed by N8 Rust kernels (＾▽＾)."""
 
@@ -1490,6 +1601,22 @@ def _add_layer_to_rust_seq(rust_seq: _rust_nn.Sequential, layer: Module) -> bool
             padding_idx=layer.padding_idx,
             bias=layer.use_bias,
         )
+    elif isinstance(layer, GroupedEmbeddingBag):
+        rust_seq.add_grouped_embedding_bag(
+            layer.num_embeddings,
+            layer.embedding_dim,
+            num_groups=layer.num_groups,
+            mode=layer.mode,
+            padding_idx=layer.padding_idx,
+            bias=layer.use_bias,
+        )
+    elif isinstance(layer, RoutedLinear):
+        rust_seq.add_routed_linear(
+            layer.in_features,
+            layer.out_features,
+            layer.num_routes,
+            bias=layer.use_bias,
+        )
     elif isinstance(layer, LayerNorm):
         rust_seq.add_layernorm(
             layer.normalized_shape,
@@ -1601,12 +1728,17 @@ class Sequential(Module):
             else:
                 self._rust_seq.eval()
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, route_ids: Optional[Any] = None) -> Tensor:
         if self._rust_seq is not None and len(self._layers) == 0:
-            return Tensor._from_rust(self._rust_seq.forward(_unwrap_tensor(x)))
+            return Tensor._from_rust(
+                self._rust_seq.forward(_unwrap_tensor(x), route_ids=route_ids)
+            )
         cur = x
         for layer in self._layers:
-            cur = layer(cur)
+            if isinstance(layer, RoutedLinear):
+                cur = layer(cur, route_ids=route_ids)
+            else:
+                cur = layer(cur)
         return cur
 
     def reset_optimizer_state(self) -> None:
@@ -1631,6 +1763,7 @@ class Sequential(Module):
         lr_schedule: str = "none",
         min_lr: float = 0.0,
         reset_optimizer: bool = True,
+        route_ids: Optional[Any] = None,
     ) -> List[float]:
         """Train zero-GIL in Rust and return per-epoch mean loss history (＾▽＾)."""
         if self._rust_seq is None:
@@ -1654,39 +1787,61 @@ class Sequential(Module):
                 lr_schedule=str(lr_schedule),
                 min_lr=float(min_lr),
                 reset_optimizer=bool(reset_optimizer),
+                route_ids=route_ids,
             )
         )
 
-    def predict(self, X: Any, batch_size: int = 8192) -> Any:
+    def predict(
+        self,
+        X: Any,
+        batch_size: int = 8192,
+        route_ids: Optional[Any] = None,
+    ) -> Any:
         """Run batched inference in eval mode and return a NumPy float32 array (*≧ω≦*)."""
         if self._rust_seq is None:
             with no_grad():
                 t = X if isinstance(X, Tensor) else Tensor(X, dtype=self.dtype, device=self.device)
-                return self.forward(t).numpy()
-        shape, raw = self._rust_seq.predict(X, batch_size=int(batch_size))
+                return self.forward(t, route_ids=route_ids).numpy()
+        shape, raw = self._rust_seq.predict(
+            X, batch_size=int(batch_size), route_ids=route_ids
+        )
         if np is None:
             return raw
         return np.frombuffer(raw, dtype=np.float32).reshape(tuple(shape)).copy()
 
-    def predict_proba(self, X: Any, batch_size: int = 8192) -> Any:
+    def predict_proba(
+        self,
+        X: Any,
+        batch_size: int = 8192,
+        route_ids: Optional[Any] = None,
+    ) -> Any:
         """Return softmax class probabilities as a NumPy float32 array (o´∀｀o)."""
         if self._rust_seq is None:
             raise ValueError(
                 "Sequential.predict_proba() requires built-in Rust Sequential layers ( >_< )"
             )
-        shape, raw = self._rust_seq.predict_proba(X, batch_size=int(batch_size))
+        shape, raw = self._rust_seq.predict_proba(
+            X, batch_size=int(batch_size), route_ids=route_ids
+        )
         if np is None:
             return raw
         return np.frombuffer(raw, dtype=np.float32).reshape(tuple(shape)).copy()
 
-    def predict_classes(self, X: Any, batch_size: int = 8192) -> Any:
+    def predict_classes(
+        self,
+        X: Any,
+        batch_size: int = 8192,
+        route_ids: Optional[Any] = None,
+    ) -> Any:
         """Run batched inference in eval mode and return 1D int64 class indices (*≧ω≦*)."""
         if self._rust_seq is None:
-            logits = self.predict(X, batch_size=batch_size)
+            logits = self.predict(X, batch_size=batch_size, route_ids=route_ids)
             if np is None:
                 return [int(max(range(len(row)), key=lambda idx: row[idx])) for row in logits]
             return np.argmax(logits, axis=-1).astype(np.int64)
-        classes = self._rust_seq.predict_classes(X, batch_size=int(batch_size))
+        classes = self._rust_seq.predict_classes(
+            X, batch_size=int(batch_size), route_ids=route_ids
+        )
         if np is None:
             return list(classes)
         return np.asarray(classes, dtype=np.int64)

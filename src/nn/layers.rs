@@ -1119,6 +1119,446 @@ impl EmbeddingBag {
     }
 }
 
+/// Multi-group shared-weight pooled sparse embedding lookup (`sum` or `mean`).
+///
+/// Splits each sample's `[num_groups * group_bag_len]` sparse index vector into `num_groups`
+/// equal index bags, pools each group against the same shared `[num_embeddings, embedding_dim]`
+/// table and optional `[embedding_dim]` bias, and concatenates the group outputs into
+/// `[batch, num_groups * embedding_dim]`.
+#[derive(Clone, Debug)]
+pub struct GroupedEmbeddingBag {
+    pub inner: EmbeddingBag,
+    pub num_groups: usize,
+}
+
+impl GroupedEmbeddingBag {
+    /// Creates a `GroupedEmbeddingBag` with `num_groups >= 1` sharing a single embedding table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        num_embeddings: usize,
+        embedding_dim: usize,
+        num_groups: usize,
+        mode: EmbeddingBagMode,
+        padding_idx: Option<usize>,
+        use_bias: bool,
+        dtype: DType,
+        device: DeviceType,
+        seed: u64,
+    ) -> OchreResult<Self> {
+        if num_groups == 0 {
+            return Err(OchreError::InvalidParameter(
+                "GroupedEmbeddingBag num_groups must be >= 1 ( >_< )".to_string(),
+            ));
+        }
+        let inner = EmbeddingBag::new(
+            num_embeddings,
+            embedding_dim,
+            mode,
+            padding_idx,
+            use_bias,
+            dtype,
+            device,
+            seed,
+        )?;
+        Ok(Self { inner, num_groups })
+    }
+
+    /// Wraps existing shared weights and optional bias for `num_groups >= 1`.
+    pub fn from_weights(
+        weight: Tensor,
+        bias: Option<Tensor>,
+        num_groups: usize,
+        mode: EmbeddingBagMode,
+        padding_idx: Option<usize>,
+    ) -> OchreResult<Self> {
+        if num_groups == 0 {
+            return Err(OchreError::InvalidParameter(
+                "GroupedEmbeddingBag num_groups must be >= 1 ( >_< )".to_string(),
+            ));
+        }
+        let inner = EmbeddingBag::from_weights(weight, bias, mode, padding_idx)?;
+        Ok(Self { inner, num_groups })
+    }
+
+    #[inline]
+    pub fn out_dim(&self) -> usize {
+        self.num_groups * self.inner.embedding_dim
+    }
+
+    pub fn parameters(&self) -> Vec<&Tensor> {
+        self.inner.parameters()
+    }
+
+    pub fn parameters_mut(&mut self) -> Vec<&mut Tensor> {
+        self.inner.parameters_mut()
+    }
+
+    /// Forward pass for `[batch, total_bag_len]` indices where `total_bag_len % num_groups == 0`.
+    pub fn forward(
+        &self,
+        indices: &[i64],
+        batch: usize,
+        total_bag_len: usize,
+    ) -> OchreResult<Tensor> {
+        if total_bag_len == 0 || !total_bag_len.is_multiple_of(self.num_groups) {
+            return Err(OchreError::InvalidParameter(format!(
+                "GroupedEmbeddingBag total_bag_len={total_bag_len} must be a positive multiple of num_groups={} ( >_< )",
+                self.num_groups
+            )));
+        }
+        let eff_batch = batch * self.num_groups;
+        let eff_bag_len = total_bag_len / self.num_groups;
+        // Row-major [batch * num_groups, embedding_dim] has identical layout to [batch, num_groups * embedding_dim].
+        let mut out = self.inner.forward(indices, eff_batch, eff_bag_len)?;
+        let out_shape = vec![batch, self.out_dim()];
+        out.strides = compute_strides(&out_shape);
+        out.shape = out_shape;
+        Ok(out)
+    }
+
+    /// Zero-allocation forward pass from `[batch, total_bag_len]` `f32`-encoded indices.
+    pub fn forward_raw_f32(
+        &self,
+        indices_f32: &[f32],
+        batch: usize,
+        total_bag_len: usize,
+        out: &mut [f32],
+    ) -> OchreResult<()> {
+        if total_bag_len == 0 || !total_bag_len.is_multiple_of(self.num_groups) {
+            return Err(OchreError::InvalidParameter(format!(
+                "GroupedEmbeddingBag total_bag_len={total_bag_len} must be a positive multiple of num_groups={} ( >_< )",
+                self.num_groups
+            )));
+        }
+        self.inner.forward_raw_f32(
+            indices_f32,
+            batch * self.num_groups,
+            total_bag_len / self.num_groups,
+            out,
+        )
+    }
+
+    /// Zero-allocation scatter-add backward from `[batch, total_bag_len]` `f32`-encoded indices.
+    pub fn backward_raw_f32(
+        &self,
+        indices_f32: &[f32],
+        batch: usize,
+        total_bag_len: usize,
+        dy: &[f32],
+        dw: &mut [f32],
+        db: Option<&mut [f32]>,
+    ) -> OchreResult<()> {
+        if total_bag_len == 0 || !total_bag_len.is_multiple_of(self.num_groups) {
+            return Err(OchreError::InvalidParameter(format!(
+                "GroupedEmbeddingBag total_bag_len={total_bag_len} must be a positive multiple of num_groups={} ( >_< )",
+                self.num_groups
+            )));
+        }
+        self.inner.backward_raw_f32(
+            indices_f32,
+            batch * self.num_groups,
+            total_bag_len / self.num_groups,
+            dy,
+            dw,
+            db,
+        )
+    }
+}
+
+/// Regime-routed / indexed linear projection (`y[b] = x[b] @ W[route[b]]^T + b[route[b]]`).
+///
+/// Stores `num_routes` independent `[out_features, in_features]` weight matrices and optional
+/// `[out_features]` bias vectors in contiguous tensors `[num_routes, out_features, in_features]`
+/// and `[num_routes, out_features]`, selecting one route per sample without evaluating inactive routes.
+#[derive(Clone, Debug)]
+pub struct RoutedLinear {
+    pub weight: Tensor,
+    pub bias: Option<Tensor>,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub num_routes: usize,
+}
+
+impl RoutedLinear {
+    /// Creates a `RoutedLinear` layer initialized with uniform `[-1/sqrt(in_features), +1/sqrt(in_features)]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        in_features: usize,
+        out_features: usize,
+        num_routes: usize,
+        use_bias: bool,
+        dtype: DType,
+        device: DeviceType,
+        seed: u64,
+    ) -> OchreResult<Self> {
+        if in_features == 0 || out_features == 0 || num_routes == 0 {
+            return Err(OchreError::InvalidParameter(
+                "RoutedLinear in_features, out_features, and num_routes must be > 0 ( >_< )"
+                    .to_string(),
+            ));
+        }
+        let bound = 1.0f32 / (in_features as f32).sqrt();
+        let weight = Tensor::uniform(
+            vec![num_routes, out_features, in_features],
+            -bound,
+            bound,
+            dtype,
+            device.clone(),
+            seed,
+            true,
+        );
+        let bias = if use_bias {
+            Some(
+                Tensor::zeros(vec![num_routes, out_features], dtype, device)
+                    .with_requires_grad(true),
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            weight,
+            bias,
+            in_features,
+            out_features,
+            num_routes,
+        })
+    }
+
+    /// Wraps existing `[num_routes, out_features, in_features]` weight and optional `[num_routes, out_features]` bias.
+    pub fn from_weights(weight: Tensor, bias: Option<Tensor>) -> OchreResult<Self> {
+        if weight.shape.len() != 3
+            || weight.shape[0] == 0
+            || weight.shape[1] == 0
+            || weight.shape[2] == 0
+        {
+            return Err(OchreError::InvalidParameter(format!(
+                "RoutedLinear weight must be non-empty 3D [num_routes, out_features, in_features], got {:?} ( >_< )",
+                weight.shape
+            )));
+        }
+        let num_routes = weight.shape[0];
+        let out_features = weight.shape[1];
+        let in_features = weight.shape[2];
+        if let Some(ref b) = bias
+            && b.shape != [num_routes, out_features]
+        {
+            return Err(OchreError::InvalidParameter(format!(
+                "RoutedLinear bias shape {:?} does not match [{num_routes}, {out_features}] ( >_< )",
+                b.shape
+            )));
+        }
+        Ok(Self {
+            weight,
+            bias,
+            in_features,
+            out_features,
+            num_routes,
+        })
+    }
+
+    pub fn parameters(&self) -> Vec<&Tensor> {
+        let mut v = vec![&self.weight];
+        if let Some(ref b) = self.bias {
+            v.push(b);
+        }
+        v
+    }
+
+    pub fn parameters_mut(&mut self) -> Vec<&mut Tensor> {
+        let mut v = vec![&mut self.weight];
+        if let Some(ref mut b) = self.bias {
+            v.push(b);
+        }
+        v
+    }
+
+    /// Forward pass with autograd for `[batch, in_features]` input and `[batch]` route IDs.
+    pub fn forward(&self, x: &Tensor, route_ids: &[usize]) -> OchreResult<Tensor> {
+        let (batch, cols) = match x.shape.as_slice() {
+            [b, c] => (*b, *c),
+            [c] => (1, *c),
+            other => {
+                return Err(OchreError::InvalidParameter(format!(
+                    "RoutedLinear expects 1D or 2D input, got shape {:?} ( >_< )",
+                    other
+                )));
+            }
+        };
+        if cols != self.in_features {
+            return Err(OchreError::DimensionMismatch {
+                expected_rows: batch,
+                expected_cols: self.in_features,
+                actual_rows: batch,
+                actual_cols: cols,
+            });
+        }
+        if route_ids.len() != batch {
+            return Err(OchreError::InvalidParameter(format!(
+                "RoutedLinear route_ids length {} does not match batch={batch} ( >_< )",
+                route_ids.len()
+            )));
+        }
+        for &r in route_ids {
+            if r >= self.num_routes {
+                return Err(OchreError::InvalidParameter(format!(
+                    "RoutedLinear route_id {r} out of range for num_routes={} ( >_< )",
+                    self.num_routes
+                )));
+            }
+        }
+        let mut out_data = vec![0.0f32; batch * self.out_features];
+        self.forward_raw(&x.data, route_ids, batch, &mut out_data)?;
+        let out_shape = if x.shape.len() == 1 {
+            vec![self.out_features]
+        } else {
+            vec![batch, self.out_features]
+        };
+        let grad_active = AutogradTape::is_grad_enabled()
+            && (x.requires_grad
+                || self.weight.requires_grad
+                || self.bias.as_ref().is_some_and(|b| b.requires_grad));
+        let node_id = if grad_active {
+            Some(AutogradTape::record(Op::RoutedLinear {
+                input_id: x.node_id,
+                weight_id: self.weight.node_id,
+                bias_id: self.bias.as_ref().and_then(|b| b.node_id),
+                input_data: x.data.clone(),
+                weight_data: self.weight.data.clone(),
+                route_ids: route_ids.to_vec(),
+                batch,
+                in_features: self.in_features,
+                out_features: self.out_features,
+                num_routes: self.num_routes,
+            }))
+        } else {
+            None
+        };
+        Ok(Tensor {
+            strides: compute_strides(&out_shape),
+            shape: out_shape,
+            data: out_data,
+            dtype: self.weight.dtype,
+            device: self.weight.device.clone(),
+            requires_grad: grad_active,
+            node_id,
+        })
+    }
+
+    /// Zero-allocation CPU forward pass for `[batch, in_features]` input and `[batch]` route IDs.
+    pub fn forward_raw(
+        &self,
+        x: &[f32],
+        route_ids: &[usize],
+        batch: usize,
+        out: &mut [f32],
+    ) -> OchreResult<()> {
+        let in_f = self.in_features;
+        let out_f = self.out_features;
+        let route_stride = out_f * in_f;
+        if x.len() != batch * in_f || route_ids.len() != batch || out.len() != batch * out_f {
+            return Err(OchreError::DimensionMismatch {
+                expected_rows: batch,
+                expected_cols: out_f,
+                actual_rows: out.len(),
+                actual_cols: 1,
+            });
+        }
+        let bias_slice = self.bias.as_ref().map(|b| b.data.as_slice());
+        for b in 0..batch {
+            let r = route_ids[b];
+            if r >= self.num_routes {
+                return Err(OchreError::InvalidParameter(format!(
+                    "RoutedLinear route_id {r} out of range for num_routes={} ( >_< )",
+                    self.num_routes
+                )));
+            }
+            let x_row = &x[b * in_f..(b + 1) * in_f];
+            let w_route = &self.weight.data[r * route_stride..(r + 1) * route_stride];
+            let dst = &mut out[b * out_f..(b + 1) * out_f];
+            for oc in 0..out_f {
+                let w_row = &w_route[oc * in_f..(oc + 1) * in_f];
+                let mut acc = bias_slice.map_or(0.0f32, |bs| bs[r * out_f + oc]);
+                for k in 0..in_f {
+                    acc += x_row[k] * w_row[k];
+                }
+                dst[oc] = acc;
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation CPU backward pass for `[batch, out_features]` upstream gradient.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_raw(
+        &self,
+        x: &[f32],
+        dy: &[f32],
+        route_ids: &[usize],
+        batch: usize,
+        dx: Option<&mut [f32]>,
+        dw: &mut [f32],
+        db: Option<&mut [f32]>,
+    ) -> OchreResult<()> {
+        let in_f = self.in_features;
+        let out_f = self.out_features;
+        let route_stride = out_f * in_f;
+        if x.len() != batch * in_f
+            || dy.len() != batch * out_f
+            || route_ids.len() != batch
+            || dw.len() != self.weight.data.len()
+        {
+            return Err(OchreError::DimensionMismatch {
+                expected_rows: batch,
+                expected_cols: out_f,
+                actual_rows: dy.len(),
+                actual_cols: 1,
+            });
+        }
+        dw.fill(0.0);
+        if let Some(db_buf) = db {
+            db_buf.fill(0.0);
+            for b in 0..batch {
+                let r = route_ids[b].min(self.num_routes - 1);
+                let dy_row = &dy[b * out_f..(b + 1) * out_f];
+                let db_route = &mut db_buf[r * out_f..(r + 1) * out_f];
+                for oc in 0..out_f {
+                    db_route[oc] += dy_row[oc];
+                }
+            }
+        }
+        if let Some(dx_buf) = dx {
+            dx_buf.fill(0.0);
+            for b in 0..batch {
+                let r = route_ids[b].min(self.num_routes - 1);
+                let dy_row = &dy[b * out_f..(b + 1) * out_f];
+                let w_route = &self.weight.data[r * route_stride..(r + 1) * route_stride];
+                let dx_row = &mut dx_buf[b * in_f..(b + 1) * in_f];
+                for oc in 0..out_f {
+                    let g = dy_row[oc];
+                    let w_row = &w_route[oc * in_f..(oc + 1) * in_f];
+                    for k in 0..in_f {
+                        dx_row[k] += g * w_row[k];
+                    }
+                }
+            }
+        }
+        for b in 0..batch {
+            let r = route_ids[b].min(self.num_routes - 1);
+            let x_row = &x[b * in_f..(b + 1) * in_f];
+            let dy_row = &dy[b * out_f..(b + 1) * out_f];
+            let dw_route = &mut dw[r * route_stride..(r + 1) * route_stride];
+            for oc in 0..out_f {
+                let g = dy_row[oc];
+                let dw_row = &mut dw_route[oc * in_f..(oc + 1) * in_f];
+                for k in 0..in_f {
+                    dw_row[k] += g * x_row[k];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
