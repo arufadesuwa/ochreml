@@ -1412,7 +1412,6 @@ impl Sequential {
 
         #[cfg(feature = "cuda-dynamic")]
         if matches!(self.device, DeviceType::Gpu(_) | DeviceType::MultiGpu(_))
-            && loss != LossKind::BCEWithLogits
             && can_use_cuda_vram(&self.layers)
         {
             let gpu_id = match &self.device {
