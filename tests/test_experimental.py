@@ -326,4 +326,4 @@ def test_experimental_zero_third_party_imports_and_lazy_isolation():
         text=True,
     ).splitlines()
     assert out[0] == "False"
-    assert out[1] == "1.0.1a5"
+    assert out[1] == "1.0.1a6"

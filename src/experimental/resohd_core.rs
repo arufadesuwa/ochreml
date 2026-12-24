@@ -1778,6 +1778,108 @@ fn subtract_mean_inplace(mat: &mut [f32], mean: &[f32], d: usize) {
     });
 }
 
+/// Parallel Rayon cache-blocked symmetric Gram matrix `A^T * A` (exploits upper-triangle symmetry
+/// for 2x fewer FLOPs and mirrors to full symmetric `Matrix`).
+fn parallel_syrk_at_a(a: &Matrix) -> Matrix {
+    let n = a.rows;
+    let p = a.cols;
+    if n == 0 || p == 0 {
+        return Matrix::zeros(p, p);
+    }
+
+    const RB: usize = 64;
+    let n_chunks = n.div_ceil(RB);
+    let mut out: Vec<f64> = (0..n_chunks)
+        .into_par_iter()
+        .fold(
+            || vec![0.0f64; p * p],
+            |mut acc, chunk_idx| {
+                let r_start = chunk_idx * RB;
+                let r_end = (r_start + RB).min(n);
+                for r in r_start..r_end {
+                    let row = &a.data[r * p..(r + 1) * p];
+                    for i in 0..p {
+                        let ai = row[i];
+                        if ai == 0.0 {
+                            continue;
+                        }
+                        let acc_row = &mut acc[i * p + i..(i + 1) * p];
+                        let src = &row[i..p];
+                        for (dst, &aj) in acc_row.iter_mut().zip(src.iter()) {
+                            *dst += ai * aj;
+                        }
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || vec![0.0f64; p * p],
+            |mut a_buf, b_buf| {
+                for (dst, &src) in a_buf.iter_mut().zip(b_buf.iter()) {
+                    *dst += src;
+                }
+                a_buf
+            },
+        );
+
+    for i in 0..p {
+        for j in (i + 1)..p {
+            let v = out[i * p + j];
+            out[j * p + i] = v;
+        }
+    }
+    Matrix {
+        rows: p,
+        cols: p,
+        data: out,
+    }
+}
+
+/// Parallel Rayon cache-blocked matrix multiplication `A * B` for large dense stages (`H * V`).
+pub(crate) fn parallel_matmul_tiled(a: &Matrix, b: &Matrix) -> OchreResult<Matrix> {
+    if a.cols != b.rows {
+        return Err(OchreError::MatmulDimensionMismatch {
+            rows_a: a.rows,
+            cols_a: a.cols,
+            rows_b: b.rows,
+            cols_b: b.cols,
+        });
+    }
+    let m = a.rows;
+    let k_dim = a.cols;
+    let n = b.cols;
+    let mut out = vec![0.0f64; m * n];
+    const KB: usize = 64;
+    const NB: usize = 128;
+
+    out.par_chunks_mut(n).enumerate().for_each(|(r, out_row)| {
+        let a_row = &a.data[r * k_dim..(r + 1) * k_dim];
+        let mut k0 = 0;
+        while k0 < k_dim {
+            let k1 = (k0 + KB).min(k_dim);
+            let mut j0 = 0;
+            while j0 < n {
+                let j1 = (j0 + NB).min(n);
+                let out_tile = &mut out_row[j0..j1];
+                for (k, &a_rk) in a_row[k0..k1].iter().enumerate() {
+                    if a_rk == 0.0 {
+                        continue;
+                    }
+                    let b_slice = &b.data[(k0 + k) * n + j0..(k0 + k) * n + j1];
+                    for (dst, &b_kj) in out_tile.iter_mut().zip(b_slice.iter()) {
+                        *dst += a_rk * b_kj;
+                    }
+                }
+                j0 = j1;
+            }
+            k0 = k1;
+        }
+    });
+
+    Matrix::from_vec(m, n, out)
+}
+
 /// Compute `(H^T W H, H^T (W * target), optional H_full)` using streaming chunks for `N > max_loo_samples`.
 /// When `sample_weights` is `None`, computes unweighted `(H^T H, H^T target)`.
 pub(crate) fn compute_stage_normal_eq(
@@ -1790,6 +1892,7 @@ pub(crate) fn compute_stage_normal_eq(
     sample_weights: Option<&[f64]>,
 ) -> OchreResult<(Matrix, Matrix, Option<Matrix>)> {
     let n = parsed.n_rows();
+    let is_cpu = matches!(backend, Backend::Cpu);
     if n <= cfg.max_loo_samples {
         let mut fitted_means = (Vec::new(), Vec::new(), None);
         let h_full =
@@ -1799,7 +1902,11 @@ pub(crate) fn compute_stage_normal_eq(
         stage.u3_mean = fitted_means.2;
         let (hth, htr) = match sample_weights {
             None => (
-                backend.matmul_at_b(&h_full, &h_full)?,
+                if is_cpu {
+                    parallel_syrk_at_a(&h_full)
+                } else {
+                    backend.matmul_at_b(&h_full, &h_full)?
+                },
                 backend.matmul_at_b(&h_full, target)?,
             ),
             Some(w) => {
@@ -1812,7 +1919,11 @@ pub(crate) fn compute_stage_normal_eq(
                     }
                 });
                 (
-                    backend.matmul_at_b(&hw, &hw)?,
+                    if is_cpu {
+                        parallel_syrk_at_a(&hw)
+                    } else {
+                        backend.matmul_at_b(&hw, &hw)?
+                    },
                     backend.matmul_at_b(&h_full, target)?,
                 )
             }
@@ -1853,7 +1964,11 @@ pub(crate) fn compute_stage_normal_eq(
 
         let (c_hth, c_htr) = match sample_weights {
             None => (
-                backend.matmul_at_b(&h_c, &h_c)?,
+                if is_cpu {
+                    parallel_syrk_at_a(&h_c)
+                } else {
+                    backend.matmul_at_b(&h_c, &h_c)?
+                },
                 backend.matmul_at_b(&h_c, &t_c)?,
             ),
             Some(w) => {
@@ -1866,7 +1981,11 @@ pub(crate) fn compute_stage_normal_eq(
                     }
                 });
                 (
-                    backend.matmul_at_b(&hw, &hw)?,
+                    if is_cpu {
+                        parallel_syrk_at_a(&hw)
+                    } else {
+                        backend.matmul_at_b(&hw, &hw)?
+                    },
                     backend.matmul_at_b(&h_c, &t_c)?,
                 )
             }
@@ -1922,13 +2041,65 @@ pub(crate) fn predict_stage(
 }
 
 /// Spectral decomposition `HtH = V diag(evals) V^T` and projection `g = V^T Htr`.
+/// Normalizes `HtH` by its maximum diagonal magnitude and applies escalating tiny diagonal
+/// jitter on retry so `tql2` converges reliably even on large near-collinear Gram matrices.
 pub(crate) fn eig_ridge_prepare(
     backend: &Backend<'_>,
     hth: &Matrix,
     htr: &Matrix,
 ) -> OchreResult<(Vec<f64>, Matrix, Matrix)> {
-    let eig = cpu_small_sym_eig_svd(hth)?;
-    let evals: Vec<f64> = eig.eigenvalues.into_iter().map(|v| v.max(0.0)).collect();
+    let p = hth.rows;
+    let mut max_diag = 0.0f64;
+    for i in 0..p {
+        let v = hth.data[i * p + i];
+        if v.is_finite() && v.abs() > max_diag {
+            max_diag = v.abs();
+        }
+    }
+    let scale = max_diag.max(1.0);
+    let inv_scale = 1.0 / scale;
+
+    let mut last_err = None;
+    let mut eig_opt = None;
+    for &jitter in &[0.0, 1e-10, 1e-8, 1e-6, 1e-4] {
+        let mut sym = Matrix::zeros(p, p);
+        for i in 0..p {
+            for j in i..p {
+                let v = 0.5 * (hth.data[i * p + j] + hth.data[j * p + i]) * inv_scale;
+                sym.data[i * p + j] = v;
+                sym.data[j * p + i] = v;
+            }
+            if jitter > 0.0 {
+                sym.data[i * p + i] += jitter;
+            }
+        }
+        match cpu_small_sym_eig_svd(&sym) {
+            Ok(res) => {
+                eig_opt = Some((res, jitter));
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let (eig, used_jitter) = match eig_opt {
+        Some(pair) => pair,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                OchreError::InvalidParameter(
+                    "Symmetric eigendecomposition failed to converge (´；ω；`)".to_string(),
+                )
+            }));
+        }
+    };
+
+    let evals: Vec<f64> = eig
+        .eigenvalues
+        .into_iter()
+        .map(|v| ((v - used_jitter) * scale).max(0.0))
+        .collect();
     let g = backend.matmul_at_b(&eig.eigenvectors, htr)?;
     Ok((evals, eig.eigenvectors, g))
 }

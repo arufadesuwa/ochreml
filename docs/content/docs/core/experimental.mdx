@@ -1,16 +1,16 @@
 ---
-title: Experimental (v1.0.1a5)
-description: Experimental schema-free Rust estimators (ResoHD v3.2 and EntroSketch) available exclusively in OchreML v1.0.1a5.
+title: Experimental (v1.0.1a6)
+description: Experimental schema-free Rust estimators (ResoHD v3.2 and EntroSketch) available exclusively in OchreML v1.0.1a5-v1.0.1a6.
 ---
 
-<Callout type="warn" title="Experimental — Available Exclusively in OchreML v1.0.1a5">
-  Everything in `ochreml.experimental` (`ResoHDClassifier`, `ResoHDRegressor`, `EntroSketchClassifier`, and `EntroSketchAnomalyDetector`) is **experimental** and **exists exclusively in OchreML `v1.0.1a5`**. These research algorithms, their APIs, and their `.dit` tags (`130..133`) are not part of the stable Scikit-Learn parity surface and may not be carried forward into later releases.
+<Callout type="warn" title="Experimental — Available Exclusively in OchreML v1.0.1a5–v1.0.1a6">
+  Everything in `ochreml.experimental` (`ResoHDClassifier`, `ResoHDRegressor`, `EntroSketchClassifier`, and `EntroSketchAnomalyDetector`) is **experimental** and **exists exclusively in OchreML `v1.0.1a5`–`v1.0.1a6`**. Release `v1.0.1a6` fixes `tql2` convergence on near-collinear Gram matrices (e.g., MagicTelescope) and accelerates `ResoHD::fit()` with parallel symmetric Gram and cache-blocked matmul kernels.
 </Callout>
 
 `ochreml.experimental` ships two original, pure-Rust schema-free machine learning algorithms designed for heterogeneous, non-tabular, high-order interaction, raw-byte, and heavy-outlier workloads — with zero required Python dependencies and native `.dit` persistence. `(＾▽＾)`
 
 ```bash
-pip install ochreml==1.0.1a5
+pip install ochreml==1.0.1a6
 ```
 
 ---

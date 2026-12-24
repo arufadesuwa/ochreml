@@ -14,7 +14,7 @@ use crate::error::{OchreError, OchreResult};
 use crate::experimental::resohd_core::{
     ParsedDataset, ResoHDConfig, ResoHDPreproc, ResoHDStage, build_ridge_weights,
     build_stage_shell, compute_stage_normal_eq, eig_ridge_prepare, encode_stage_range, geomspace,
-    predict_stage, run_adaptive_hir,
+    parallel_matmul_tiled, predict_stage, run_adaptive_hir,
 };
 use crate::experimental::{
     AtomRecord, TAG_RESOHD_CLASSIFIER, TAG_RESOHD_REGRESSOR, read_str_f64_map, write_str_f64_map,
@@ -401,10 +401,15 @@ impl ResoHDClassifier {
             let mut best_pred: Option<Vec<f64>> = None;
 
             if let Some(ref h_full) = h_full_opt {
-                let z_mat = backend.matmul(h_full, &evecs)?;
+                let z_mat = if matches!(backend, crate::backend::Backend::Cpu) {
+                    parallel_matmul_tiled(h_full, &evecs)?
+                } else {
+                    backend.matmul(h_full, &evecs)?
+                };
                 let d_tot = evals.len();
                 let z_sq: Vec<f64> = z_mat.data.iter().map(|&v| v * v).collect();
                 let mut cand_logits = vec![0.0f64; n * c];
+                let mut best_inv_e: Option<Vec<f64>> = None;
 
                 for &lam in &lam_grid {
                     let inv_e: Vec<f64> = evals.iter().map(|&e| 1.0 / (e + lam)).collect();
@@ -447,10 +452,13 @@ impl ResoHDClassifier {
                             best_loss = cand_loss;
                             best_eta = eta;
                             best_lam = lam;
-                            best_w = Some(build_ridge_weights(&backend, &evecs, &inv_e, &g)?);
+                            best_inv_e = Some(inv_e.clone());
                             best_pred = Some(pred_mat.data.clone());
                         }
                     }
+                }
+                if let Some(ref inv_e) = best_inv_e {
+                    best_w = Some(build_ridge_weights(&backend, &evecs, inv_e, &g)?);
                 }
             } else {
                 // Streaming GCV for N > max_loo_samples
@@ -994,10 +1002,15 @@ impl ResoHDRegressor {
                 let w_irls = w_irls_opt.as_deref().unwrap_or(&[]);
                 let mut best_loss = huber_loss(&raw_err, delta_eval);
                 if let Some(ref h_full) = h_full_opt {
-                    let z_mat = backend.matmul(h_full, &evecs)?;
+                    let z_mat = if matches!(backend, crate::backend::Backend::Cpu) {
+                        parallel_matmul_tiled(h_full, &evecs)?
+                    } else {
+                        backend.matmul(h_full, &evecs)?
+                    };
                     let d_tot = evals.len();
                     let z_sq: Vec<f64> = z_mat.data.iter().map(|&v| v * v).collect();
                     let mut cand_err = vec![0.0f64; n];
+                    let mut best_inv_e: Option<Vec<f64>> = None;
 
                     for &lam in &lam_grid {
                         let inv_e: Vec<f64> = evals.iter().map(|&e| 1.0 / (e + lam)).collect();
@@ -1022,10 +1035,13 @@ impl ResoHDRegressor {
                                 best_loss = cand_loss;
                                 best_eta = eta;
                                 best_lam = lam;
-                                best_w = Some(build_ridge_weights(&backend, &evecs, &inv_e, &g)?);
+                                best_inv_e = Some(inv_e.clone());
                                 best_pred = Some(pred.clone());
                             }
                         }
+                    }
+                    if let Some(ref inv_e) = best_inv_e {
+                        best_w = Some(build_ridge_weights(&backend, &evecs, inv_e, &g)?);
                     }
                 } else {
                     // Streaming weighted GCV for large N
@@ -1079,9 +1095,14 @@ impl ResoHDRegressor {
                 // Standard MSE mode with exact LOO closed-form eta_opt
                 let mut best_mse = curr_mse;
                 if let Some(ref h_full) = h_full_opt {
-                    let z_mat = backend.matmul(h_full, &evecs)?;
+                    let z_mat = if matches!(backend, crate::backend::Backend::Cpu) {
+                        parallel_matmul_tiled(h_full, &evecs)?
+                    } else {
+                        backend.matmul(h_full, &evecs)?
+                    };
                     let d_tot = evals.len();
                     let z_sq: Vec<f64> = z_mat.data.iter().map(|&v| v * v).collect();
+                    let mut best_inv_e: Option<Vec<f64>> = None;
                     for &lam in &lam_grid {
                         let inv_e: Vec<f64> = evals.iter().map(|&e| 1.0 / (e + lam)).collect();
                         let scaled_g: Vec<f64> = (0..d_tot).map(|k| inv_e[k] * g.data[k]).collect();
@@ -1118,9 +1139,12 @@ impl ResoHDRegressor {
                             best_mse = cand_mse;
                             best_eta = eta_use;
                             best_lam = lam;
-                            best_w = Some(build_ridge_weights(&backend, &evecs, &inv_e, &g)?);
+                            best_inv_e = Some(inv_e.clone());
                             best_pred = Some(pred);
                         }
+                    }
+                    if let Some(ref inv_e) = best_inv_e {
+                        best_w = Some(build_ridge_weights(&backend, &evecs, inv_e, &g)?);
                     }
                 } else {
                     let res_norm2: f64 = raw_err.iter().map(|&e| e * e).sum();
