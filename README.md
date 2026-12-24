@@ -149,6 +149,7 @@ Full methodology and hardware sweeps: https://ochreml.takataka.tech/docs/core/ex
 - **Trees, Ensembles, Boosting & Anomaly (13):** `DecisionTreeClassifier`, `DecisionTreeRegressor`, `RandomForestClassifier`, `RandomForestRegressor`, `ExtraTreesClassifier`, `ExtraTreesRegressor`, `GradientBoostingClassifier`, `GradientBoostingRegressor`, `HistGradientBoostingClassifier`, `HistGradientBoostingRegressor`, `AdaBoostClassifier`, `AdaBoostRegressor`, `IsolationForest`
 - **Kernel Methods, Classical MLP & Gaussian Processes (8):** `SVC`, `SVR`, `OneClassSVM`, `KernelRidge`, `MLPClassifier`, `MLPRegressor`, `GaussianProcessRegressor`, `GaussianProcessClassifier`
 - **Utilities:** 20 Rust metrics, 5 CV splitters, `GridSearchCV` / `RandomizedSearchCV`, `Pipeline` / `ColumnTransformer`, scalers/encoders/imputers/text feature extraction, and `.dit` persistence.
+- **Experimental (`v1.0.1a5` only — `ochreml.experimental`):** Native Rust `ResoHDClassifier`, `ResoHDRegressor` (v3.2), `EntroSketchClassifier`, and `EntroSketchAnomalyDetector` for schema-free, raw-byte, high-order interaction, and outlier-heavy workloads. *Experimental and available exclusively in `v1.0.1a5`.*
 
 ---
 

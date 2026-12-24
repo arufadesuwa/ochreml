@@ -1,0 +1,132 @@
+---
+title: Experimental (v1.0.1a5)
+description: Experimental schema-free Rust estimators (ResoHD v3.2 and EntroSketch) available exclusively in OchreML v1.0.1a5.
+---
+
+<Callout type="warn" title="Experimental — Available Exclusively in OchreML v1.0.1a5">
+  Everything in `ochreml.experimental` (`ResoHDClassifier`, `ResoHDRegressor`, `EntroSketchClassifier`, and `EntroSketchAnomalyDetector`) is **experimental** and **exists exclusively in OchreML `v1.0.1a5`**. These research algorithms, their APIs, and their `.dit` tags (`130..133`) are not part of the stable Scikit-Learn parity surface and may not be carried forward into later releases.
+</Callout>
+
+`ochreml.experimental` ships two original, pure-Rust schema-free machine learning algorithms designed for heterogeneous, non-tabular, high-order interaction, raw-byte, and heavy-outlier workloads — with zero required Python dependencies and native `.dit` persistence. `(＾▽＾)`
+
+```bash
+pip install ochreml==1.0.1a5
+```
+
+---
+
+## 1. ResoHD v3.2 (`ResoHDClassifier`, `ResoHDRegressor`)
+
+**ResoHD** (*Resonant Boosted Hyperdimensional Machine*) replaces fixed feature schemas and greedy axis-aligned splits with **Leave-One-Out Holographic Interaction Resonance (LOO-HIR)** across 1st, 2nd, and adaptive 3rd-order interactions, paired with spectral Ridge boosting and exact Hat-Matrix LOO-CV. `(*≧ω≦*)`
+
+### Key Properties
+
+- **Schema-Free & Tabular Unified Engine:** Accepts 2D numeric arrays/DataFrames OR raw lists of nested JSON dicts, sets, text, variable-length lists, and raw bytes.
+- **High-Order Interaction Discovery:** Automatically detects pure 2-way and 3-way XOR / parity interactions with zero main effects via adaptive LOO-HIR escalation and bipolar absence-centering.
+- **Simultaneous X + y Outlier Immunity (`v3.2`):**
+  - 64-knot empirical **Quantile-Normal** transform (with Acklam inverse normal CDF) insulates inputs against extreme feature spikes (`1e5..1e6`).
+  - `ResoHDRegressor(loss="huber")` combines median initialization, MAD scale estimation, Huber-clipped HIR probing, and IRLS weighted Hat-Matrix LOO-CV to resist heavy target corruption.
+- **Pure-Noise Guard:** Automatically halts at `n_stages_ == 0` (`signal_detected_ == False`) on pure noise.
+- **Online Drift Adaptation:** `partial_fit(X, y, forgetting_factor=0.75)` updates each stage's compact sufficient statistics `(H^T H, H^T r)` in milliseconds.
+
+<PythonOnly>
+```python
+import ochreml
+from ochreml.experimental import ResoHDClassifier, ResoHDRegressor
+
+# 1. Schema-free nested JSON / heterogeneous records
+records = [
+    {"user": {"tier": "pro", "age": 31}, "tags": {"fast", "gpu"}, "payload": b"\xaa\x55ok"},
+    {"user": {"tier": "free", "age": 19}, "tags": {"slow"}, "payload": b"\x00\xfferr"},
+    # ...
+]
+clf = ResoHDClassifier(n_stages=6, stage_dim=256, device="auto")
+clf.fit(records, y_train)
+preds = clf.predict(records_test)
+print("Signal detected:", clf.signal_detected_, "Stages:", clf.n_stages_)
+print("Top resonant keys (key, z1, z2, z3):", clf.top_resonant_keys(5))
+
+# 2. Outlier-resilient regression (default loss="huber")
+reg = ResoHDRegressor(loss="huber", n_stages=6, device="auto")
+reg.fit(X_train_corrupted, y_train_corrupted)
+y_hat = reg.predict(X_test)
+
+# 3. Native .dit persistence (tag 130 / 131, v1.0.1a5 only)
+ochreml.save(clf, "resohd_exp.dit")
+loaded = ochreml.load("resohd_exp.dit")
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::experimental::{ResoHDClassifier, ResoHDRegressor};
+use ochreml::matrix::Matrix;
+
+let mut clf = ResoHDClassifier::new(
+    6, 256, 512, 256, 2.0, 1.20, true, None, true, true, 64, 4096, 12000, 8192, 42, Some("cpu".into()),
+)?;
+clf.fit_tabular(&x_train, &y_train)?;
+let preds = clf.predict_tabular(&x_test)?;
+```
+</RustOnly>
+
+---
+
+## 2. EntroSketch (`EntroSketchClassifier`, `EntroSketchAnomalyDetector`)
+
+**EntroSketch** (*Linear-Time Multi-Order Byte/Entropy Context-Sketch Learner*) replaces `O(N^2)` compression-based nearest neighbors (`gzip + kNN`) with an **`O(N)` fixed-memory streaming learner** built on 2-Hash Count-Min Multi-Order PPM byte sketches. `(o´∀｀o)`
+
+### Key Properties
+
+- **Raw Bytes In, Zero Schema Required:** Consumes raw `bytes` (network packets, binary protocols, firmware), UTF-8 logs/text, 1D continuous waveforms (via interleaved Delta-Bytes), nested dicts/JSON, or 2D tabular matrices.
+- **Dual-Grid Multi-Resolution Quantile Byte Codec:** Maps continuous numbers into coarse/medium/fine bytes on two half-bin shifted grids so numeric proximity is preserved inside a pure byte compressor.
+- **Exact Document-Level LOO & Unbiased Shannon MDL Noise Guard:** Subtracts each document's own hashed context/pair counts during training to calibrate background-subtracted multi-order LLR features (`bpb_bg - bpb_c`) and reject pure random noise (`signal_detected_ == False`).
+- **Built-in Unsupervised Anomaly Detection:** Combines global document Bits-Per-Byte with a sliding local-surprise window (`0.5 * global_bpb + 0.5 * max_window_bpb`) to catch localized byte injections and payload corruption.
+- **Single-Pass Online Streaming:** `partial_fit(X_new, y_new)` updates sketches in `O(total bytes)` and constant RAM.
+
+<PythonOnly>
+```python
+import ochreml
+from ochreml.experimental import EntroSketchClassifier, EntroSketchAnomalyDetector
+
+# 1. Raw binary / text / log classification in O(N)
+clf = EntroSketchClassifier(max_order=5, sketch_bits=18)
+clf.fit(raw_logs_train, y_train)
+preds = clf.predict(raw_logs_test)
+print("MDL bit-gain:", clf.mdl_bit_gain_, "z-score:", clf.mdl_z_score_)
+
+# 2. Unsupervised anomaly detection (fit ONLY on normal logs/packets)
+det = EntroSketchAnomalyDetector(max_order=5, sketch_bits=18, window_size=16)
+det.fit(normal_logs)
+surprise_bpb = det.score_samples(candidate_logs)  # Higher = more anomalous
+
+# 3. Native .dit persistence (tag 132 / 133, v1.0.1a5 only)
+ochreml.save(det, "entrosketch_anomaly.dit")
+loaded_det = ochreml.load("entrosketch_anomaly.dit")
+```
+</PythonOnly>
+
+<RustOnly>
+```rust
+use ochreml::experimental::{EntroSketchAnomalyDetector, EntroSketchClassifier};
+
+let mut clf = EntroSketchClassifier::new(5, 18, true, 8192, true, 2.5, None)?;
+clf.fit_bytes(&train_docs, &y_train)?;
+let preds = clf.predict_bytes(&test_docs)?;
+
+let mut det = EntroSketchAnomalyDetector::new(5, 18, true, 8192, 16)?;
+det.fit_bytes(&normal_docs)?;
+let scores = det.score_samples_bytes(&candidate_docs)?;
+```
+</RustOnly>
+
+---
+
+## Summary of Experimental `.dit` Tags (`v1.0.1a5` Only)
+
+| Estimator | Import Path | `.dit` Tag | Availability |
+| :--- | :--- | :---: | :---: |
+| `ResoHDClassifier` | `ochreml.experimental` | `130` | Experimental (`v1.0.1a5` only) |
+| `ResoHDRegressor` | `ochreml.experimental` | `131` | Experimental (`v1.0.1a5` only) |
+| `EntroSketchClassifier` | `ochreml.experimental` | `132` | Experimental (`v1.0.1a5` only) |
+| `EntroSketchAnomalyDetector` | `ochreml.experimental` | `133` | Experimental (`v1.0.1a5` only) |

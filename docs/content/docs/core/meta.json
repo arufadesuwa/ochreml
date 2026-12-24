@@ -15,6 +15,7 @@
     "kernel-neural-gp",
     "---Utilities & Internals---",
     "utilities",
+    "experimental",
     "explanation"
   ]
 }

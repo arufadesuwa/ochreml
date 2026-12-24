@@ -14,6 +14,7 @@ pub mod discriminant;
 pub mod dit_io;
 pub mod dit_runtime;
 pub mod error;
+pub mod experimental;
 pub mod export;
 pub mod feature_selection;
 pub mod forest;
@@ -192,6 +193,10 @@ pub const TAG_RL_A2C: u8 = rl::TAG_RL_A2C;
 pub const TAG_RL_PPO: u8 = rl::TAG_RL_PPO;
 pub const TAG_RL_SAC: u8 = rl::TAG_RL_SAC;
 pub const TAG_RL_TD3: u8 = rl::TAG_RL_TD3;
+pub const TAG_RESOHD_CLASSIFIER: u8 = experimental::TAG_RESOHD_CLASSIFIER;
+pub const TAG_RESOHD_REGRESSOR: u8 = experimental::TAG_RESOHD_REGRESSOR;
+pub const TAG_ENTROSKETCH_CLASSIFIER: u8 = experimental::TAG_ENTROSKETCH_CLASSIFIER;
+pub const TAG_ENTROSKETCH_ANOMALY: u8 = experimental::TAG_ENTROSKETCH_ANOMALY;
 
 #[cfg(feature = "python")]
 fn validate_dit_path(path: &str) -> OchreResult<()> {
@@ -3975,5 +3980,8 @@ pub fn register_ochreml_pymodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let rl_mod = PyModule::new(m.py(), "rl")?;
     rl::py_bindings::register_rl_submodule(&rl_mod)?;
     m.add_submodule(&rl_mod)?;
+    let exp_mod = PyModule::new(m.py(), "experimental")?;
+    experimental::py_bindings::register_experimental_submodule(&exp_mod)?;
+    m.add_submodule(&exp_mod)?;
     Ok(())
 }

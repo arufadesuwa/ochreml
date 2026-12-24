@@ -19,7 +19,7 @@ if "TPU_LIBRARY_PATH" not in _os.environ and "PJRT_PLUGIN_LIBRARY_PATH" not in _
     except Exception:
         pass
 
-__version__ = "1.0.1a4"
+__version__ = "1.0.1a5"
 
 _DEFAULT_DEVICE: str = "auto"
 _DIT_MAGIC = b"DIT\x01"
@@ -29,6 +29,7 @@ _LAZY_SUBMODULES = frozenset(
     {
         "nn",
         "rl",
+        "experimental",
         "linear_model",
         "tree",
         "preprocessing",
@@ -316,11 +317,16 @@ _DIT_TAG_REGISTRY: Dict[int, Tuple[str, str, str]] = {
     121: (".rl", "PPO", "__rl__"),
     122: (".rl", "SAC", "__rl__"),
     123: (".rl", "TD3", "__rl__"),
+    130: (".experimental", "ResoHDClassifier", "__experimental__"),
+    131: (".experimental", "ResoHDRegressor", "__experimental__"),
+    132: (".experimental", "EntroSketchClassifier", "__experimental__"),
+    133: (".experimental", "EntroSketchAnomalyDetector", "__experimental__"),
 }
 
 __all__ = [
     "nn",
     "rl",
+    "experimental",
     "LinearRegression",
     "Ridge",
     "RidgeClassifier",
@@ -582,7 +588,7 @@ def load(path: str, device: Optional[str] = None) -> Any:
         if mode == "__load__":
             obj = py_cls.load(path_str, target_dev)
             return attach_feature_names(obj, feature_names)
-        if mode in ("__nn__", "__rl__"):
+        if mode in ("__nn__", "__rl__", "__experimental__"):
             obj = py_cls.from_dit_bytes(data, device=target_dev)
             return attach_feature_names(obj, feature_names)
         from . import _ochreml
