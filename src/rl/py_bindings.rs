@@ -9,6 +9,7 @@ use crate::rl::envs::{BanditEnv, CartPole, GridWorld, Pendulum};
 use crate::rl::networks::ObsNormalizer;
 use crate::rl::offpolicy_ac::{SAC, TD3};
 use crate::rl::policy_gradient::{A2C, PPO, REINFORCE};
+use crate::rl::spatial_ppo::SpatialPPO;
 use crate::rl::tabular::{ExpectedSARSA, QLearning, SARSA};
 use crate::rl::value_based::{DQN, DoubleDQN, DuelingDQN};
 use pyo3::prelude::*;
@@ -2370,6 +2371,258 @@ impl PyTD3 {
     }
 }
 
+type SpatialActBatchPy = (Vec<usize>, Vec<usize>, Vec<f32>, Vec<f32>, Vec<f32>);
+type SpatialMetricsPy = (f32, f32, f32, f32, f32);
+
+/// PyO3 wrapper for `SpatialPPO` (3-scale ResNet-UNet with Factored Masked Spatial Policy, TAG 124).
+#[pyclass(name = "SpatialPPO")]
+pub struct PySpatialPPO {
+    inner: SpatialPPO,
+}
+
+#[pymethods]
+impl PySpatialPPO {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        in_channels,
+        grid_size,
+        scalar_dim,
+        num_actions,
+        num_spatial_slots,
+        base_channels=48,
+        lr=3e-4,
+        weight_decay=1e-4,
+        gamma=0.99,
+        gae_lambda=0.95,
+        clip_range=0.2,
+        vf_coef=0.5,
+        ent_type_coef=0.02,
+        ent_xy_coef=0.0025,
+        max_grad_norm=0.5,
+        n_epochs=4,
+        batch_size=128,
+        seed=42,
+        device="auto"
+    ))]
+    fn new(
+        in_channels: usize,
+        grid_size: usize,
+        scalar_dim: usize,
+        num_actions: usize,
+        num_spatial_slots: usize,
+        base_channels: usize,
+        lr: f32,
+        weight_decay: f32,
+        gamma: f32,
+        gae_lambda: f32,
+        clip_range: f32,
+        vf_coef: f32,
+        ent_type_coef: f32,
+        ent_xy_coef: f32,
+        max_grad_norm: f32,
+        n_epochs: usize,
+        batch_size: usize,
+        seed: u64,
+        device: &str,
+    ) -> PyResult<Self> {
+        let dev = parse_device(Some(device))?;
+        let inner = SpatialPPO::new(
+            in_channels,
+            grid_size,
+            scalar_dim,
+            num_actions,
+            num_spatial_slots,
+            base_channels,
+            lr,
+            weight_decay,
+            gamma,
+            gae_lambda,
+            clip_range,
+            vf_coef,
+            ent_type_coef,
+            ent_xy_coef,
+            max_grad_norm,
+            n_epochs,
+            batch_size,
+            seed,
+            dev,
+        )?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn in_channels(&self) -> usize {
+        self.inner.net.in_channels
+    }
+
+    #[getter]
+    fn grid_size(&self) -> usize {
+        self.inner.net.grid_size
+    }
+
+    #[getter]
+    fn scalar_dim(&self) -> usize {
+        self.inner.net.scalar_dim
+    }
+
+    #[getter]
+    fn num_actions(&self) -> usize {
+        self.inner.net.num_actions
+    }
+
+    #[getter]
+    fn num_spatial_slots(&self) -> usize {
+        self.inner.net.num_spatial_slots
+    }
+
+    #[getter]
+    fn base_channels(&self) -> usize {
+        self.inner.net.base_ch
+    }
+
+    #[getter]
+    fn lr(&self) -> f32 {
+        self.inner.lr
+    }
+
+    #[getter]
+    fn total_updates(&self) -> usize {
+        self.inner.total_updates
+    }
+
+    #[getter]
+    fn device(&self) -> String {
+        self.inner.net.device.to_string()
+    }
+
+    fn param_count(&self) -> usize {
+        self.inner.net.param_count()
+    }
+
+    fn set_lr(&mut self, lr: f32) -> PyResult<()> {
+        Ok(self.inner.set_lr(lr)?)
+    }
+
+    fn set_entropy_coefs(&mut self, ent_type_coef: f32, ent_xy_coef: f32) -> PyResult<()> {
+        Ok(self.inner.set_entropy_coefs(ent_type_coef, ent_xy_coef)?)
+    }
+
+    fn predict_values(
+        &self,
+        py: Python<'_>,
+        grids_u8: &[u8],
+        scalars: Vec<f32>,
+        batch: usize,
+    ) -> PyResult<Vec<f32>> {
+        let agent = &self.inner;
+        let grids_owned = grids_u8.to_vec();
+        Ok(py.detach(|| agent.predict_values(&grids_owned, &scalars, batch))?)
+    }
+
+    #[pyo3(signature = (grids_u8, scalars, type_masks_u8, spatial_masks_u8, batch, deterministic=false))]
+    fn act_batch(
+        &mut self,
+        py: Python<'_>,
+        grids_u8: &[u8],
+        scalars: Vec<f32>,
+        type_masks_u8: &[u8],
+        spatial_masks_u8: &[u8],
+        batch: usize,
+        deterministic: bool,
+    ) -> PyResult<SpatialActBatchPy> {
+        let grids_owned = grids_u8.to_vec();
+        let t_masks: Vec<bool> = type_masks_u8.iter().map(|&v| v != 0).collect();
+        let s_masks: Vec<bool> = spatial_masks_u8.iter().map(|&v| v != 0).collect();
+        let agent = &mut self.inner;
+        let out = py.detach(|| {
+            agent.act_batch(
+                &grids_owned,
+                &scalars,
+                &t_masks,
+                &s_masks,
+                batch,
+                deterministic,
+            )
+        })?;
+        Ok((
+            out.act_types,
+            out.xy_flats,
+            out.log_probs,
+            out.values,
+            out.heatmaps,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_rollout(
+        &mut self,
+        py: Python<'_>,
+        grids_u8: &[u8],
+        scalars: Vec<f32>,
+        type_masks_u8: &[u8],
+        spatial_masks_u8: &[u8],
+        act_types: Vec<usize>,
+        xy_flats: Vec<usize>,
+        old_log_probs: Vec<f32>,
+        rewards: Vec<f32>,
+        dones: Vec<f32>,
+        values: Vec<f32>,
+        last_values: Vec<f32>,
+        n_steps: usize,
+        n_envs: usize,
+    ) -> PyResult<SpatialMetricsPy> {
+        let grids_owned = grids_u8.to_vec();
+        let t_masks: Vec<bool> = type_masks_u8.iter().map(|&v| v != 0).collect();
+        let s_masks: Vec<bool> = spatial_masks_u8.iter().map(|&v| v != 0).collect();
+        let agent = &mut self.inner;
+        let m = py.detach(|| {
+            agent.update_rollout(
+                &grids_owned,
+                &scalars,
+                &t_masks,
+                &s_masks,
+                &act_types,
+                &xy_flats,
+                &old_log_probs,
+                &rewards,
+                &dones,
+                &values,
+                &last_values,
+                n_steps,
+                n_envs,
+            )
+        })?;
+        Ok((m.pi_loss, m.vf_loss, m.ent_type, m.ent_xy, m.approx_kl))
+    }
+
+    fn named_params(&self) -> Vec<(String, Vec<f32>)> {
+        self.inner
+            .net
+            .named_params()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_vec()))
+            .collect()
+    }
+
+    fn load_named_params(&mut self, items: Vec<(String, Vec<f32>)>) -> PyResult<usize> {
+        Ok(self.inner.net.load_named_params(&items)?)
+    }
+
+    fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.to_bytes())
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (data, device="auto"))]
+    fn from_bytes(data: &[u8], device: &str) -> PyResult<Self> {
+        let dev = parse_device(Some(device))?;
+        Ok(Self {
+            inner: SpatialPPO::from_bytes(data, dev)?,
+        })
+    }
+}
+
 // ============================================================================
 // Submodule Registration (＾▽＾)
 // ============================================================================
@@ -2398,10 +2651,11 @@ pub fn register_rl_submodule(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDQN>()?;
     m.add_class::<PyDoubleDQN>()?;
     m.add_class::<PyDuelingDQN>()?;
-    // Policy Gradient & On-Policy Actor-Critic (TAG 119-121)
+    // Policy Gradient & On-Policy Actor-Critic (TAG 119-121, 124)
     m.add_class::<PyREINFORCE>()?;
     m.add_class::<PyA2C>()?;
     m.add_class::<PyPPO>()?;
+    m.add_class::<PySpatialPPO>()?;
     // Off-Policy Continuous Actor-Critic (TAG 122-123)
     m.add_class::<PySAC>()?;
     m.add_class::<PyTD3>()?;

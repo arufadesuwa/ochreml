@@ -4,7 +4,7 @@ Self-contained Rust environments, bandits, tabular TD control, zero-copy experie
 Welford observation normalization, and deep RL agents with .dit binary persistence (*≧ω≦*).
 """
 
-from .agents import A2C, DQN, PPO, REINFORCE, SAC, TD3, DoubleDQN, DuelingDQN
+from .agents import A2C, DQN, PPO, REINFORCE, SAC, TD3, DoubleDQN, DuelingDQN, SpatialPPO
 from .bandits import UCB1, EpsilonGreedy, ThompsonSampling
 from .buffers import (
     ObsNormalizer,
@@ -46,10 +46,11 @@ __all__ = [
     "DQN",
     "DoubleDQN",
     "DuelingDQN",
-    # Policy gradient & actor-critic (TAG 119-123)
+    # Policy gradient & actor-critic (TAG 119-124)
     "REINFORCE",
     "A2C",
     "PPO",
+    "SpatialPPO",
     "SAC",
     "TD3",
 ]

@@ -19,7 +19,7 @@ if "TPU_LIBRARY_PATH" not in _os.environ and "PJRT_PLUGIN_LIBRARY_PATH" not in _
     except Exception:
         pass
 
-__version__ = "1.0.1a6"
+__version__ = "1.0.1a7"
 
 _DEFAULT_DEVICE: str = "auto"
 _DIT_MAGIC = b"DIT\x01"
@@ -317,6 +317,7 @@ _DIT_TAG_REGISTRY: Dict[int, Tuple[str, str, str]] = {
     121: (".rl", "PPO", "__rl__"),
     122: (".rl", "SAC", "__rl__"),
     123: (".rl", "TD3", "__rl__"),
+    124: (".rl", "SpatialPPO", "__rl__"),
     130: (".experimental", "ResoHDClassifier", "__experimental__"),
     131: (".experimental", "ResoHDRegressor", "__experimental__"),
     132: (".experimental", "EntroSketchClassifier", "__experimental__"),

@@ -9,10 +9,13 @@ pub mod offpolicy_ac;
 pub mod policy_gradient;
 #[cfg(feature = "python")]
 pub mod py_bindings;
+pub mod spatial_ppo;
+pub mod spatial_unet;
 pub mod tabular;
 pub mod value_based;
 
 pub use bandits::{TAG_RL_EPSILON_GREEDY, TAG_RL_THOMPSON_SAMPLING, TAG_RL_UCB1};
+pub use spatial_ppo::TAG_RL_SPATIAL_PPO;
 pub use tabular::{TAG_RL_EXPECTED_SARSA, TAG_RL_Q_LEARNING, TAG_RL_SARSA};
 
 /// Binary serialization tag for `DQN` in `.dit` files.

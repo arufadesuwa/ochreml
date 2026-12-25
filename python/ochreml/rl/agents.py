@@ -975,3 +975,231 @@ class TD3(_BaseOffPolicyAC):
             seed=int(seed),
             device=_resolve_device(device),
         )
+
+
+
+def _to_u8_bytes(arr: Any) -> bytes:
+    """Convert numpy array, bytes, bytearray, memoryview, or nested sequence into flat uint8 bytes."""
+    if isinstance(arr, (bytes, bytearray, memoryview)):
+        return bytes(arr)
+    if hasattr(arr, "astype") and hasattr(arr, "tobytes"):
+        return bytes(arr.astype("uint8", copy=False).tobytes(order="C"))
+    return bytes(int(bool(v)) if isinstance(v, bool) else int(v) for v in _flatten_seq(arr))
+
+
+def _flatten_seq(seq: Any) -> List[Any]:
+    out: List[Any] = []
+    for item in seq:
+        if isinstance(item, (list, tuple)):
+            out.extend(_flatten_seq(item))
+        else:
+            out.append(item)
+    return out
+
+
+class SpatialPPO:
+    """
+    Pure-Rust 3-Scale ResNet-UNet Spatial PPO Agent (TAG 124) (*≧ω≦*).
+
+    Combines a multi-scale 2D convolutional encoder-decoder (`GroupNorm + SiLU + ResBlock`)
+    with scalar conditioning, a masked discrete action-type policy head, a masked per-slot 2D
+    spatial coordinate heatmap head, a global value critic, GAE, AdamW, and `.dit` persistence.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        grid_size: int,
+        scalar_dim: int,
+        num_actions: int,
+        num_spatial_slots: int,
+        *,
+        base_channels: int = 48,
+        lr: float = 3e-4,
+        weight_decay: float = 1e-4,
+        gamma: float = 0.99,
+        gae_lambda: float = 0.95,
+        clip_range: float = 0.2,
+        vf_coef: float = 0.5,
+        ent_type_coef: float = 0.02,
+        ent_xy_coef: float = 0.0025,
+        max_grad_norm: float = 0.5,
+        n_epochs: int = 4,
+        batch_size: int = 128,
+        seed: int = 42,
+        device: Optional[str] = None,
+    ) -> None:
+        self._inner = _rl_ext.SpatialPPO(
+            in_channels=int(in_channels),
+            grid_size=int(grid_size),
+            scalar_dim=int(scalar_dim),
+            num_actions=int(num_actions),
+            num_spatial_slots=int(num_spatial_slots),
+            base_channels=int(base_channels),
+            lr=float(lr),
+            weight_decay=float(weight_decay),
+            gamma=float(gamma),
+            gae_lambda=float(gae_lambda),
+            clip_range=float(clip_range),
+            vf_coef=float(vf_coef),
+            ent_type_coef=float(ent_type_coef),
+            ent_xy_coef=float(ent_xy_coef),
+            max_grad_norm=float(max_grad_norm),
+            n_epochs=int(n_epochs),
+            batch_size=int(batch_size),
+            seed=int(seed),
+            device=_resolve_device(device),
+        )
+
+    @property
+    def in_channels(self) -> int:
+        return int(self._inner.in_channels)
+
+    @property
+    def grid_size(self) -> int:
+        return int(self._inner.grid_size)
+
+    @property
+    def scalar_dim(self) -> int:
+        return int(self._inner.scalar_dim)
+
+    @property
+    def num_actions(self) -> int:
+        return int(self._inner.num_actions)
+
+    @property
+    def num_spatial_slots(self) -> int:
+        return int(self._inner.num_spatial_slots)
+
+    @property
+    def base_channels(self) -> int:
+        return int(self._inner.base_channels)
+
+    @property
+    def lr(self) -> float:
+        return float(self._inner.lr)
+
+    @property
+    def total_updates(self) -> int:
+        return int(self._inner.total_updates)
+
+    @property
+    def device(self) -> str:
+        return str(self._inner.device)
+
+    @property
+    def device_(self) -> str:
+        return str(self._inner.device)
+
+    def param_count(self) -> int:
+        """Return total number of trainable float32 parameters in the SpatialUNet (＾▽＾)."""
+        return int(self._inner.param_count())
+
+    def set_lr(self, lr: float) -> None:
+        """Update optimizer learning rate in-place."""
+        self._inner.set_lr(float(lr))
+
+    def set_entropy_coefs(self, ent_type_coef: float, ent_xy_coef: float) -> None:
+        """Update action-type and spatial-coordinate entropy regularization coefficients."""
+        self._inner.set_entropy_coefs(float(ent_type_coef), float(ent_xy_coef))
+
+    def predict_values(
+        self, grids_u8: Any, scalars: Any, batch: Optional[int] = None
+    ) -> List[float]:
+        """Evaluate critic state values `V(s)` for a batch of uint8 grids and scalar vectors."""
+        g_bytes = _to_u8_bytes(grids_u8)
+        sc_flat = to_float_list(scalars)
+        b = len(sc_flat) // self.scalar_dim if batch is None else int(batch)
+        return list(self._inner.predict_values(g_bytes, sc_flat, b))
+
+    def act_batch(
+        self,
+        grids_u8: Any,
+        scalars: Any,
+        type_masks: Any,
+        spatial_masks: Any,
+        *,
+        batch: Optional[int] = None,
+        deterministic: bool = False,
+    ) -> Tuple[List[int], List[int], List[float], List[float], List[float]]:
+        """Select masked `(act_types, xy_flats, log_probs, values, heatmaps)` for a batch (*≧ω≦*)."""
+        g_bytes = _to_u8_bytes(grids_u8)
+        sc_flat = to_float_list(scalars)
+        tm_bytes = _to_u8_bytes(type_masks)
+        sm_bytes = _to_u8_bytes(spatial_masks)
+        b = len(sc_flat) // self.scalar_dim if batch is None else int(batch)
+        return self._inner.act_batch(g_bytes, sc_flat, tm_bytes, sm_bytes, b, bool(deterministic))
+
+    def update_rollout(
+        self,
+        grids_u8: Any,
+        scalars: Any,
+        type_masks: Any,
+        spatial_masks: Any,
+        act_types: Any,
+        xy_flats: Any,
+        old_log_probs: Any,
+        rewards: Any,
+        dones: Any,
+        values: Any,
+        last_values: Any,
+        n_steps: int,
+        n_envs: int,
+    ) -> dict[str, float]:
+        """Run GAE + multi-epoch clipped PPO updates with GIL released in Rust (＾▽＾)."""
+        at_list = (
+            [int(v) for v in _flatten_seq(act_types)]
+            if isinstance(act_types, (list, tuple))
+            else [int(v) for v in act_types.reshape(-1).tolist()]
+        )
+        xy_list = (
+            [int(v) for v in _flatten_seq(xy_flats)]
+            if isinstance(xy_flats, (list, tuple))
+            else [int(v) for v in xy_flats.reshape(-1).tolist()]
+        )
+        pi_loss, vf_loss, ent_type, ent_xy, approx_kl = self._inner.update_rollout(
+            _to_u8_bytes(grids_u8),
+            to_float_list(scalars),
+            _to_u8_bytes(type_masks),
+            _to_u8_bytes(spatial_masks),
+            at_list,
+            xy_list,
+            to_float_list(old_log_probs),
+            to_float_list(rewards),
+            to_float_list(dones),
+            to_float_list(values),
+            to_float_list(last_values),
+            int(n_steps),
+            int(n_envs),
+        )
+        return {
+            "pi_loss": float(pi_loss),
+            "vf_loss": float(vf_loss),
+            "ent_type": float(ent_type),
+            "ent_xy": float(ent_xy),
+            "kl": float(approx_kl),
+        }
+
+    def state_dict(self) -> dict[str, List[float]]:
+        """Export ordered parameter dictionary keyed by canonical layer names."""
+        return {k: list(v) for k, v in self._inner.named_params()}
+
+    def load_state_dict(self, state: dict[str, Any]) -> int:
+        """Load matching named parameter tensors into the SpatialUNet and return count loaded."""
+        items = [(str(k), to_float_list(v)) for k, v in state.items()]
+        return int(self._inner.load_named_params(items))
+
+    def to_bytes(self) -> bytes:
+        """Serialize `SpatialPPO` weights and hyperparameters into `DIT\\x01` bytes."""
+        return bytes(self._inner.to_bytes())
+
+    def save(self, path: str) -> None:
+        """Save `SpatialPPO` agent to a self-contained `.dit` binary artifact (*≧ω≦*)."""
+        save_dit_bytes(self.to_bytes(), path)
+
+    @classmethod
+    def from_dit_bytes(cls, data: bytes, device: Optional[str] = None) -> "SpatialPPO":
+        """Deserialize `SpatialPPO` from `DIT\\x01` bytes onto `device`."""
+        obj = cls.__new__(cls)
+        obj._inner = _rl_ext.SpatialPPO.from_bytes(bytes(data), _resolve_device(device))
+        return obj
