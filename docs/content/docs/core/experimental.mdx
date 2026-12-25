@@ -1,21 +1,21 @@
 ---
-title: Experimental (v1.0.1a6)
-description: Experimental schema-free Rust estimators (ResoHD v3.2 and EntroSketch) available exclusively in OchreML v1.0.1a5-v1.0.1a6.
+title: Experimental (Alpha Only)
+description: Experimental schema-free Rust estimators (ResoHD and EntroSketch) available exclusively in alpha versions of OchreML.
 ---
 
-<Callout type="warn" title="Experimental — Available Exclusively in OchreML v1.0.1a5–v1.0.1a6">
-  Everything in `ochreml.experimental` (`ResoHDClassifier`, `ResoHDRegressor`, `EntroSketchClassifier`, and `EntroSketchAnomalyDetector`) is **experimental** and **exists exclusively in OchreML `v1.0.1a5`–`v1.0.1a6`**. Release `v1.0.1a6` fixes `tql2` convergence on near-collinear Gram matrices (e.g., MagicTelescope) and accelerates `ResoHD::fit()` with parallel symmetric Gram and cache-blocked matmul kernels.
+<Callout type="warn" title="Experimental — Available Exclusively in Alpha Versions">
+  Everything in `ochreml.experimental` (`ResoHDClassifier`, `ResoHDRegressor`, `EntroSketchClassifier`, and `EntroSketchAnomalyDetector`) is **experimental** and **only available in alpha versions of OchreML**. APIs and `.dit` formats in this module may change or be removed before stable releases.
 </Callout>
 
 `ochreml.experimental` ships two original, pure-Rust schema-free machine learning algorithms designed for heterogeneous, non-tabular, high-order interaction, raw-byte, and heavy-outlier workloads — with zero required Python dependencies and native `.dit` persistence. `(＾▽＾)`
 
 ```bash
-pip install ochreml==1.0.1a6
+pip install --pre ochreml
 ```
 
 ---
 
-## 1. ResoHD v3.2 (`ResoHDClassifier`, `ResoHDRegressor`)
+## 1. ResoHD (`ResoHDClassifier`, `ResoHDRegressor`)
 
 **ResoHD** (*Resonant Boosted Hyperdimensional Machine*) replaces fixed feature schemas and greedy axis-aligned splits with **Leave-One-Out Holographic Interaction Resonance (LOO-HIR)** across 1st, 2nd, and adaptive 3rd-order interactions, paired with spectral Ridge boosting and exact Hat-Matrix LOO-CV. `(*≧ω≦*)`
 
@@ -23,7 +23,7 @@ pip install ochreml==1.0.1a6
 
 - **Schema-Free & Tabular Unified Engine:** Accepts 2D numeric arrays/DataFrames OR raw lists of nested JSON dicts, sets, text, variable-length lists, and raw bytes.
 - **High-Order Interaction Discovery:** Automatically detects pure 2-way and 3-way XOR / parity interactions with zero main effects via adaptive LOO-HIR escalation and bipolar absence-centering.
-- **Simultaneous X + y Outlier Immunity (`v3.2`):**
+- **Simultaneous X + y Outlier Immunity:**
   - 64-knot empirical **Quantile-Normal** transform (with Acklam inverse normal CDF) insulates inputs against extreme feature spikes (`1e5..1e6`).
   - `ResoHDRegressor(loss="huber")` combines median initialization, MAD scale estimation, Huber-clipped HIR probing, and IRLS weighted Hat-Matrix LOO-CV to resist heavy target corruption.
 - **Pure-Noise Guard:** Automatically halts at `n_stages_ == 0` (`signal_detected_ == False`) on pure noise.
@@ -51,7 +51,7 @@ reg = ResoHDRegressor(loss="huber", n_stages=6, device="auto")
 reg.fit(X_train_corrupted, y_train_corrupted)
 y_hat = reg.predict(X_test)
 
-# 3. Native .dit persistence (tag 130 / 131, v1.0.1a5 only)
+# 3. Native .dit persistence (tag 130 / 131, alpha versions only)
 ochreml.save(clf, "resohd_exp.dit")
 loaded = ochreml.load("resohd_exp.dit")
 ```
@@ -100,7 +100,7 @@ det = EntroSketchAnomalyDetector(max_order=5, sketch_bits=18, window_size=16)
 det.fit(normal_logs)
 surprise_bpb = det.score_samples(candidate_logs)  # Higher = more anomalous
 
-# 3. Native .dit persistence (tag 132 / 133, v1.0.1a5 only)
+# 3. Native .dit persistence (tag 132 / 133, alpha versions only)
 ochreml.save(det, "entrosketch_anomaly.dit")
 loaded_det = ochreml.load("entrosketch_anomaly.dit")
 ```
@@ -122,11 +122,11 @@ let scores = det.score_samples_bytes(&candidate_docs)?;
 
 ---
 
-## Summary of Experimental `.dit` Tags (`v1.0.1a5` Only)
+## Summary of Experimental `.dit` Tags (Alpha Versions Only)
 
 | Estimator | Import Path | `.dit` Tag | Availability |
 | :--- | :--- | :---: | :---: |
-| `ResoHDClassifier` | `ochreml.experimental` | `130` | Experimental (`v1.0.1a5` only) |
-| `ResoHDRegressor` | `ochreml.experimental` | `131` | Experimental (`v1.0.1a5` only) |
-| `EntroSketchClassifier` | `ochreml.experimental` | `132` | Experimental (`v1.0.1a5` only) |
-| `EntroSketchAnomalyDetector` | `ochreml.experimental` | `133` | Experimental (`v1.0.1a5` only) |
+| `ResoHDClassifier` | `ochreml.experimental` | `130` | Experimental (alpha versions only) |
+| `ResoHDRegressor` | `ochreml.experimental` | `131` | Experimental (alpha versions only) |
+| `EntroSketchClassifier` | `ochreml.experimental` | `132` | Experimental (alpha versions only) |
+| `EntroSketchAnomalyDetector` | `ochreml.experimental` | `133` | Experimental (alpha versions only) |
