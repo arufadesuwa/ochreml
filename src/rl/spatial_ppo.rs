@@ -428,148 +428,264 @@ impl SpatialPPO {
         let mut kl_sum = 0.0f64;
         let mut mb_count = 0usize;
 
+        // Pre-generate shuffled epoch minibatch index order so CPU and CUDA follow identical schedules.
+        let mut epoch_orders: Vec<Vec<usize>> = Vec::with_capacity(self.n_epochs);
         for _ in 0..self.n_epochs {
-            // Fisher-Yates shuffle
             for i in (1..total).rev() {
                 let j = (self.rng.next_u64() as usize) % (i + 1);
                 indices.swap(i, j);
             }
-            for chunk in indices.chunks(self.batch_size) {
-                let bsz = chunk.len();
-                let mut mb_grids = vec![0.0f32; bsz * grid_stride];
-                let mut mb_scalars = vec![0.0f32; bsz * sc_stride];
-                for (bi, &idx) in chunk.iter().enumerate() {
-                    let src_g = &grids_u8[idx * grid_stride..(idx + 1) * grid_stride];
-                    let dst_g = &mut mb_grids[bi * grid_stride..(bi + 1) * grid_stride];
-                    for (d, &s) in dst_g.iter_mut().zip(src_g.iter()) {
-                        *d = f32::from(s) * (1.0 / 255.0);
+            epoch_orders.push(indices.clone());
+        }
+
+        let spatial_action_offset = self.spatial_action_offset;
+        let clip_range = self.clip_range;
+        let vf_coef = self.vf_coef;
+        let ent_type_coef = self.ent_type_coef;
+        let ent_xy_coef = self.ent_xy_coef;
+
+        let compute_ppo_loss_grads = |chunk: &[usize],
+                                      out: &crate::rl::spatial_unet::SpatialUNetOutput,
+                                      d_type_logits: &mut [f32],
+                                      d_spatial_logits: &mut [f32],
+                                      d_values: &mut [f32]|
+         -> (f64, f64, f64, f64, f64) {
+            let bsz = chunk.len();
+            let inv_b = 1.0f32 / (bsz as f32);
+            let mut mb_pi = 0.0f64;
+            let mut mb_vf = 0.0f64;
+            let mut mb_et = 0.0f64;
+            let mut mb_ex = 0.0f64;
+            let mut mb_kl = 0.0f64;
+
+            for (bi, &idx) in chunk.iter().enumerate() {
+                let act_t = act_types[idx];
+                let xy = xy_flats[idx];
+                let adv = advantages[idx];
+                let ret = returns[idx];
+                let old_lp = old_log_probs[idx];
+
+                let t_logits = &out.type_logits[bi * n_act..(bi + 1) * n_act];
+                let t_mask = &type_masks[idx * n_act..(idx + 1) * n_act];
+                let (t_probs, t_logp, ent_t, _) = masked_categorical(t_logits, t_mask);
+
+                let is_spatial = act_t >= spatial_action_offset;
+                let (s_probs, s_logp, ent_xy, s_valid, slot) = if is_spatial {
+                    let sl = act_t - spatial_action_offset;
+                    let s_off = (bi * n_slots + sl) * hw;
+                    let m_off = (idx * n_slots + sl) * hw;
+                    let (sp, slp, se, sv) = masked_categorical(
+                        &out.spatial_logits[s_off..s_off + hw],
+                        &spatial_masks[m_off..m_off + hw],
+                    );
+                    (sp, slp, se, sv, sl)
+                } else {
+                    (Vec::new(), Vec::new(), 0.0, false, 0)
+                };
+
+                let new_lp = t_logp[act_t] + if s_valid { s_logp[xy] } else { 0.0 };
+                let log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0);
+                let ratio = log_ratio.exp();
+
+                let unclipped = -adv * ratio;
+                let clipped_ratio = ratio.clamp(1.0 - clip_range, 1.0 + clip_range);
+                let clipped = -adv * clipped_ratio;
+                let pi_loss = unclipped.max(clipped);
+
+                // Exact subgradient of max(-adv * r, -adv * clamp(r)) w.r.t. log_prob
+                let use_unclipped = if adv >= 0.0 {
+                    ratio <= 1.0 + clip_range
+                } else {
+                    ratio >= 1.0 - clip_range
+                };
+                let d_logp = if use_unclipped {
+                    (-adv * ratio) * inv_b
+                } else {
+                    0.0
+                };
+
+                // Type head logits gradient (policy + entropy)
+                let dt_row = &mut d_type_logits[bi * n_act..(bi + 1) * n_act];
+                let ent_t_scale = -ent_type_coef * inv_b;
+                for i in 0..n_act {
+                    if !t_mask[i] {
+                        continue;
                     }
-                    mb_scalars[bi * sc_stride..(bi + 1) * sc_stride]
-                        .copy_from_slice(&scalars[idx * sc_stride..(idx + 1) * sc_stride]);
+                    let ind = if i == act_t { 1.0 } else { 0.0 };
+                    let mut g = d_logp * (ind - t_probs[i]);
+                    if t_probs[i] > 1e-30 {
+                        g += ent_t_scale * (-t_probs[i] * (t_logp[i] + ent_t));
+                    }
+                    dt_row[i] = g;
                 }
 
-                let (out, cache) = self.net.forward_train(&mb_grids, &mb_scalars, bsz)?;
-                let mut d_type_logits = vec![0.0f32; bsz * n_act];
-                let mut d_spatial_logits = vec![0.0f32; bsz * n_slots * hw];
-                let mut d_values = vec![0.0f32; bsz];
-
-                let inv_b = 1.0f32 / (bsz as f32);
-                let mut mb_pi = 0.0f64;
-                let mut mb_vf = 0.0f64;
-                let mut mb_et = 0.0f64;
-                let mut mb_ex = 0.0f64;
-                let mut mb_kl = 0.0f64;
-
-                for (bi, &idx) in chunk.iter().enumerate() {
-                    let act_t = act_types[idx];
-                    let xy = xy_flats[idx];
-                    let adv = advantages[idx];
-                    let ret = returns[idx];
-                    let old_lp = old_log_probs[idx];
-
-                    let t_logits = &out.type_logits[bi * n_act..(bi + 1) * n_act];
-                    let t_mask = &type_masks[idx * n_act..(idx + 1) * n_act];
-                    let (t_probs, t_logp, ent_t, _) = masked_categorical(t_logits, t_mask);
-
-                    let is_spatial = act_t >= self.spatial_action_offset;
-                    let (s_probs, s_logp, ent_xy, s_valid, slot) = if is_spatial {
-                        let sl = act_t - self.spatial_action_offset;
-                        let s_off = (bi * n_slots + sl) * hw;
-                        let m_off = (idx * n_slots + sl) * hw;
-                        let (sp, slp, se, sv) = masked_categorical(
-                            &out.spatial_logits[s_off..s_off + hw],
-                            &spatial_masks[m_off..m_off + hw],
-                        );
-                        (sp, slp, se, sv, sl)
-                    } else {
-                        (Vec::new(), Vec::new(), 0.0, false, 0)
-                    };
-
-                    let new_lp = t_logp[act_t] + if s_valid { s_logp[xy] } else { 0.0 };
-                    let log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0);
-                    let ratio = log_ratio.exp();
-
-                    let unclipped = -adv * ratio;
-                    let clipped_ratio = ratio.clamp(1.0 - self.clip_range, 1.0 + self.clip_range);
-                    let clipped = -adv * clipped_ratio;
-                    let pi_loss = unclipped.max(clipped);
-
-                    // Exact subgradient of max(-adv * r, -adv * clamp(r)) w.r.t. log_prob
-                    let use_unclipped = if adv >= 0.0 {
-                        ratio <= 1.0 + self.clip_range
-                    } else {
-                        ratio >= 1.0 - self.clip_range
-                    };
-                    let d_logp = if use_unclipped {
-                        (-adv * ratio) * inv_b
-                    } else {
-                        0.0
-                    };
-
-                    // Type head logits gradient (policy + entropy)
-                    let dt_row = &mut d_type_logits[bi * n_act..(bi + 1) * n_act];
-                    let ent_t_scale = -self.ent_type_coef * inv_b;
-                    for i in 0..n_act {
-                        if !t_mask[i] {
+                // Spatial head logits gradient (only for chosen spatial slot when valid)
+                if s_valid {
+                    let s_off = (bi * n_slots + slot) * hw;
+                    let m_off = (idx * n_slots + slot) * hw;
+                    let ds_row = &mut d_spatial_logits[s_off..s_off + hw];
+                    let s_mask = &spatial_masks[m_off..m_off + hw];
+                    let ent_x_scale = -ent_xy_coef * inv_b;
+                    for i in 0..hw {
+                        if !s_mask[i] {
                             continue;
                         }
-                        let ind = if i == act_t { 1.0 } else { 0.0 };
-                        let mut g = d_logp * (ind - t_probs[i]);
-                        if t_probs[i] > 1e-30 {
-                            g += ent_t_scale * (-t_probs[i] * (t_logp[i] + ent_t));
+                        let ind = if i == xy { 1.0 } else { 0.0 };
+                        let mut g = d_logp * (ind - s_probs[i]);
+                        if s_probs[i] > 1e-30 {
+                            g += ent_x_scale * (-s_probs[i] * (s_logp[i] + ent_xy));
                         }
-                        dt_row[i] = g;
+                        ds_row[i] = g;
                     }
-
-                    // Spatial head logits gradient (only for chosen spatial slot when valid)
-                    if s_valid {
-                        let s_off = (bi * n_slots + slot) * hw;
-                        let m_off = (idx * n_slots + slot) * hw;
-                        let ds_row = &mut d_spatial_logits[s_off..s_off + hw];
-                        let s_mask = &spatial_masks[m_off..m_off + hw];
-                        let ent_x_scale = -self.ent_xy_coef * inv_b;
-                        for i in 0..hw {
-                            if !s_mask[i] {
-                                continue;
-                            }
-                            let ind = if i == xy { 1.0 } else { 0.0 };
-                            let mut g = d_logp * (ind - s_probs[i]);
-                            if s_probs[i] > 1e-30 {
-                                g += ent_x_scale * (-s_probs[i] * (s_logp[i] + ent_xy));
-                            }
-                            ds_row[i] = g;
-                        }
-                    }
-
-                    // Value head gradient: 0.5 * vf_coef * (v - ret)^2 / B
-                    let v_err = out.values[bi] - ret;
-                    d_values[bi] = self.vf_coef * v_err * inv_b;
-
-                    mb_pi += f64::from(pi_loss);
-                    mb_vf += 0.5 * f64::from(v_err * v_err);
-                    mb_et += f64::from(ent_t);
-                    mb_ex += f64::from(ent_xy);
-                    mb_kl += f64::from((ratio - 1.0) - log_ratio);
                 }
 
-                let mut grads =
-                    self.net
-                        .backward(&d_type_logits, &d_spatial_logits, &d_values, &cache)?;
-                if self.max_grad_norm > 0.0 {
-                    let mut g_refs: Vec<&mut [f32]> =
-                        grads.iter_mut().map(|g| g.as_mut_slice()).collect();
-                    clip_grad_norm_(&mut g_refs, self.max_grad_norm);
-                }
-                let mut p_refs = self.net.param_slices_mut();
-                let g_immut: Vec<&[f32]> = grads.iter().map(|g| g.as_slice()).collect();
-                self.opt.step_slices(&mut p_refs, &g_immut)?;
+                // Value head gradient: 0.5 * vf_coef * (v - ret)^2 / B
+                let v_err = out.values[bi] - ret;
+                d_values[bi] = vf_coef * v_err * inv_b;
 
-                pi_sum += mb_pi / (bsz as f64);
-                vf_sum += mb_vf / (bsz as f64);
-                et_sum += mb_et / (bsz as f64);
-                ex_sum += mb_ex / (bsz as f64);
-                kl_sum += mb_kl / (bsz as f64);
-                mb_count += 1;
+                mb_pi += f64::from(pi_loss);
+                mb_vf += 0.5 * f64::from(v_err * v_err);
+                mb_et += f64::from(ent_t);
+                mb_ex += f64::from(ent_xy);
+                mb_kl += f64::from((ratio - 1.0) - log_ratio);
+            }
+
+            let denom = bsz as f64;
+            (
+                mb_pi / denom,
+                mb_vf / denom,
+                mb_et / denom,
+                mb_ex / denom,
+                mb_kl / denom,
+            )
+        };
+
+        let mut used_cuda_vram = false;
+        #[cfg(feature = "cuda-dynamic")]
+        if let DeviceType::Gpu(gpu_id) = self.net.device {
+            let max_bs = self.batch_size.min(total);
+            let (mut opt_step, mut opt_m, mut opt_v) = self.opt.export_state();
+            let mut cuda_pi = 0.0f64;
+            let mut cuda_vf = 0.0f64;
+            let mut cuda_et = 0.0f64;
+            let mut cuda_ex = 0.0f64;
+            let mut cuda_kl = 0.0f64;
+            let mut cuda_mb = 0usize;
+            let mut mb_grids = vec![0.0f32; max_bs * grid_stride];
+            let mut mb_scalars = vec![0.0f32; max_bs * sc_stride];
+
+            match crate::backends::cuda_spatial::cuda_spatial_ppo_train_rollout(
+                gpu_id,
+                &mut self.net,
+                &mut opt_step,
+                &mut opt_m,
+                &mut opt_v,
+                self.opt.lr,
+                self.opt.beta1,
+                self.opt.beta2,
+                self.opt.eps,
+                self.opt.weight_decay,
+                self.max_grad_norm,
+                max_bs,
+                |run_mb| {
+                    for order in &epoch_orders {
+                        for chunk in order.chunks(self.batch_size) {
+                            let bsz = chunk.len();
+                            for (bi, &idx) in chunk.iter().enumerate() {
+                                let src_g = &grids_u8[idx * grid_stride..(idx + 1) * grid_stride];
+                                let dst_g = &mut mb_grids[bi * grid_stride..(bi + 1) * grid_stride];
+                                for (d, &s) in dst_g.iter_mut().zip(src_g.iter()) {
+                                    *d = f32::from(s) * (1.0 / 255.0);
+                                }
+                                mb_scalars[bi * sc_stride..(bi + 1) * sc_stride].copy_from_slice(
+                                    &scalars[idx * sc_stride..(idx + 1) * sc_stride],
+                                );
+                            }
+                            run_mb(
+                                &mb_grids[..bsz * grid_stride],
+                                &mb_scalars[..bsz * sc_stride],
+                                bsz,
+                                &mut |out, d_t, d_s, d_v| {
+                                    let (p, v, et, ex, kl) =
+                                        compute_ppo_loss_grads(chunk, out, d_t, d_s, d_v);
+                                    cuda_pi += p;
+                                    cuda_vf += v;
+                                    cuda_et += et;
+                                    cuda_ex += ex;
+                                    cuda_kl += kl;
+                                    cuda_mb += 1;
+                                },
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            ) {
+                Some(Ok(())) => {
+                    self.opt.restore_state(opt_step, &opt_m, &opt_v);
+                    pi_sum = cuda_pi;
+                    vf_sum = cuda_vf;
+                    et_sum = cuda_et;
+                    ex_sum = cuda_ex;
+                    kl_sum = cuda_kl;
+                    mb_count = cuda_mb;
+                    used_cuda_vram = true;
+                }
+                Some(Err(e)) if std::env::var_os("OCHREML_DEBUG").is_some() => {
+                    eprintln!("[ochreml] SpatialPPO CUDA train fallback to CPU: {e}");
+                }
+                _ => {}
+            }
+        }
+
+        if !used_cuda_vram {
+            for order in &epoch_orders {
+                for chunk in order.chunks(self.batch_size) {
+                    let bsz = chunk.len();
+                    let mut mb_grids = vec![0.0f32; bsz * grid_stride];
+                    let mut mb_scalars = vec![0.0f32; bsz * sc_stride];
+                    for (bi, &idx) in chunk.iter().enumerate() {
+                        let src_g = &grids_u8[idx * grid_stride..(idx + 1) * grid_stride];
+                        let dst_g = &mut mb_grids[bi * grid_stride..(bi + 1) * grid_stride];
+                        for (d, &s) in dst_g.iter_mut().zip(src_g.iter()) {
+                            *d = f32::from(s) * (1.0 / 255.0);
+                        }
+                        mb_scalars[bi * sc_stride..(bi + 1) * sc_stride]
+                            .copy_from_slice(&scalars[idx * sc_stride..(idx + 1) * sc_stride]);
+                    }
+
+                    let (out, cache) = self.net.forward_train(&mb_grids, &mb_scalars, bsz)?;
+                    let mut d_type_logits = vec![0.0f32; bsz * n_act];
+                    let mut d_spatial_logits = vec![0.0f32; bsz * n_slots * hw];
+                    let mut d_values = vec![0.0f32; bsz];
+
+                    let (mb_pi, mb_vf, mb_et, mb_ex, mb_kl) = compute_ppo_loss_grads(
+                        chunk,
+                        &out,
+                        &mut d_type_logits,
+                        &mut d_spatial_logits,
+                        &mut d_values,
+                    );
+
+                    let mut grads =
+                        self.net
+                            .backward(&d_type_logits, &d_spatial_logits, &d_values, &cache)?;
+                    if self.max_grad_norm > 0.0 {
+                        let mut g_refs: Vec<&mut [f32]> =
+                            grads.iter_mut().map(|g| g.as_mut_slice()).collect();
+                        clip_grad_norm_(&mut g_refs, self.max_grad_norm);
+                    }
+                    let mut p_refs = self.net.param_slices_mut();
+                    let g_immut: Vec<&[f32]> = grads.iter().map(|g| g.as_slice()).collect();
+                    self.opt.step_slices(&mut p_refs, &g_immut)?;
+
+                    pi_sum += mb_pi;
+                    vf_sum += mb_vf;
+                    et_sum += mb_et;
+                    ex_sum += mb_ex;
+                    kl_sum += mb_kl;
+                    mb_count += 1;
+                }
             }
         }
 

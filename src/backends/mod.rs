@@ -10,6 +10,8 @@ pub mod cuda_primitives;
 #[cfg(feature = "cuda-dynamic")]
 pub(crate) mod cuda_rnn_ptx;
 #[cfg(feature = "cuda-dynamic")]
+pub(crate) mod cuda_spatial;
+#[cfg(feature = "cuda-dynamic")]
 pub mod cudnn;
 #[cfg(feature = "cuda-dynamic")]
 pub mod nccl;

@@ -1210,12 +1210,28 @@ impl SpatialUNet {
     }
 
     /// Inference-only forward pass (zero activation cache allocation!).
+    /// Automatically executes 100% VRAM-resident on CUDA GPUs when `self.device` is `DeviceType::Gpu`.
     pub(crate) fn forward_infer(
         &self,
         grid: &[f32],
         scalars: &[f32],
         batch: usize,
     ) -> OchreResult<SpatialUNetOutput> {
+        #[cfg(feature = "cuda-dynamic")]
+        if let DeviceType::Gpu(gpu_id) = self.device
+            && let Some(res) = crate::backends::cuda_spatial::cuda_spatial_unet_infer(
+                gpu_id, self, grid, scalars, batch,
+            )
+        {
+            match res {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    if std::env::var_os("OCHREML_DEBUG").is_some() {
+                        eprintln!("[ochreml] SpatialUNet CUDA infer fallback to CPU: {e}");
+                    }
+                }
+            }
+        }
         let g = self.grid_size;
         let hw64 = g * g;
         let g32 = g / 2;
