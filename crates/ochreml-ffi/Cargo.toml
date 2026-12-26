@@ -1,6 +1,6 @@
 [package]
 name = "ochreml-ffi"
-version = "1.0.1-alpha.8"
+version = "1.0.1-alpha.9"
 edition = "2024"
 description = "C FFI Inference Runtime for OchreML .dit models (C/C++/Go/Android/iOS/Edge Linux) (*≧ω≦*)"
 license = "MIT OR Apache-2.0"

@@ -11800,6 +11800,11 @@ impl<'a> CudaVramSession<'a> {
         self.state.workspace.ctx as usize
     }
 
+    #[inline]
+    pub(crate) fn workspace_ptr(&self) -> CuDevicePtr {
+        self.state.workspace.ptr
+    }
+
     pub(crate) fn load_ptx_module(&self, ptx_src: &str) -> Option<*mut c_void> {
         let ptx_c = CString::new(ptx_src).ok()?;
         let mut module: CuModule = std::ptr::null_mut();

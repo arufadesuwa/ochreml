@@ -11,8 +11,15 @@ use crate::nn::dtype::DType;
 use crate::nn::gemm_f32::sgemm;
 use crate::nn::tensor::FastRng;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const GN_EPS: f32 = 1e-5;
+static NEXT_SPATIAL_WEIGHT_VERSION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_weight_version() -> u64 {
+    NEXT_SPATIAL_WEIGHT_VERSION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[inline]
 pub(crate) fn silu(x: f32) -> f32 {
@@ -859,6 +866,7 @@ pub struct SpatialUNet {
     pub c32: usize,
     pub c16: usize,
     pub device: DeviceType,
+    pub(crate) weight_version: u64,
     // Encoder
     pub(crate) scalar_proj: LinearLayer,
     pub(crate) stem: ConvGnSilu,
@@ -1013,6 +1021,7 @@ impl SpatialUNet {
             c32,
             c16,
             device,
+            weight_version: next_weight_version(),
             scalar_proj,
             stem,
             enc64,
@@ -1115,6 +1124,7 @@ impl SpatialUNet {
 
     /// Returns ordered mutable slices matching `named_params()` and `backward()` gradient order.
     pub(crate) fn param_slices_mut(&mut self) -> Vec<&mut [f32]> {
+        self.weight_version = next_weight_version();
         let mut out: Vec<&mut [f32]> = Vec::with_capacity(63);
         out.push(&mut self.scalar_proj.weight);
         out.push(&mut self.scalar_proj.bias);
@@ -1561,6 +1571,7 @@ impl SpatialUNet {
             }
             b.data = sb;
         }
+        self.weight_version = next_weight_version();
         Ok(())
     }
 }

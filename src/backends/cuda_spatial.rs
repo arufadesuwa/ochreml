@@ -8,7 +8,9 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
 use crate::backends::cuda::CuDevicePtr;
-use crate::backends::cuda_nn::{CudaDeviceBuf, CudaVramSession, with_vram_session};
+use crate::backends::cuda_nn::{
+    CudaCapturedGraph, CudaDeviceBuf, CudaVramSession, with_vram_session,
+};
 use crate::error::{OchreError, OchreResult};
 use crate::nn::cnn::Conv2d;
 use crate::nn::dtype::DType;
@@ -16,6 +18,17 @@ use crate::rl::spatial_unet::{SpatialUNet, SpatialUNetOutput};
 
 const GN_EPS: f32 = 1e-5;
 const SILU_ACT_KIND: u32 = 4;
+const BWD_LOSS_SCALE_F16: f32 = 1024.0;
+const MAX_CACHED_INFER_PLANS: usize = 4;
+
+#[inline]
+fn spatial_gemm_dtype() -> DType {
+    if std::env::var_os("OCHREML_SPATIAL_FP32").is_some() {
+        DType::F32
+    } else {
+        DType::F16
+    }
+}
 
 type CuModulePtr = *mut c_void;
 type CuFuncPtr = *mut c_void;
@@ -35,7 +48,54 @@ struct SpatialPtxFuncs {
     gpool_concat_fwd: CuFuncPtr,
     gpool_bwd_dx: CuFuncPtr,
     gpool_bwd_ds: CuFuncPtr,
+    scale_inplace: CuFuncPtr,
 }
+
+struct SendGraph(CudaCapturedGraph);
+// SAFETY: `CudaCapturedGraph` is accessed exclusively under `SPATIAL_INFER_PLANS` Mutex
+// while the owning CUDA context is bound by `CudaVramSession`.
+unsafe impl Send for SendGraph {}
+
+type SpatialInferKey = (usize, usize, usize, usize, usize, usize, usize, usize);
+
+struct SpatialInferPlan {
+    weight_version: u64,
+    captured_workspace_ptr: CuDevicePtr,
+    graph: Option<SendGraph>,
+    d_params: Vec<CudaDeviceBuf>,
+    d_grid: CudaDeviceBuf,
+    d_scalars: CudaDeviceBuf,
+    d_col: CudaDeviceBuf,
+    d_ymat: CudaDeviceBuf,
+    d_s_emb: CudaDeviceBuf,
+    d_a64: CudaDeviceBuf,
+    d_b64: CudaDeviceBuf,
+    d_t64: CudaDeviceBuf,
+    d_x64: CudaDeviceBuf,
+    d_u64: CudaDeviceBuf,
+    d_a32: CudaDeviceBuf,
+    d_b32: CudaDeviceBuf,
+    d_t32: CudaDeviceBuf,
+    d_x32: CudaDeviceBuf,
+    d_u32: CudaDeviceBuf,
+    d_a16: CudaDeviceBuf,
+    d_b16: CudaDeviceBuf,
+    d_t16: CudaDeviceBuf,
+    d_c16: CudaDeviceBuf,
+    d_x16: CudaDeviceBuf,
+    d_gfeat: CudaDeviceBuf,
+    d_h128: CudaDeviceBuf,
+    d_up32: CudaDeviceBuf,
+    d_cat32: CudaDeviceBuf,
+    d_up64: CudaDeviceBuf,
+    d_cat64: CudaDeviceBuf,
+    d_type_logits: CudaDeviceBuf,
+    d_spatial_logits: CudaDeviceBuf,
+    d_values: CudaDeviceBuf,
+}
+
+static SPATIAL_INFER_PLANS: OnceLock<Mutex<HashMap<SpatialInferKey, SpatialInferPlan>>> =
+    OnceLock::new();
 
 // SAFETY: CUDA module and function handles are opaque driver handles synchronized by `Mutex`
 // and invoked only while the owning CUDA context is bound via `CudaVramSession`.
@@ -1096,6 +1156,40 @@ GPBX_DONE:
 GPBS_DONE:
     ret;
 }
+
+// ============================================================================
+// 12. In-place f32 scaling: x[i] *= scale (for FP16 backward loss unscaling)
+// ============================================================================
+.visible .entry ochre_scale_inplace_f32(
+    .param .u64 p_x,
+    .param .f32 p_scale,
+    .param .u64 p_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<5>;
+    .reg .f32 %f<3>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra SCI_DONE;
+
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd4, [p_x];
+    add.u64 %rd4, %rd4, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    ld.param.f32 %f2, [p_scale];
+    mul.f32 %f1, %f1, %f2;
+    st.global.f32 [%rd4], %f1;
+SCI_DONE:
+    ret;
+}
 "#;
 
 fn get_spatial_ptx(sess: &CudaVramSession<'_>) -> OchreResult<SpatialPtxFuncs> {
@@ -1126,12 +1220,29 @@ fn get_spatial_ptx(sess: &CudaVramSession<'_>) -> OchreResult<SpatialPtxFuncs> {
             gpool_concat_fwd: sess.get_ptx_function(module, "ochre_gpool_concat_fwd_f32")?,
             gpool_bwd_dx: sess.get_ptx_function(module, "ochre_gpool_bwd_dx_f32")?,
             gpool_bwd_ds: sess.get_ptx_function(module, "ochre_gpool_bwd_ds_f32")?,
+            scale_inplace: sess.get_ptx_function(module, "ochre_scale_inplace_f32")?,
         })
     })();
     map.insert(ctx_key, loaded);
     loaded.ok_or_else(|| {
         OchreError::DeviceError("Failed to load Spatial CUDA PTX kernels (´；ω；`)".into())
     })
+}
+
+fn scale_inplace_dev(
+    sess: &CudaVramSession<'_>,
+    ptx: &SpatialPtxFuncs,
+    mut d_x: CuDevicePtr,
+    mut scale: f32,
+    n: usize,
+) -> OchreResult<()> {
+    let mut n_u64 = n as u64;
+    let mut params: [*mut c_void; 3] = [
+        (&mut d_x as *mut CuDevicePtr).cast(),
+        (&mut scale as *mut f32).cast(),
+        (&mut n_u64 as *mut u64).cast(),
+    ];
+    launch_1d(sess, ptx.scale_inplace, n, 256, &mut params)
 }
 
 #[inline]
@@ -1462,6 +1573,11 @@ fn gpool_concat_bwd_dev(
     launch_1d(sess, ptx.gpool_bwd_ds, total_s, 256, &mut p_ds)
 }
 
+#[inline]
+fn is_pointwise_1x1(c: &Conv2d) -> bool {
+    c.kernel_size == (1, 1) && c.stride == (1, 1) && c.padding == (0, 0) && c.dilation == (1, 1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn conv2d_fwd_dev(
     sess: &mut CudaVramSession<'_>,
@@ -1480,24 +1596,29 @@ fn conv2d_fwd_dev(
     let spatial = oh * ow;
     let total_rows = bs * spatial;
     let patch = c.in_channels * c.kernel_size.0 * c.kernel_size.1;
-    sess.im2col_dev_f32(
-        d_in,
-        d_col,
-        bs,
-        c.in_channels,
-        in_h,
-        in_w,
-        c.kernel_size.0,
-        c.kernel_size.1,
-        c.stride.0,
-        c.stride.1,
-        c.padding.0,
-        c.padding.1,
-        c.dilation.0,
-        c.dilation.1,
-        oh,
-        ow,
-    )?;
+    let gemm_dt = spatial_gemm_dtype();
+    if is_pointwise_1x1(c) {
+        sess.nchw_to_nhwc_dev_f32(d_in, d_col, bs, c.in_channels, spatial)?;
+    } else {
+        sess.im2col_dev_f32(
+            d_in,
+            d_col,
+            bs,
+            c.in_channels,
+            in_h,
+            in_w,
+            c.kernel_size.0,
+            c.kernel_size.1,
+            c.stride.0,
+            c.stride.1,
+            c.padding.0,
+            c.padding.1,
+            c.dilation.0,
+            c.dilation.1,
+            oh,
+            ow,
+        )?;
+    }
     sess.sgemm_dev(
         total_rows,
         c.out_channels,
@@ -1509,7 +1630,7 @@ fn conv2d_fwd_dev(
         true,
         1.0,
         0.0,
-        DType::F32,
+        gemm_dt,
     )?;
     sess.nhwc_to_nchw_bias_dev_f32(
         d_ymat,
@@ -1542,24 +1663,30 @@ fn conv2d_bwd_dev(
     let spatial = oh * ow;
     let total_rows = bs * spatial;
     let patch = c.in_channels * c.kernel_size.0 * c.kernel_size.1;
-    sess.im2col_dev_f32(
-        d_x,
-        d_col,
-        bs,
-        c.in_channels,
-        in_h,
-        in_w,
-        c.kernel_size.0,
-        c.kernel_size.1,
-        c.stride.0,
-        c.stride.1,
-        c.padding.0,
-        c.padding.1,
-        c.dilation.0,
-        c.dilation.1,
-        oh,
-        ow,
-    )?;
+    let pointwise = is_pointwise_1x1(c);
+    let gemm_dt = spatial_gemm_dtype();
+    if pointwise {
+        sess.nchw_to_nhwc_dev_f32(d_x, d_col, bs, c.in_channels, spatial)?;
+    } else {
+        sess.im2col_dev_f32(
+            d_x,
+            d_col,
+            bs,
+            c.in_channels,
+            in_h,
+            in_w,
+            c.kernel_size.0,
+            c.kernel_size.1,
+            c.stride.0,
+            c.stride.1,
+            c.padding.0,
+            c.padding.1,
+            c.dilation.0,
+            c.dilation.1,
+            oh,
+            ow,
+        )?;
+    }
     sess.nchw_to_nhwc_dev_f32(d_dy, d_ymat, bs, c.out_channels, spatial)?;
     sess.sgemm_dev(
         c.out_channels,
@@ -1572,7 +1699,7 @@ fn conv2d_bwd_dev(
         false,
         1.0,
         0.0,
-        DType::F32,
+        gemm_dt,
     )?;
     if let Some(db_ptr) = d_db {
         sess.sum_nchw_channel_dev_f32(d_dy, db_ptr, bs, c.out_channels, spatial)?;
@@ -1589,26 +1716,30 @@ fn conv2d_bwd_dev(
             false,
             1.0,
             0.0,
-            DType::F32,
+            gemm_dt,
         )?;
-        sess.col2im_dev_f32(
-            d_col,
-            dx_ptr,
-            bs,
-            c.in_channels,
-            in_h,
-            in_w,
-            c.kernel_size.0,
-            c.kernel_size.1,
-            c.stride.0,
-            c.stride.1,
-            c.padding.0,
-            c.padding.1,
-            c.dilation.0,
-            c.dilation.1,
-            oh,
-            ow,
-        )?;
+        if pointwise {
+            sess.nhwc_to_nchw_bias_dev_f32(d_col, 0, dx_ptr, bs, c.in_channels, spatial, false)?;
+        } else {
+            sess.col2im_dev_f32(
+                d_col,
+                dx_ptr,
+                bs,
+                c.in_channels,
+                in_h,
+                in_w,
+                c.kernel_size.0,
+                c.kernel_size.1,
+                c.stride.0,
+                c.stride.1,
+                c.padding.0,
+                c.padding.1,
+                c.dilation.0,
+                c.dilation.1,
+                oh,
+                ow,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1635,7 +1766,7 @@ fn linear_fwd_dev(
         true,
         1.0,
         0.0,
-        DType::F32,
+        spatial_gemm_dtype(),
     )?;
     sess.add_bias_row_f32(d_out, d_b, batch, out_dim)
 }
@@ -1653,33 +1784,14 @@ fn linear_bwd_dev(
     in_dim: usize,
     out_dim: usize,
 ) -> OchreResult<()> {
+    let gemm_dt = spatial_gemm_dtype();
     if let Some(dx_ptr) = d_dx {
         sess.sgemm_dev(
-            batch,
-            in_dim,
-            out_dim,
-            d_dy,
-            d_w,
-            dx_ptr,
-            false,
-            false,
-            1.0,
-            0.0,
-            DType::F32,
+            batch, in_dim, out_dim, d_dy, d_w, dx_ptr, false, false, 1.0, 0.0, gemm_dt,
         )?;
     }
     sess.sgemm_dev(
-        out_dim,
-        in_dim,
-        batch,
-        d_dy,
-        d_x,
-        d_dw,
-        true,
-        false,
-        1.0,
-        0.0,
-        DType::F32,
+        out_dim, in_dim, batch, d_dy, d_x, d_dw, true, false, 1.0, 0.0, gemm_dt,
     )?;
     sess.sum_rows_f32(d_dy, d_db, batch, out_dim)
 }
@@ -1786,8 +1898,403 @@ fn resblock_infer_dev(
     sess.act_fwd_f32(d_out, d_out, n, SILU_ACT_KIND)
 }
 
-/// Executes `SpatialUNet::forward_infer` 100% resident in CUDA VRAM with content-addressed
-/// weight caching (0 weight transfers after first call; only inputs/outputs cross PCIe) (*≧ω≦*).
+fn run_infer_plan_ops(
+    sess: &mut CudaVramSession<'_>,
+    ptx: &SpatialPtxFuncs,
+    net: &SpatialUNet,
+    plan: &SpatialInferPlan,
+    batch: usize,
+) -> OchreResult<()> {
+    let p: Vec<CuDevicePtr> = plan.d_params.iter().map(CudaDeviceBuf::ptr).collect();
+    let g = net.grid_size;
+    let hw64 = g * g;
+    let g32 = g / 2;
+    let hw32 = g32 * g32;
+    let g16 = g / 4;
+    let hw16 = g16 * g16;
+    let gdim = net.c16 * 2 + net.base_ch;
+
+    // Scalar projection + SiLU
+    linear_fwd_dev(
+        sess,
+        plan.d_scalars.ptr(),
+        p[0],
+        p[1],
+        plan.d_s_emb.ptr(),
+        batch,
+        net.scalar_dim,
+        net.base_ch,
+    )?;
+    sess.act_fwd_f32(
+        plan.d_s_emb.ptr(),
+        plan.d_s_emb.ptr(),
+        batch * net.base_ch,
+        SILU_ACT_KIND,
+    )?;
+
+    // Stem + spatial bias + enc64
+    conv_gn_silu_infer_dev(
+        sess,
+        ptx,
+        &net.stem.conv,
+        net.stem.gn.num_groups,
+        plan.d_grid.ptr(),
+        p[2],
+        p[3],
+        p[4],
+        plan.d_a64.ptr(),
+        plan.d_b64.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g,
+        g,
+    )?;
+    add_spatial_bias_dev(
+        sess,
+        ptx,
+        plan.d_b64.ptr(),
+        plan.d_s_emb.ptr(),
+        batch,
+        net.base_ch,
+        hw64,
+    )?;
+    resblock_infer_dev(
+        sess,
+        ptx,
+        &net.enc64.conv1,
+        &net.enc64.conv2,
+        net.enc64.gn1.num_groups,
+        plan.d_b64.ptr(),
+        p[5],
+        p[6],
+        p[7],
+        p[8],
+        p[9],
+        p[10],
+        plan.d_a64.ptr(),
+        plan.d_t64.ptr(),
+        plan.d_x64.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g,
+        g,
+    )?;
+
+    // Down32 + enc32
+    conv_gn_silu_infer_dev(
+        sess,
+        ptx,
+        &net.down32.conv,
+        net.down32.gn.num_groups,
+        plan.d_x64.ptr(),
+        p[11],
+        p[12],
+        p[13],
+        plan.d_a32.ptr(),
+        plan.d_b32.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g,
+        g,
+    )?;
+    resblock_infer_dev(
+        sess,
+        ptx,
+        &net.enc32.conv1,
+        &net.enc32.conv2,
+        net.enc32.gn1.num_groups,
+        plan.d_b32.ptr(),
+        p[14],
+        p[15],
+        p[16],
+        p[17],
+        p[18],
+        p[19],
+        plan.d_a32.ptr(),
+        plan.d_t32.ptr(),
+        plan.d_x32.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g32,
+        g32,
+    )?;
+
+    // Down16 + bot16_a + bot16_b
+    conv_gn_silu_infer_dev(
+        sess,
+        ptx,
+        &net.down16.conv,
+        net.down16.gn.num_groups,
+        plan.d_x32.ptr(),
+        p[20],
+        p[21],
+        p[22],
+        plan.d_a16.ptr(),
+        plan.d_b16.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g32,
+        g32,
+    )?;
+    resblock_infer_dev(
+        sess,
+        ptx,
+        &net.bot16_a.conv1,
+        &net.bot16_a.conv2,
+        net.bot16_a.gn1.num_groups,
+        plan.d_b16.ptr(),
+        p[23],
+        p[24],
+        p[25],
+        p[26],
+        p[27],
+        p[28],
+        plan.d_a16.ptr(),
+        plan.d_t16.ptr(),
+        plan.d_c16.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g16,
+        g16,
+    )?;
+    resblock_infer_dev(
+        sess,
+        ptx,
+        &net.bot16_b.conv1,
+        &net.bot16_b.conv2,
+        net.bot16_b.gn1.num_groups,
+        plan.d_c16.ptr(),
+        p[29],
+        p[30],
+        p[31],
+        p[32],
+        p[33],
+        p[34],
+        plan.d_a16.ptr(),
+        plan.d_t16.ptr(),
+        plan.d_x16.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g16,
+        g16,
+    )?;
+
+    // Global heads (type_head + value_head)
+    gpool_concat_fwd_dev(
+        sess,
+        ptx,
+        plan.d_x16.ptr(),
+        plan.d_s_emb.ptr(),
+        plan.d_gfeat.ptr(),
+        0,
+        batch,
+        net.c16,
+        hw16,
+        net.base_ch,
+    )?;
+    linear_fwd_dev(
+        sess,
+        plan.d_gfeat.ptr(),
+        p[53],
+        p[54],
+        plan.d_h128.ptr(),
+        batch,
+        gdim,
+        128,
+    )?;
+    sess.act_fwd_f32(
+        plan.d_h128.ptr(),
+        plan.d_h128.ptr(),
+        batch * 128,
+        SILU_ACT_KIND,
+    )?;
+    linear_fwd_dev(
+        sess,
+        plan.d_h128.ptr(),
+        p[55],
+        p[56],
+        plan.d_type_logits.ptr(),
+        batch,
+        128,
+        net.num_actions,
+    )?;
+
+    linear_fwd_dev(
+        sess,
+        plan.d_gfeat.ptr(),
+        p[57],
+        p[58],
+        plan.d_h128.ptr(),
+        batch,
+        gdim,
+        128,
+    )?;
+    sess.act_fwd_f32(
+        plan.d_h128.ptr(),
+        plan.d_h128.ptr(),
+        batch * 128,
+        SILU_ACT_KIND,
+    )?;
+    linear_fwd_dev(
+        sess,
+        plan.d_h128.ptr(),
+        p[59],
+        p[60],
+        plan.d_values.ptr(),
+        batch,
+        128,
+        1,
+    )?;
+
+    // UNet decoder 16 -> 32
+    upsample2x_fwd_dev(
+        sess,
+        ptx,
+        plan.d_x16.ptr(),
+        plan.d_up32.ptr(),
+        batch,
+        net.c16,
+        g16,
+        g16,
+    )?;
+    concat_ch_dev(
+        sess,
+        ptx,
+        plan.d_up32.ptr(),
+        plan.d_x32.ptr(),
+        plan.d_cat32.ptr(),
+        batch,
+        net.c16,
+        net.c32,
+        hw32,
+    )?;
+    conv_gn_silu_infer_dev(
+        sess,
+        ptx,
+        &net.up32_proj.conv,
+        net.up32_proj.gn.num_groups,
+        plan.d_cat32.ptr(),
+        p[35],
+        p[36],
+        p[37],
+        plan.d_a32.ptr(),
+        plan.d_b32.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g32,
+        g32,
+    )?;
+    resblock_infer_dev(
+        sess,
+        ptx,
+        &net.dec32.conv1,
+        &net.dec32.conv2,
+        net.dec32.gn1.num_groups,
+        plan.d_b32.ptr(),
+        p[38],
+        p[39],
+        p[40],
+        p[41],
+        p[42],
+        p[43],
+        plan.d_a32.ptr(),
+        plan.d_t32.ptr(),
+        plan.d_u32.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g32,
+        g32,
+    )?;
+
+    // UNet decoder 32 -> 64
+    upsample2x_fwd_dev(
+        sess,
+        ptx,
+        plan.d_u32.ptr(),
+        plan.d_up64.ptr(),
+        batch,
+        net.c32,
+        g32,
+        g32,
+    )?;
+    concat_ch_dev(
+        sess,
+        ptx,
+        plan.d_up64.ptr(),
+        plan.d_x64.ptr(),
+        plan.d_cat64.ptr(),
+        batch,
+        net.c32,
+        net.base_ch,
+        hw64,
+    )?;
+    conv_gn_silu_infer_dev(
+        sess,
+        ptx,
+        &net.up64_proj.conv,
+        net.up64_proj.gn.num_groups,
+        plan.d_cat64.ptr(),
+        p[44],
+        p[45],
+        p[46],
+        plan.d_a64.ptr(),
+        plan.d_b64.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g,
+        g,
+    )?;
+    resblock_infer_dev(
+        sess,
+        ptx,
+        &net.dec64.conv1,
+        &net.dec64.conv2,
+        net.dec64.gn1.num_groups,
+        plan.d_b64.ptr(),
+        p[47],
+        p[48],
+        p[49],
+        p[50],
+        p[51],
+        p[52],
+        plan.d_a64.ptr(),
+        plan.d_t64.ptr(),
+        plan.d_u64.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g,
+        g,
+    )?;
+
+    // Spatial 1x1 head
+    conv2d_fwd_dev(
+        sess,
+        &net.spatial_head,
+        plan.d_u64.ptr(),
+        p[61],
+        Some(p[62]),
+        plan.d_spatial_logits.ptr(),
+        plan.d_col.ptr(),
+        plan.d_ymat.ptr(),
+        batch,
+        g,
+        g,
+    )
+}
+
+/// Executes `SpatialUNet::forward_infer` 100% resident in CUDA VRAM with FP16 Tensor Cores,
+/// O(1) `weight_version` cache invalidation (0 CPU hashing), and persistent CUDA Graph replay (*≧ω≦*).
 pub(crate) fn cuda_spatial_unet_infer(
     gpu_id: usize,
     net: &SpatialUNet,
@@ -1797,12 +2304,6 @@ pub(crate) fn cuda_spatial_unet_infer(
 ) -> Option<OchreResult<SpatialUNetOutput>> {
     with_vram_session(gpu_id, |sess| {
         let ptx = get_spatial_ptx(sess)?;
-        let params = net.named_params();
-        let mut p = Vec::with_capacity(63);
-        for &(_, slice) in &params {
-            p.push(sess.upload_cached_f32(slice)?);
-        }
-
         let g = net.grid_size;
         let hw64 = g * g;
         let g32 = g / 2;
@@ -1810,415 +2311,113 @@ pub(crate) fn cuda_spatial_unet_infer(
         let g16 = g / 4;
         let hw16 = g16 * g16;
         let gdim = net.c16 * 2 + net.base_ch;
-        let (max_col, max_ymat) = scratch_sizes(net, batch);
-
-        let d_grid = sess.upload_f32(grid)?;
-        let d_scalars = sess.upload_f32(scalars)?;
-        let d_col = sess.alloc_f32(max_col)?;
-        let d_ymat = sess.alloc_f32(max_ymat)?;
-
-        // Reusable activation buffers at 64x64, 32x32, 16x16
-        let d_s_emb = sess.alloc_f32(batch * net.base_ch)?;
-        let d_a64 = sess.alloc_f32(batch * net.base_ch * hw64)?;
-        let d_b64 = sess.alloc_f32(batch * net.base_ch * hw64)?;
-        let d_x64 = sess.alloc_f32(batch * net.base_ch * hw64)?;
-        let d_a32 = sess.alloc_f32(batch * net.c32 * hw32)?;
-        let d_b32 = sess.alloc_f32(batch * net.c32 * hw32)?;
-        let d_x32 = sess.alloc_f32(batch * net.c32 * hw32)?;
-        let d_a16 = sess.alloc_f32(batch * net.c16 * hw16)?;
-        let d_b16 = sess.alloc_f32(batch * net.c16 * hw16)?;
-        let d_c16 = sess.alloc_f32(batch * net.c16 * hw16)?;
-        let d_x16 = sess.alloc_f32(batch * net.c16 * hw16)?;
-
-        // Scalar projection + SiLU
-        linear_fwd_dev(
-            sess,
-            d_scalars.ptr(),
-            p[0],
-            p[1],
-            d_s_emb.ptr(),
-            batch,
+        let key: SpatialInferKey = (
+            sess.gpu_ctx_key(),
+            net.in_channels,
+            g,
             net.scalar_dim,
-            net.base_ch,
-        )?;
-        sess.act_fwd_f32(
-            d_s_emb.ptr(),
-            d_s_emb.ptr(),
-            batch * net.base_ch,
-            SILU_ACT_KIND,
-        )?;
-
-        // Stem + spatial bias + enc64
-        conv_gn_silu_infer_dev(
-            sess,
-            &ptx,
-            &net.stem.conv,
-            net.stem.gn.num_groups,
-            d_grid.ptr(),
-            p[2],
-            p[3],
-            p[4],
-            d_a64.ptr(),
-            d_b64.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g,
-            g,
-        )?;
-        add_spatial_bias_dev(
-            sess,
-            &ptx,
-            d_b64.ptr(),
-            d_s_emb.ptr(),
-            batch,
-            net.base_ch,
-            hw64,
-        )?;
-        let d_t64 = sess.alloc_f32(batch * net.base_ch * hw64)?;
-        resblock_infer_dev(
-            sess,
-            &ptx,
-            &net.enc64.conv1,
-            &net.enc64.conv2,
-            net.enc64.gn1.num_groups,
-            d_b64.ptr(),
-            p[5],
-            p[6],
-            p[7],
-            p[8],
-            p[9],
-            p[10],
-            d_a64.ptr(),
-            d_t64.ptr(),
-            d_x64.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g,
-            g,
-        )?;
-
-        // Down32 + enc32
-        conv_gn_silu_infer_dev(
-            sess,
-            &ptx,
-            &net.down32.conv,
-            net.down32.gn.num_groups,
-            d_x64.ptr(),
-            p[11],
-            p[12],
-            p[13],
-            d_a32.ptr(),
-            d_b32.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g,
-            g,
-        )?;
-        let d_t32 = sess.alloc_f32(batch * net.c32 * hw32)?;
-        resblock_infer_dev(
-            sess,
-            &ptx,
-            &net.enc32.conv1,
-            &net.enc32.conv2,
-            net.enc32.gn1.num_groups,
-            d_b32.ptr(),
-            p[14],
-            p[15],
-            p[16],
-            p[17],
-            p[18],
-            p[19],
-            d_a32.ptr(),
-            d_t32.ptr(),
-            d_x32.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g32,
-            g32,
-        )?;
-
-        // Down16 + bot16_a + bot16_b
-        conv_gn_silu_infer_dev(
-            sess,
-            &ptx,
-            &net.down16.conv,
-            net.down16.gn.num_groups,
-            d_x32.ptr(),
-            p[20],
-            p[21],
-            p[22],
-            d_a16.ptr(),
-            d_b16.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g32,
-            g32,
-        )?;
-        let d_t16 = sess.alloc_f32(batch * net.c16 * hw16)?;
-        resblock_infer_dev(
-            sess,
-            &ptx,
-            &net.bot16_a.conv1,
-            &net.bot16_a.conv2,
-            net.bot16_a.gn1.num_groups,
-            d_b16.ptr(),
-            p[23],
-            p[24],
-            p[25],
-            p[26],
-            p[27],
-            p[28],
-            d_a16.ptr(),
-            d_t16.ptr(),
-            d_c16.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g16,
-            g16,
-        )?;
-        resblock_infer_dev(
-            sess,
-            &ptx,
-            &net.bot16_b.conv1,
-            &net.bot16_b.conv2,
-            net.bot16_b.gn1.num_groups,
-            d_c16.ptr(),
-            p[29],
-            p[30],
-            p[31],
-            p[32],
-            p[33],
-            p[34],
-            d_a16.ptr(),
-            d_t16.ptr(),
-            d_x16.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g16,
-            g16,
-        )?;
-
-        // Global heads (type_head + value_head)
-        let d_gfeat = sess.alloc_f32(batch * gdim)?;
-        gpool_concat_fwd_dev(
-            sess,
-            &ptx,
-            d_x16.ptr(),
-            d_s_emb.ptr(),
-            d_gfeat.ptr(),
-            0,
-            batch,
-            net.c16,
-            hw16,
-            net.base_ch,
-        )?;
-        let d_h128 = sess.alloc_f32(batch * 128)?;
-        let d_type_logits = sess.alloc_f32(batch * net.num_actions)?;
-        linear_fwd_dev(
-            sess,
-            d_gfeat.ptr(),
-            p[53],
-            p[54],
-            d_h128.ptr(),
-            batch,
-            gdim,
-            128,
-        )?;
-        sess.act_fwd_f32(d_h128.ptr(), d_h128.ptr(), batch * 128, SILU_ACT_KIND)?;
-        linear_fwd_dev(
-            sess,
-            d_h128.ptr(),
-            p[55],
-            p[56],
-            d_type_logits.ptr(),
-            batch,
-            128,
             net.num_actions,
-        )?;
-
-        let d_values = sess.alloc_f32(batch)?;
-        linear_fwd_dev(
-            sess,
-            d_gfeat.ptr(),
-            p[57],
-            p[58],
-            d_h128.ptr(),
-            batch,
-            gdim,
-            128,
-        )?;
-        sess.act_fwd_f32(d_h128.ptr(), d_h128.ptr(), batch * 128, SILU_ACT_KIND)?;
-        linear_fwd_dev(
-            sess,
-            d_h128.ptr(),
-            p[59],
-            p[60],
-            d_values.ptr(),
-            batch,
-            128,
-            1,
-        )?;
-
-        // UNet decoder 16 -> 32
-        let d_up32 = sess.alloc_f32(batch * net.c16 * hw32)?;
-        upsample2x_fwd_dev(
-            sess,
-            &ptx,
-            d_x16.ptr(),
-            d_up32.ptr(),
-            batch,
-            net.c16,
-            g16,
-            g16,
-        )?;
-        let d_cat32 = sess.alloc_f32(batch * (net.c16 + net.c32) * hw32)?;
-        concat_ch_dev(
-            sess,
-            &ptx,
-            d_up32.ptr(),
-            d_x32.ptr(),
-            d_cat32.ptr(),
-            batch,
-            net.c16,
-            net.c32,
-            hw32,
-        )?;
-        conv_gn_silu_infer_dev(
-            sess,
-            &ptx,
-            &net.up32_proj.conv,
-            net.up32_proj.gn.num_groups,
-            d_cat32.ptr(),
-            p[35],
-            p[36],
-            p[37],
-            d_a32.ptr(),
-            d_b32.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g32,
-            g32,
-        )?;
-        let d_u32 = sess.alloc_f32(batch * net.c32 * hw32)?;
-        resblock_infer_dev(
-            sess,
-            &ptx,
-            &net.dec32.conv1,
-            &net.dec32.conv2,
-            net.dec32.gn1.num_groups,
-            d_b32.ptr(),
-            p[38],
-            p[39],
-            p[40],
-            p[41],
-            p[42],
-            p[43],
-            d_a32.ptr(),
-            d_t32.ptr(),
-            d_u32.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g32,
-            g32,
-        )?;
-
-        // UNet decoder 32 -> 64
-        let d_up64 = sess.alloc_f32(batch * net.c32 * hw64)?;
-        upsample2x_fwd_dev(
-            sess,
-            &ptx,
-            d_u32.ptr(),
-            d_up64.ptr(),
-            batch,
-            net.c32,
-            g32,
-            g32,
-        )?;
-        let d_cat64 = sess.alloc_f32(batch * (net.c32 + net.base_ch) * hw64)?;
-        concat_ch_dev(
-            sess,
-            &ptx,
-            d_up64.ptr(),
-            d_x64.ptr(),
-            d_cat64.ptr(),
-            batch,
-            net.c32,
+            net.num_spatial_slots,
             net.base_ch,
-            hw64,
-        )?;
-        conv_gn_silu_infer_dev(
-            sess,
-            &ptx,
-            &net.up64_proj.conv,
-            net.up64_proj.gn.num_groups,
-            d_cat64.ptr(),
-            p[44],
-            p[45],
-            p[46],
-            d_a64.ptr(),
-            d_b64.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
             batch,
-            g,
-            g,
-        )?;
-        let d_u64 = sess.alloc_f32(batch * net.base_ch * hw64)?;
-        resblock_infer_dev(
-            sess,
-            &ptx,
-            &net.dec64.conv1,
-            &net.dec64.conv2,
-            net.dec64.gn1.num_groups,
-            d_b64.ptr(),
-            p[47],
-            p[48],
-            p[49],
-            p[50],
-            p[51],
-            p[52],
-            d_a64.ptr(),
-            d_t64.ptr(),
-            d_u64.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g,
-            g,
-        )?;
+        );
 
-        // Spatial 1x1 head
-        let d_spatial_logits = sess.alloc_f32(batch * net.num_spatial_slots * hw64)?;
-        conv2d_fwd_dev(
-            sess,
-            &net.spatial_head,
-            d_u64.ptr(),
-            p[61],
-            Some(p[62]),
-            d_spatial_logits.ptr(),
-            d_col.ptr(),
-            d_ymat.ptr(),
-            batch,
-            g,
-            g,
-        )?;
+        let plans_mutex = SPATIAL_INFER_PLANS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut plans = plans_mutex.lock().map_err(|_| {
+            OchreError::DeviceError("Spatial infer cache mutex poisoned ( >_< )".into())
+        })?;
+
+        if !plans.contains_key(&key) {
+            if plans.len() >= MAX_CACHED_INFER_PLANS {
+                plans.clear();
+            }
+            let (max_col, max_ymat) = scratch_sizes(net, batch);
+            let params = net.named_params();
+            let mut d_params = Vec::with_capacity(params.len());
+            for &(_, slice) in &params {
+                d_params.push(sess.upload_f32(slice)?);
+            }
+            plans.insert(
+                key,
+                SpatialInferPlan {
+                    weight_version: net.weight_version,
+                    captured_workspace_ptr: 0,
+                    graph: None,
+                    d_params,
+                    d_grid: sess.alloc_f32(batch * net.in_channels * hw64)?,
+                    d_scalars: sess.alloc_f32(batch * net.scalar_dim)?,
+                    d_col: sess.alloc_f32(max_col)?,
+                    d_ymat: sess.alloc_f32(max_ymat)?,
+                    d_s_emb: sess.alloc_f32(batch * net.base_ch)?,
+                    d_a64: sess.alloc_f32(batch * net.base_ch * hw64)?,
+                    d_b64: sess.alloc_f32(batch * net.base_ch * hw64)?,
+                    d_t64: sess.alloc_f32(batch * net.base_ch * hw64)?,
+                    d_x64: sess.alloc_f32(batch * net.base_ch * hw64)?,
+                    d_u64: sess.alloc_f32(batch * net.base_ch * hw64)?,
+                    d_a32: sess.alloc_f32(batch * net.c32 * hw32)?,
+                    d_b32: sess.alloc_f32(batch * net.c32 * hw32)?,
+                    d_t32: sess.alloc_f32(batch * net.c32 * hw32)?,
+                    d_x32: sess.alloc_f32(batch * net.c32 * hw32)?,
+                    d_u32: sess.alloc_f32(batch * net.c32 * hw32)?,
+                    d_a16: sess.alloc_f32(batch * net.c16 * hw16)?,
+                    d_b16: sess.alloc_f32(batch * net.c16 * hw16)?,
+                    d_t16: sess.alloc_f32(batch * net.c16 * hw16)?,
+                    d_c16: sess.alloc_f32(batch * net.c16 * hw16)?,
+                    d_x16: sess.alloc_f32(batch * net.c16 * hw16)?,
+                    d_gfeat: sess.alloc_f32(batch * gdim)?,
+                    d_h128: sess.alloc_f32(batch * 128)?,
+                    d_up32: sess.alloc_f32(batch * net.c16 * hw32)?,
+                    d_cat32: sess.alloc_f32(batch * (net.c16 + net.c32) * hw32)?,
+                    d_up64: sess.alloc_f32(batch * net.c32 * hw64)?,
+                    d_cat64: sess.alloc_f32(batch * (net.c32 + net.base_ch) * hw64)?,
+                    d_type_logits: sess.alloc_f32(batch * net.num_actions)?,
+                    d_spatial_logits: sess.alloc_f32(batch * net.num_spatial_slots * hw64)?,
+                    d_values: sess.alloc_f32(batch)?,
+                },
+            );
+        }
+
+        let plan = plans.get_mut(&key).ok_or_else(|| {
+            OchreError::DeviceError("Spatial infer plan missing after insert ( >_< )".into())
+        })?;
+
+        // Sync weights in-place ONLY when `weight_version` changed (graph pointers stay valid!).
+        if plan.weight_version != net.weight_version {
+            for (dst, &(_, slice)) in plan.d_params.iter().zip(net.named_params().iter()) {
+                sess.htod_f32(dst, slice)?;
+            }
+            plan.weight_version = net.weight_version;
+        }
+
+        sess.htod_f32(&plan.d_grid, grid)?;
+        sess.htod_f32(&plan.d_scalars, scalars)?;
+
+        // Replay captured CUDA Graph when workspace pointer is unchanged; otherwise warm up + capture.
+        let cur_ws = sess.workspace_ptr();
+        if let Some(ref sg) = plan.graph
+            && plan.captured_workspace_ptr == cur_ws
+        {
+            sess.launch_graph(&sg.0)?;
+        } else {
+            plan.graph = None;
+            run_infer_plan_ops(sess, &ptx, net, plan, batch)?;
+            let ws_after = sess.workspace_ptr();
+            if let Some(captured) =
+                sess.capture_graph(|s| run_infer_plan_ops(s, &ptx, net, plan, batch))
+                && sess.workspace_ptr() == ws_after
+            {
+                plan.captured_workspace_ptr = ws_after;
+                plan.graph = Some(SendGraph(captured));
+            }
+        }
 
         // Download ONLY outputs
         let mut type_logits = vec![0.0f32; batch * net.num_actions];
         let mut spatial_logits = vec![0.0f32; batch * net.num_spatial_slots * hw64];
         let mut values = vec![0.0f32; batch];
-        sess.dtoh_f32(&mut type_logits, &d_type_logits)?;
-        sess.dtoh_f32(&mut spatial_logits, &d_spatial_logits)?;
-        sess.dtoh_f32(&mut values, &d_values)?;
+        sess.dtoh_f32(&mut type_logits, &plan.d_type_logits)?;
+        sess.dtoh_f32(&mut spatial_logits, &plan.d_spatial_logits)?;
+        sess.dtoh_f32(&mut values, &plan.d_values)?;
 
         Ok(SpatialUNetOutput {
             type_logits,
@@ -2740,14 +2939,13 @@ where
         let mut h_dspatial = vec![0.0f32; max_bs * net.num_spatial_slots * hw64];
         let mut h_dvalues = vec![0.0f32; max_bs];
 
-        let mut run_mb = |mb_grids: &[f32],
-                          mb_scalars: &[f32],
-                          bsz: usize,
-                          eval_loss: &mut EvalLossFn<'_>|
-         -> OchreResult<()> {
-            sess.htod_f32(&d_grid, mb_grids)?;
-            sess.htod_f32(&d_scalars, mb_scalars)?;
+        let use_f16_loss_scale = spatial_gemm_dtype() == DType::F16;
+        let inv_loss_scale = 1.0f32 / BWD_LOSS_SCALE_F16;
+        let mut fwd_graph: Option<CudaCapturedGraph> = None;
+        let mut bwd_graph: Option<CudaCapturedGraph> = None;
+        let mut graph_ws_ptr: CuDevicePtr = 0;
 
+        let run_fwd_dev = |sess: &mut CudaVramSession<'_>, bsz: usize| -> OchreResult<()> {
             // ---- FORWARD (100% in VRAM) ----
             linear_fwd_dev(
                 sess,
@@ -3081,34 +3279,10 @@ where
                 bsz,
                 g,
                 g,
-            )?;
+            )
+        };
 
-            // ---- PPO MASKED LOSS & GRADS ON HOST (tiny logits only) ----
-            let t_len = bsz * net.num_actions;
-            let s_len = bsz * net.num_spatial_slots * hw64;
-            sess.dtoh_f32(&mut h_type_logits[..t_len], &d_type_logits)?;
-            sess.dtoh_f32(&mut h_spatial_logits[..s_len], &d_spatial_logits)?;
-            sess.dtoh_f32(&mut h_values[..bsz], &d_values)?;
-
-            let out = SpatialUNetOutput {
-                type_logits: h_type_logits[..t_len].to_vec(),
-                spatial_logits: h_spatial_logits[..s_len].to_vec(),
-                values: h_values[..bsz].to_vec(),
-            };
-            h_dtype[..t_len].fill(0.0);
-            h_dspatial[..s_len].fill(0.0);
-            h_dvalues[..bsz].fill(0.0);
-            eval_loss(
-                &out,
-                &mut h_dtype[..t_len],
-                &mut h_dspatial[..s_len],
-                &mut h_dvalues[..bsz],
-            );
-
-            sess.htod_f32(&d_dtype_logits, &h_dtype[..t_len])?;
-            sess.htod_f32(&d_dspatial_logits, &h_dspatial[..s_len])?;
-            sess.htod_f32(&d_dvalues, &h_dvalues[..bsz])?;
-
+        let run_bwd_clip_dev = |sess: &mut CudaVramSession<'_>, bsz: usize| -> OchreResult<()> {
             // ---- BACKWARD (100% in VRAM) ----
             conv2d_bwd_dev(
                 sess,
@@ -3571,7 +3745,12 @@ where
                 net.base_ch,
             )?;
 
-            // ---- GPU GLOBAL GRAD-NORM CLIP + GPU ADAMW STEP ----
+            // ---- UNSCALE (for FP16 Tensor Core bwd) + GPU GLOBAL GRAD-NORM CLIP ----
+            if use_f16_loss_scale {
+                for (i, hp) in host_params.iter().enumerate() {
+                    scale_inplace_dev(sess, &ptx, gr[i], inv_loss_scale, hp.len())?;
+                }
+            }
             if max_grad_norm > 0.0 {
                 sess.fill_f32(d_norm_sq.ptr(), 0.0, 1)?;
                 for (i, hp) in host_params.iter().enumerate() {
@@ -3581,6 +3760,84 @@ where
                     sess.clip_scale_dev_f32(gr[i], d_norm_sq.ptr(), max_grad_norm, hp.len())?;
                 }
             }
+            Ok(())
+        };
+
+        let mut run_mb = |mb_grids: &[f32],
+                          mb_scalars: &[f32],
+                          bsz: usize,
+                          eval_loss: &mut EvalLossFn<'_>|
+         -> OchreResult<()> {
+            sess.htod_f32(&d_grid, mb_grids)?;
+            sess.htod_f32(&d_scalars, mb_scalars)?;
+
+            let can_replay = bsz == max_bs && graph_ws_ptr == sess.workspace_ptr();
+            if can_replay
+                && let Some(ref fg) = fwd_graph
+                && bwd_graph.is_some()
+            {
+                sess.launch_graph(fg)?;
+            } else {
+                run_fwd_dev(sess, bsz)?;
+            }
+
+            // ---- PPO MASKED LOSS & GRADS ON HOST (tiny logits only) ----
+            let t_len = bsz * net.num_actions;
+            let s_len = bsz * net.num_spatial_slots * hw64;
+            sess.dtoh_f32(&mut h_type_logits[..t_len], &d_type_logits)?;
+            sess.dtoh_f32(&mut h_spatial_logits[..s_len], &d_spatial_logits)?;
+            sess.dtoh_f32(&mut h_values[..bsz], &d_values)?;
+
+            let out = SpatialUNetOutput {
+                type_logits: h_type_logits[..t_len].to_vec(),
+                spatial_logits: h_spatial_logits[..s_len].to_vec(),
+                values: h_values[..bsz].to_vec(),
+            };
+            h_dtype[..t_len].fill(0.0);
+            h_dspatial[..s_len].fill(0.0);
+            h_dvalues[..bsz].fill(0.0);
+            eval_loss(
+                &out,
+                &mut h_dtype[..t_len],
+                &mut h_dspatial[..s_len],
+                &mut h_dvalues[..bsz],
+            );
+            if use_f16_loss_scale {
+                for v in &mut h_dtype[..t_len] {
+                    *v *= BWD_LOSS_SCALE_F16;
+                }
+                for v in &mut h_dspatial[..s_len] {
+                    *v *= BWD_LOSS_SCALE_F16;
+                }
+                for v in &mut h_dvalues[..bsz] {
+                    *v *= BWD_LOSS_SCALE_F16;
+                }
+            }
+
+            sess.htod_f32(&d_dtype_logits, &h_dtype[..t_len])?;
+            sess.htod_f32(&d_dspatial_logits, &h_dspatial[..s_len])?;
+            sess.htod_f32(&d_dvalues, &h_dvalues[..bsz])?;
+
+            if can_replay
+                && fwd_graph.is_some()
+                && let Some(ref bg) = bwd_graph
+            {
+                sess.launch_graph(bg)?;
+            } else {
+                run_bwd_clip_dev(sess, bsz)?;
+                // Capture reusable forward + backward CUDA Graphs after 1 eager warmup settles workspace!
+                if bsz == max_bs && fwd_graph.is_none() {
+                    let ws_settled = sess.workspace_ptr();
+                    let fg = sess.capture_graph(|s| run_fwd_dev(s, max_bs));
+                    let bg = sess.capture_graph(|s| run_bwd_clip_dev(s, max_bs));
+                    if fg.is_some() && bg.is_some() && sess.workspace_ptr() == ws_settled {
+                        fwd_graph = fg;
+                        bwd_graph = bg;
+                        graph_ws_ptr = ws_settled;
+                    }
+                }
+            }
+
             *opt_step = opt_step.saturating_add(1);
             for (i, hp) in host_params.iter().enumerate() {
                 sess.adamw_step_dev_f32(
@@ -3602,7 +3859,7 @@ where
 
         step_fn(&mut run_mb)?;
 
-        // 3. Sync updated weights & AdamW moments back to host ONCE, and prime inference cache!
+        // 3. Sync updated weights & AdamW moments back to host ONCE!
         if opt_m.len() < n_params {
             opt_m.resize_with(n_params, Vec::new);
             opt_v.resize_with(n_params, Vec::new);
@@ -3618,9 +3875,6 @@ where
                 sess.dtoh_f32(&mut opt_m[i], &d_m[i])?;
                 sess.dtoh_f32(&mut opt_v[i], &d_v[i])?;
             }
-        }
-        for (dp, (_, slice)) in d_params.into_iter().zip(net.named_params()) {
-            sess.cache_existing_buf_f32(slice, dp);
         }
         Ok(())
     })
@@ -3645,6 +3899,7 @@ mod tests {
             "ochre_gpool_concat_fwd_f32",
             "ochre_gpool_bwd_dx_f32",
             "ochre_gpool_bwd_ds_f32",
+            "ochre_scale_inplace_f32",
         ] {
             let entry = format!(".visible .entry {name}(");
             assert!(
