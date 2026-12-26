@@ -293,6 +293,10 @@ struct NnPtxFuncs {
     adamw_step: CuFunction,
     im2col: CuFunction,
     col2im: CuFunction,
+    im2col_3d: CuFunction,
+    col2im_3d: CuFunction,
+    nhwc_to_nchw_bias_3d: CuFunction,
+    nchw_to_nhwc_3d: CuFunction,
     max_pool2d: CuFunction,
     avg_pool2d: CuFunction,
     // VRAM-resident training & inference kernels
@@ -1511,6 +1515,238 @@ C2I_DONE:
     ret;
 }
 
+// Fast 3D-grid u32 im2col (0 div.u64, 100% coalesced col writes; grid = (ceil(col_w/256), oh*ow, batch))
+.visible .entry ochre_im2col_3d_f32(
+    .param .u64 p_in,
+    .param .u64 p_col,
+    .param .u32 p_c,
+    .param .u32 p_h,
+    .param .u32 p_w,
+    .param .u32 p_kh,
+    .param .u32 p_kw,
+    .param .u32 p_sh,
+    .param .u32 p_sw,
+    .param .u32 p_ph,
+    .param .u32 p_pw,
+    .param .u32 p_dh,
+    .param .u32 p_dw,
+    .param .u32 p_oh,
+    .param .u32 p_ow
+)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<5>;
+    .reg .f32 %f1;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;  // col
+    ld.param.u32 %r6, [p_c];
+    ld.param.u32 %r9, [p_kh];
+    ld.param.u32 %r10, [p_kw];
+    mul.lo.u32 %r13, %r6, %r9;
+    mul.lo.u32 %r13, %r13, %r10;    // col_width = c * kh * kw
+    setp.ge.u32 %p1, %r3, %r13;
+    @%p1 bra IC3_DONE;
+
+    mov.u32 %r4, %ctaid.y;          // spatial_idx in 0..oh*ow
+    mov.u32 %r5, %ctaid.z;          // b
+    ld.param.u32 %r7, [p_h];
+    ld.param.u32 %r8, [p_w];
+    ld.param.u32 %r11, [p_oh];
+    ld.param.u32 %r12, [p_ow];
+
+    div.u32 %r14, %r4, %r12;        // oy
+    mul.lo.u32 %r22, %r14, %r12;
+    sub.u32 %r15, %r4, %r22;        // ox
+
+    div.u32 %r16, %r3, %r10;        // tmp = col / kw
+    mul.lo.u32 %r22, %r16, %r10;
+    sub.u32 %r17, %r3, %r22;        // kx
+    div.u32 %r18, %r16, %r9;        // ch = tmp / kh
+    mul.lo.u32 %r22, %r18, %r9;
+    sub.u32 %r19, %r16, %r22;       // ky
+
+    ld.param.u32 %r22, [p_sh];
+    mul.lo.u32 %r20, %r14, %r22;
+    ld.param.u32 %r22, [p_dh];
+    mad.lo.u32 %r20, %r19, %r22, %r20;
+    ld.param.u32 %r22, [p_ph];
+    sub.u32 %r20, %r20, %r22;       // iy (unsigned >= h catches < 0 too)
+
+    ld.param.u32 %r22, [p_sw];
+    mul.lo.u32 %r21, %r15, %r22;
+    ld.param.u32 %r22, [p_dw];
+    mad.lo.u32 %r21, %r17, %r22, %r21;
+    ld.param.u32 %r22, [p_pw];
+    sub.u32 %r21, %r21, %r22;       // ix (unsigned >= w catches < 0 too)
+
+    mov.f32 %f1, 0f00000000;
+    setp.ge.u32 %p2, %r20, %r7;
+    setp.ge.u32 %p3, %r21, %r8;
+    or.pred %p2, %p2, %p3;
+    @%p2 bra IC3_STORE;
+
+    mad.lo.u32 %r22, %r5, %r6, %r18;  // b*c + ch
+    mad.lo.u32 %r22, %r22, %r7, %r20; // (b*c + ch)*h + iy
+    mul.wide.u32 %rd1, %r22, %r8;
+    cvt.u64.u32 %rd2, %r21;
+    add.u64 %rd1, %rd1, %rd2;
+    shl.b64 %rd1, %rd1, 2;
+    ld.param.u64 %rd3, [p_in];
+    add.u64 %rd3, %rd3, %rd1;
+    ld.global.nc.f32 %f1, [%rd3];
+
+IC3_STORE:
+    mul.lo.u32 %r23, %r11, %r12;      // oh * ow
+    mad.lo.u32 %r23, %r5, %r23, %r4;  // row = b*oh*ow + spatial_idx
+    mul.wide.u32 %rd1, %r23, %r13;
+    cvt.u64.u32 %rd2, %r3;
+    add.u64 %rd1, %rd1, %rd2;
+    shl.b64 %rd1, %rd1, 2;
+    ld.param.u64 %rd4, [p_col];
+    add.u64 %rd4, %rd4, %rd1;
+    st.global.f32 [%rd4], %f1;
+IC3_DONE:
+    ret;
+}
+
+// Fast 3D-grid u32 col2im (0 div.u64, 0 inner div for stride=1, coalesced img writes)
+.visible .entry ochre_col2im_3d_f32(
+    .param .u64 p_col,
+    .param .u64 p_img,
+    .param .u32 p_c,
+    .param .u32 p_h,
+    .param .u32 p_w,
+    .param .u32 p_kh,
+    .param .u32 p_kw,
+    .param .u32 p_sh,
+    .param .u32 p_sw,
+    .param .u32 p_ph,
+    .param .u32 p_pw,
+    .param .u32 p_dh,
+    .param .u32 p_dw,
+    .param .u32 p_oh,
+    .param .u32 p_ow
+)
+{
+    .reg .pred %p<9>;
+    .reg .b32 %r<34>;
+    .reg .b64 %rd<5>;
+    .reg .f32 %f<3>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;  // p in 0..h*w
+    ld.param.u32 %r7, [p_h];
+    ld.param.u32 %r8, [p_w];
+    mul.lo.u32 %r9, %r7, %r8;       // hw
+    setp.ge.u32 %p1, %r3, %r9;
+    @%p1 bra C23_DONE;
+
+    mov.u32 %r4, %ctaid.y;          // ch
+    mov.u32 %r5, %ctaid.z;          // b
+    ld.param.u32 %r6, [p_c];
+    div.u32 %r10, %r3, %r8;         // iy
+    mul.lo.u32 %r31, %r10, %r8;
+    sub.u32 %r11, %r3, %r31;        // ix
+
+    ld.param.u32 %r12, [p_kh];
+    ld.param.u32 %r13, [p_kw];
+    ld.param.u32 %r14, [p_sh];
+    ld.param.u32 %r15, [p_sw];
+    ld.param.u32 %r16, [p_ph];
+    ld.param.u32 %r17, [p_pw];
+    ld.param.u32 %r18, [p_dh];
+    ld.param.u32 %r19, [p_dw];
+    ld.param.u32 %r20, [p_oh];
+    ld.param.u32 %r21, [p_ow];
+    ld.param.u64 %rd1, [p_col];
+
+    mul.lo.u32 %r22, %r6, %r12;
+    mul.lo.u32 %r22, %r22, %r13;    // col_width
+    mul.lo.u32 %r23, %r5, %r20;     // b * oh
+    mul.lo.u32 %r24, %r4, %r12;     // ch * kh
+
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r25, 0;                // ky
+C23_KY:
+    setp.ge.u32 %p2, %r25, %r12;
+    @%p2 bra C23_END;
+    mul.lo.u32 %r31, %r25, %r18;
+    add.u32 %r27, %r10, %r16;
+    sub.s32 %r27, %r27, %r31;       // num_y
+    setp.lt.s32 %p3, %r27, 0;
+    @%p3 bra C23_NEXT_KY;
+    setp.eq.u32 %p4, %r14, 1;
+    @%p4 bra C23_OY_OK;
+    div.u32 %r31, %r27, %r14;
+    mul.lo.u32 %r32, %r31, %r14;
+    setp.ne.u32 %p4, %r32, %r27;
+    @%p4 bra C23_NEXT_KY;
+    mov.u32 %r27, %r31;
+C23_OY_OK:
+    setp.ge.u32 %p5, %r27, %r20;
+    @%p5 bra C23_NEXT_KY;
+
+    add.u32 %r29, %r23, %r27;
+    mul.lo.u32 %r29, %r29, %r21;    // row_base = (b*oh + oy)*ow
+    add.u32 %r30, %r24, %r25;
+    mul.lo.u32 %r30, %r30, %r13;    // col_base = (ch*kh + ky)*kw
+
+    mov.u32 %r26, 0;                // kx
+C23_KX:
+    setp.ge.u32 %p6, %r26, %r13;
+    @%p6 bra C23_NEXT_KY;
+    mul.lo.u32 %r31, %r26, %r19;
+    add.u32 %r28, %r11, %r17;
+    sub.s32 %r28, %r28, %r31;       // num_x
+    setp.lt.s32 %p7, %r28, 0;
+    @%p7 bra C23_NEXT_KX;
+    setp.eq.u32 %p8, %r15, 1;
+    @%p8 bra C23_OX_OK;
+    div.u32 %r31, %r28, %r15;
+    mul.lo.u32 %r32, %r31, %r15;
+    setp.ne.u32 %p8, %r32, %r28;
+    @%p8 bra C23_NEXT_KX;
+    mov.u32 %r28, %r31;
+C23_OX_OK:
+    setp.ge.u32 %p7, %r28, %r21;
+    @%p7 bra C23_NEXT_KX;
+
+    add.u32 %r31, %r29, %r28;       // row
+    add.u32 %r32, %r30, %r26;       // col
+    mul.wide.u32 %rd2, %r31, %r22;
+    cvt.u64.u32 %rd3, %r32;
+    add.u64 %rd2, %rd2, %rd3;
+    shl.b64 %rd2, %rd2, 2;
+    add.u64 %rd2, %rd1, %rd2;
+    ld.global.nc.f32 %f2, [%rd2];
+    add.f32 %f1, %f1, %f2;
+
+C23_NEXT_KX:
+    add.u32 %r26, %r26, 1;
+    bra C23_KX;
+C23_NEXT_KY:
+    add.u32 %r25, %r25, 1;
+    bra C23_KY;
+
+C23_END:
+    mad.lo.u32 %r33, %r5, %r6, %r4; // bc = b*c + ch
+    mul.wide.u32 %rd2, %r33, %r9;
+    cvt.u64.u32 %rd3, %r3;
+    add.u64 %rd2, %rd2, %rd3;
+    shl.b64 %rd2, %rd2, 2;
+    ld.param.u64 %rd4, [p_img];
+    add.u64 %rd4, %rd4, %rd2;
+    st.global.f32 [%rd4], %f1;
+C23_DONE:
+    ret;
+}
+
 .visible .entry ochre_max_pool2d_f32(
     .param .u64 p_in,
     .param .u64 p_out,
@@ -2713,6 +2949,110 @@ N2C_DONE:
     add.u64 %rd12, %rd12, %rd11;
     st.global.f32 [%rd12], %f1;
 C2N_DONE:
+    ret;
+}
+
+// Fast 3D-grid ZERO-division NHWC -> NCHW + optional bias: grid = (ceil(spatial/256), c, batch)
+.visible .entry ochre_nhwc_to_nchw_bias_3d_f32(
+    .param .u64 p_ymat,
+    .param .u64 p_bias,
+    .param .u64 p_out,
+    .param .u32 p_c,
+    .param .u32 p_spatial,
+    .param .u32 p_has_bias
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<9>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<3>;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;  // s
+    ld.param.u32 %r6, [p_spatial];
+    setp.ge.u32 %p1, %r3, %r6;
+    @%p1 bra N2C3_DONE;
+
+    mov.u32 %r4, %ctaid.y;          // oc
+    mov.u32 %r5, %ctaid.z;          // b
+    ld.param.u32 %r7, [p_c];
+
+    mad.lo.u32 %r8, %r5, %r6, %r3;  // b * spatial + s
+    mul.wide.u32 %rd1, %r8, %r7;
+    cvt.u64.u32 %rd2, %r4;
+    add.u64 %rd1, %rd1, %rd2;
+    shl.b64 %rd1, %rd1, 2;
+    ld.param.u64 %rd3, [p_ymat];
+    add.u64 %rd3, %rd3, %rd1;
+    ld.global.nc.f32 %f1, [%rd3];
+
+    ld.param.u32 %r8, [p_has_bias];
+    setp.eq.u32 %p2, %r8, 0;
+    @%p2 bra N2C3_STORE;
+    ld.param.u64 %rd4, [p_bias];
+    shl.b64 %rd2, %rd2, 2;
+    add.u64 %rd4, %rd4, %rd2;
+    ld.global.nc.f32 %f2, [%rd4];
+    add.f32 %f1, %f1, %f2;
+
+N2C3_STORE:
+    mad.lo.u32 %r8, %r5, %r7, %r4;  // b * c + oc
+    mul.wide.u32 %rd1, %r8, %r6;
+    cvt.u64.u32 %rd5, %r3;
+    add.u64 %rd1, %rd1, %rd5;
+    shl.b64 %rd1, %rd1, 2;
+    ld.param.u64 %rd4, [p_out];
+    add.u64 %rd4, %rd4, %rd1;
+    st.global.f32 [%rd4], %f1;
+N2C3_DONE:
+    ret;
+}
+
+// Fast 3D-grid ZERO-division NCHW -> NHWC: grid = (ceil(spatial/256), c, batch)
+.visible .entry ochre_nchw_to_nhwc_3d_f32(
+    .param .u64 p_nchw,
+    .param .u64 p_nhwc,
+    .param .u32 p_c,
+    .param .u32 p_spatial
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<9>;
+    .reg .b64 %rd<5>;
+    .reg .f32 %f1;
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;  // s
+    ld.param.u32 %r6, [p_spatial];
+    setp.ge.u32 %p1, %r3, %r6;
+    @%p1 bra C2N3_DONE;
+
+    mov.u32 %r4, %ctaid.y;          // oc
+    mov.u32 %r5, %ctaid.z;          // b
+    ld.param.u32 %r7, [p_c];
+
+    mad.lo.u32 %r8, %r5, %r7, %r4;  // b * c + oc
+    mul.wide.u32 %rd1, %r8, %r6;
+    cvt.u64.u32 %rd2, %r3;
+    add.u64 %rd1, %rd1, %rd2;
+    shl.b64 %rd1, %rd1, 2;
+    ld.param.u64 %rd3, [p_nchw];
+    add.u64 %rd3, %rd3, %rd1;
+    ld.global.nc.f32 %f1, [%rd3];
+
+    mad.lo.u32 %r8, %r5, %r6, %r3;  // b * spatial + s
+    mul.wide.u32 %rd1, %r8, %r7;
+    cvt.u64.u32 %rd4, %r4;
+    add.u64 %rd1, %rd1, %rd4;
+    shl.b64 %rd1, %rd1, 2;
+    ld.param.u64 %rd3, [p_nhwc];
+    add.u64 %rd3, %rd3, %rd1;
+    st.global.f32 [%rd3], %f1;
+C2N3_DONE:
     ret;
 }
 
@@ -10311,6 +10651,10 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         adamw_step: get_fn("ochre_adamw_step_f32")?,
         im2col: get_fn("ochre_im2col_f32")?,
         col2im: get_fn("ochre_col2im_f32")?,
+        im2col_3d: get_fn("ochre_im2col_3d_f32")?,
+        col2im_3d: get_fn("ochre_col2im_3d_f32")?,
+        nhwc_to_nchw_bias_3d: get_fn("ochre_nhwc_to_nchw_bias_3d_f32")?,
+        nchw_to_nhwc_3d: get_fn("ochre_nchw_to_nhwc_3d_f32")?,
         max_pool2d: get_fn("ochre_max_pool2d_f32")?,
         avg_pool2d: get_fn("ochre_avg_pool2d_f32")?,
         fill_f32: get_fn("ochre_fill_f32")?,
@@ -11676,7 +12020,19 @@ fn launch_grid_async(
     block_x: u32,
     params: &mut [*mut c_void],
 ) -> OchreResult<()> {
-    if grid_x == 0 || block_x == 0 {
+    launch_grid_3d_async(rt, func, grid_x, 1, 1, block_x, params)
+}
+
+fn launch_grid_3d_async(
+    rt: &CudaNnRuntime,
+    func: CuFunction,
+    grid_x: u32,
+    grid_y: u32,
+    grid_z: u32,
+    block_x: u32,
+    params: &mut [*mut c_void],
+) -> OchreResult<()> {
+    if grid_x == 0 || grid_y == 0 || grid_z == 0 || block_x == 0 {
         return Ok(());
     }
     let stream = ACTIVE_CAPTURE_STREAM.with(std::cell::Cell::get);
@@ -11685,8 +12041,8 @@ fn launch_grid_async(
         (rt.cu_launch_kernel)(
             func,
             grid_x,
-            1,
-            1,
+            grid_y,
+            grid_z,
             block_x,
             1,
             1,
@@ -13322,7 +13678,7 @@ impl<'a> CudaVramSession<'a> {
         launch_1d_async(self.rt, func, n, 256, &mut params)
     }
 
-    /// Device-resident im2col.
+    /// Device-resident im2col (auto-dispatches zero-`div.u64` 3D grid when dimensions fit).
     #[allow(clippy::too_many_arguments)]
     pub fn im2col_dev_f32(
         &self,
@@ -13343,6 +13699,61 @@ impl<'a> CudaVramSession<'a> {
         out_h: usize,
         out_w: usize,
     ) -> OchreResult<()> {
+        let spatial_out = out_h.saturating_mul(out_w);
+        let col_width = c.saturating_mul(kh).saturating_mul(kw);
+        let u32_lim = (u32::MAX as usize) / 2;
+        if spatial_out > 0
+            && col_width > 0
+            && batch > 0
+            && spatial_out <= 65535
+            && batch <= 65535
+            && batch.saturating_mul(spatial_out) <= u32_lim
+            && batch.saturating_mul(c).saturating_mul(h) <= u32_lim
+            && col_width <= u32_lim
+            && h <= u32_lim
+            && w <= u32_lim
+        {
+            let func = self.ptx()?.im2col_3d;
+            let mut c32 = c as u32;
+            let mut h32 = h as u32;
+            let mut w32 = w as u32;
+            let mut kh32 = kh as u32;
+            let mut kw32 = kw as u32;
+            let mut sh32 = stride_h as u32;
+            let mut sw32 = stride_w as u32;
+            let mut ph32 = pad_h as u32;
+            let mut pw32 = pad_w as u32;
+            let mut dh32 = dil_h as u32;
+            let mut dw32 = dil_w as u32;
+            let mut oh32 = out_h as u32;
+            let mut ow32 = out_w as u32;
+            let mut params: [*mut c_void; 15] = [
+                (&mut d_in as *mut CuDevicePtr).cast(),
+                (&mut d_col as *mut CuDevicePtr).cast(),
+                (&mut c32 as *mut u32).cast(),
+                (&mut h32 as *mut u32).cast(),
+                (&mut w32 as *mut u32).cast(),
+                (&mut kh32 as *mut u32).cast(),
+                (&mut kw32 as *mut u32).cast(),
+                (&mut sh32 as *mut u32).cast(),
+                (&mut sw32 as *mut u32).cast(),
+                (&mut ph32 as *mut u32).cast(),
+                (&mut pw32 as *mut u32).cast(),
+                (&mut dh32 as *mut u32).cast(),
+                (&mut dw32 as *mut u32).cast(),
+                (&mut oh32 as *mut u32).cast(),
+                (&mut ow32 as *mut u32).cast(),
+            ];
+            return launch_grid_3d_async(
+                self.rt,
+                func,
+                col_width.div_ceil(256) as u32,
+                spatial_out as u32,
+                batch as u32,
+                256,
+                &mut params,
+            );
+        }
         let func = self.ptx()?.im2col;
         let total = batch * out_h * out_w * c * kh * kw;
         let mut total_u64 = total as u64;
@@ -13380,7 +13791,7 @@ impl<'a> CudaVramSession<'a> {
         launch_1d_async(self.rt, func, total, 256, &mut params)
     }
 
-    /// Device-resident col2im.
+    /// Device-resident col2im (auto-dispatches zero-`div.u64` 3D grid when dimensions fit).
     #[allow(clippy::too_many_arguments)]
     pub fn col2im_dev_f32(
         &self,
@@ -13401,6 +13812,60 @@ impl<'a> CudaVramSession<'a> {
         out_h: usize,
         out_w: usize,
     ) -> OchreResult<()> {
+        let hw = h.saturating_mul(w);
+        let col_width = c.saturating_mul(kh).saturating_mul(kw);
+        let u32_lim = (u32::MAX as usize) / 2;
+        if hw > 0
+            && c > 0
+            && batch > 0
+            && c <= 65535
+            && batch <= 65535
+            && hw <= u32_lim
+            && batch.saturating_mul(out_h).saturating_mul(out_w) <= u32_lim
+            && batch.saturating_mul(c) <= u32_lim
+            && col_width <= u32_lim
+        {
+            let func = self.ptx()?.col2im_3d;
+            let mut c32 = c as u32;
+            let mut h32 = h as u32;
+            let mut w32 = w as u32;
+            let mut kh32 = kh as u32;
+            let mut kw32 = kw as u32;
+            let mut sh32 = stride_h as u32;
+            let mut sw32 = stride_w as u32;
+            let mut ph32 = pad_h as u32;
+            let mut pw32 = pad_w as u32;
+            let mut dh32 = dil_h as u32;
+            let mut dw32 = dil_w as u32;
+            let mut oh32 = out_h as u32;
+            let mut ow32 = out_w as u32;
+            let mut params: [*mut c_void; 15] = [
+                (&mut d_col as *mut CuDevicePtr).cast(),
+                (&mut d_img as *mut CuDevicePtr).cast(),
+                (&mut c32 as *mut u32).cast(),
+                (&mut h32 as *mut u32).cast(),
+                (&mut w32 as *mut u32).cast(),
+                (&mut kh32 as *mut u32).cast(),
+                (&mut kw32 as *mut u32).cast(),
+                (&mut sh32 as *mut u32).cast(),
+                (&mut sw32 as *mut u32).cast(),
+                (&mut ph32 as *mut u32).cast(),
+                (&mut pw32 as *mut u32).cast(),
+                (&mut dh32 as *mut u32).cast(),
+                (&mut dw32 as *mut u32).cast(),
+                (&mut oh32 as *mut u32).cast(),
+                (&mut ow32 as *mut u32).cast(),
+            ];
+            return launch_grid_3d_async(
+                self.rt,
+                func,
+                hw.div_ceil(256) as u32,
+                c as u32,
+                batch as u32,
+                256,
+                &mut params,
+            );
+        }
         let func = self.ptx()?.col2im;
         let total_in = batch * c * h * w;
         let mut total_u64 = total_in as u64;
@@ -13450,6 +13915,37 @@ impl<'a> CudaVramSession<'a> {
         spatial: usize,
         has_bias: bool,
     ) -> OchreResult<()> {
+        let u32_lim = (u32::MAX as usize) / 2;
+        if spatial > 0
+            && c > 0
+            && batch > 0
+            && c <= 65535
+            && batch <= 65535
+            && batch.saturating_mul(spatial) <= u32_lim
+            && batch.saturating_mul(c) <= u32_lim
+        {
+            let func = self.ptx()?.nhwc_to_nchw_bias_3d;
+            let mut c32 = c as u32;
+            let mut s32 = spatial as u32;
+            let mut hb = u32::from(has_bias);
+            let mut params: [*mut c_void; 6] = [
+                (&mut d_ymat as *mut CuDevicePtr).cast(),
+                (&mut d_bias as *mut CuDevicePtr).cast(),
+                (&mut d_out as *mut CuDevicePtr).cast(),
+                (&mut c32 as *mut u32).cast(),
+                (&mut s32 as *mut u32).cast(),
+                (&mut hb as *mut u32).cast(),
+            ];
+            return launch_grid_3d_async(
+                self.rt,
+                func,
+                spatial.div_ceil(256) as u32,
+                c as u32,
+                batch as u32,
+                256,
+                &mut params,
+            );
+        }
         let func = self.ptx()?.nhwc_to_nchw_bias_f32;
         let mut b_u64 = batch as u64;
         let mut c_u64 = c as u64;
@@ -13476,6 +13972,34 @@ impl<'a> CudaVramSession<'a> {
         c: usize,
         spatial: usize,
     ) -> OchreResult<()> {
+        let u32_lim = (u32::MAX as usize) / 2;
+        if spatial > 0
+            && c > 0
+            && batch > 0
+            && c <= 65535
+            && batch <= 65535
+            && batch.saturating_mul(spatial) <= u32_lim
+            && batch.saturating_mul(c) <= u32_lim
+        {
+            let func = self.ptx()?.nchw_to_nhwc_3d;
+            let mut c32 = c as u32;
+            let mut s32 = spatial as u32;
+            let mut params: [*mut c_void; 4] = [
+                (&mut d_nchw as *mut CuDevicePtr).cast(),
+                (&mut d_nhwc as *mut CuDevicePtr).cast(),
+                (&mut c32 as *mut u32).cast(),
+                (&mut s32 as *mut u32).cast(),
+            ];
+            return launch_grid_3d_async(
+                self.rt,
+                func,
+                spatial.div_ceil(256) as u32,
+                c as u32,
+                batch as u32,
+                256,
+                &mut params,
+            );
+        }
         let func = self.ptx()?.nchw_to_nhwc_f32;
         let mut b_u64 = batch as u64;
         let mut c_u64 = c as u64;
@@ -19497,6 +20021,10 @@ mod tests {
             "ochre_adam_step_f32",
             "ochre_nhwc_to_nchw_bias_f32",
             "ochre_nchw_to_nhwc_f32",
+            "ochre_im2col_3d_f32",
+            "ochre_col2im_3d_f32",
+            "ochre_nhwc_to_nchw_bias_3d_f32",
+            "ochre_nchw_to_nhwc_3d_f32",
             "ochre_sum_nchw_channel_f32",
             "ochre_bn2d_fwd_train_f32",
             "ochre_bn2d_fwd_eval_f32",

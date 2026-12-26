@@ -106,15 +106,15 @@ unsafe impl Sync for SpatialPtxFuncs {}
 static SPATIAL_PTX_MODULES: OnceLock<Mutex<HashMap<usize, Option<SpatialPtxFuncs>>>> =
     OnceLock::new();
 
-// Universal `sm_50` PTX kernels for GroupNorm2d, spatial bias broadcast/reduce,
-// nearest-2x upsampling, channel concat/split, and global avg+max pooling.
+// Universal `sm_50` PTX kernels (0 div.u64 / 0 rem.u64!) for GroupNorm2d,
+// spatial bias broadcast/reduce, nearest-2x upsampling, channel concat/split, and global avg+max pool.
 const OCHRE_SPATIAL_PTX: &str = r#"
 .version 7.0
 .target sm_50
 .address_size 64
 
 // ============================================================================
-// 1. GroupNorm2d Forward: grid = batch * num_groups, block = 256
+// 1. GroupNorm2d Forward: grid = batch * num_groups, block = 256 (0 inner div!)
 // ============================================================================
 .visible .entry ochre_gn2d_fwd_f32(
     .param .u64 p_x,
@@ -131,9 +131,9 @@ const OCHRE_SPATIAL_PTX: &str = r#"
 )
 {
     .shared .f32 smem_gnf[256];
-    .reg .pred %p<5>;
-    .reg .b32 %r<6>;
-    .reg .b64 %rd<20>;
+    .reg .pred %p<6>;
+    .reg .b32 %r<15>;
+    .reg .b64 %rd<22>;
     .reg .f32 %f<15>;
 
     mov.u32 %r4, %ctaid.x;         // bg = b * g + grp
@@ -142,10 +142,17 @@ const OCHRE_SPATIAL_PTX: &str = r#"
     ld.param.u64 %rd2, [p_c];
     ld.param.u64 %rd3, [p_g];
     ld.param.u64 %rd4, [p_hw];
+    cvt.u32.u64 %r6, %rd2;         // c u32
+    cvt.u32.u64 %r7, %rd3;         // g u32
+    cvt.u32.u64 %r8, %rd4;         // hw u32
 
-    rem.u64 %rd5, %rd1, %rd3;      // grp = bg % g
-    div.u64 %rd6, %rd2, %rd3;      // c_per_g = c / g
-    mul.lo.u64 %rd7, %rd5, %rd6;   // c0 = grp * c_per_g
+    div.u32 %r9, %r4, %r7;         // b = bg / g
+    mul.lo.u32 %r10, %r9, %r7;
+    sub.u32 %r9, %r4, %r10;        // grp = bg - b*g
+    div.u32 %r10, %r6, %r7;        // c_per_g = c / g
+    mul.lo.u32 %r11, %r9, %r10;    // c0 = grp * c_per_g
+
+    cvt.u64.u32 %rd6, %r10;        // c_per_g u64
     mul.lo.u64 %rd8, %rd6, %rd4;   // group_size = c_per_g * hw
     mul.lo.u64 %rd9, %rd1, %rd8;   // base_elem = bg * group_size
     shl.b64 %rd9, %rd9, 2;         // base_bytes
@@ -153,7 +160,7 @@ const OCHRE_SPATIAL_PTX: &str = r#"
     ld.param.u64 %rd10, [p_x];
     add.u64 %rd10, %rd10, %rd9;    // x_base
 
-    // Pass 1: sum over group_size
+    // Pass 1: coalesced sum over group_size
     mov.f32 %f1, 0f00000000;
     cvt.u64.u32 %rd11, %r1;
 GNF_SUM:
@@ -198,7 +205,7 @@ GNF_MU:
     div.rn.f32 %f5, %f3, %f4;      // mu
     bar.sync 0;
 
-    // Pass 2: variance over group_size
+    // Pass 2: coalesced variance over group_size
     mov.f32 %f1, 0f00000000;
     cvt.u64.u32 %rd11, %r1;
 GNF_VAR:
@@ -257,38 +264,53 @@ GNF_STATS:
     st.global.f32 [%rd16], %f11;
 
 GNF_NORM:
+    // Pass 3: outer loop ci in 0..c_per_g (0 divs, loads gamma/beta ONCE per channel!)
     ld.param.u64 %rd16, [p_out];
     add.u64 %rd16, %rd16, %rd9;    // out_base
     ld.param.u64 %rd17, [p_gamma];
     ld.param.u64 %rd18, [p_beta];
-    cvt.u64.u32 %rd11, %r1;
-GNF_OUT:
-    setp.ge.u64 %p1, %rd11, %rd8;
-    @%p1 bra GNF_DONE;
-    div.u64 %rd12, %rd11, %rd4;    // ci = i / hw
-    add.u64 %rd12, %rd7, %rd12;    // ch = c0 + ci
+    shl.b64 %rd20, %rd4, 2;        // hw_bytes
+    mov.u32 %r12, 0;               // ci = 0
+GNF_CH_LOOP:
+    setp.ge.u32 %p5, %r12, %r10;
+    @%p5 bra GNF_DONE;
+    add.u32 %r13, %r11, %r12;      // ch = c0 + ci
+    cvt.u64.u32 %rd12, %r13;
     shl.b64 %rd12, %rd12, 2;
     add.u64 %rd19, %rd17, %rd12;
     ld.global.nc.f32 %f12, [%rd19]; // gamma[ch]
     add.u64 %rd19, %rd18, %rd12;
     ld.global.nc.f32 %f13, [%rd19]; // beta[ch]
 
-    shl.b64 %rd15, %rd11, 2;
-    add.u64 %rd19, %rd10, %rd15;
+    cvt.u64.u32 %rd15, %r12;
+    mul.lo.u64 %rd15, %rd15, %rd20; // ci * hw_bytes
+    add.u64 %rd21, %rd10, %rd15;    // x_ch
+    add.u64 %rd15, %rd16, %rd15;    // out_ch
+
+    mov.u32 %r14, %r1;              // p = tid
+GNF_P_LOOP:
+    setp.ge.u32 %p1, %r14, %r8;
+    @%p1 bra GNF_NEXT_CH;
+    cvt.u64.u32 %rd12, %r14;
+    shl.b64 %rd12, %rd12, 2;
+    add.u64 %rd19, %rd21, %rd12;
     ld.global.f32 %f2, [%rd19];
     sub.f32 %f14, %f2, %f5;
-    mul.f32 %f14, %f14, %f11;      // xhat
+    mul.f32 %f14, %f14, %f11;       // xhat
     fma.rn.f32 %f14, %f14, %f12, %f13;
-    add.u64 %rd19, %rd16, %rd15;
+    add.u64 %rd19, %rd15, %rd12;
     st.global.f32 [%rd19], %f14;
-    add.u64 %rd11, %rd11, 256;
-    bra GNF_OUT;
+    add.u32 %r14, %r14, 256;
+    bra GNF_P_LOOP;
+GNF_NEXT_CH:
+    add.u32 %r12, %r12, 1;
+    bra GNF_CH_LOOP;
 GNF_DONE:
     ret;
 }
 
 // ============================================================================
-// 2. GroupNorm2d Backward dx: grid = batch * num_groups, block = 256
+// 2. GroupNorm2d Backward dx: grid = batch * num_groups, block = 256 (0 inner div!)
 // ============================================================================
 .visible .entry ochre_gn2d_bwd_dx_f32(
     .param .u64 p_x,
@@ -304,9 +326,9 @@ GNF_DONE:
 {
     .shared .f32 smem_g1[256];
     .shared .f32 smem_g2[256];
-    .reg .pred %p<3>;
-    .reg .b32 %r<5>;
-    .reg .b64 %rd<22>;
+    .reg .pred %p<4>;
+    .reg .b32 %r<15>;
+    .reg .b64 %rd<24>;
     .reg .f32 %f<16>;
 
     mov.u32 %r4, %ctaid.x;         // bg
@@ -315,13 +337,21 @@ GNF_DONE:
     ld.param.u64 %rd2, [p_c];
     ld.param.u64 %rd3, [p_g];
     ld.param.u64 %rd4, [p_hw];
+    cvt.u32.u64 %r6, %rd2;
+    cvt.u32.u64 %r7, %rd3;
+    cvt.u32.u64 %r8, %rd4;
 
-    rem.u64 %rd5, %rd1, %rd3;      // grp
-    div.u64 %rd6, %rd2, %rd3;      // c_per_g
-    mul.lo.u64 %rd7, %rd5, %rd6;   // c0
+    div.u32 %r9, %r4, %r7;
+    mul.lo.u32 %r10, %r9, %r7;
+    sub.u32 %r9, %r4, %r10;        // grp
+    div.u32 %r10, %r6, %r7;        // c_per_g
+    mul.lo.u32 %r11, %r9, %r10;    // c0
+
+    cvt.u64.u32 %rd6, %r10;
     mul.lo.u64 %rd8, %rd6, %rd4;   // group_size
     mul.lo.u64 %rd9, %rd1, %rd8;
     shl.b64 %rd9, %rd9, 2;         // base_bytes
+    shl.b64 %rd22, %rd4, 2;        // hw_bytes
 
     ld.param.u64 %rd10, [p_x];
     add.u64 %rd10, %rd10, %rd9;    // x_base
@@ -339,29 +369,41 @@ GNF_DONE:
 
     mov.f32 %f1, 0f00000000;       // sum1 = sum(dy * gam)
     mov.f32 %f2, 0f00000000;       // sum2 = sum(dy * gam * xhat)
-    cvt.u64.u32 %rd15, %r1;
-GNX_SUM:
-    setp.ge.u64 %p1, %rd15, %rd8;
-    @%p1 bra GNX_RED;
-    div.u64 %rd16, %rd15, %rd4;
-    add.u64 %rd16, %rd7, %rd16;
+    mov.u32 %r12, 0;               // ci = 0
+GNX_CH1:
+    setp.ge.u32 %p3, %r12, %r10;
+    @%p3 bra GNX_RED;
+    add.u32 %r13, %r11, %r12;
+    cvt.u64.u32 %rd16, %r13;
     shl.b64 %rd16, %rd16, 2;
     add.u64 %rd17, %rd12, %rd16;
     ld.global.nc.f32 %f5, [%rd17]; // gamma[ch]
 
-    shl.b64 %rd18, %rd15, 2;
-    add.u64 %rd19, %rd10, %rd18;
-    ld.global.f32 %f6, [%rd19];    // x
-    add.u64 %rd19, %rd11, %rd18;
-    ld.global.f32 %f7, [%rd19];    // dy
+    cvt.u64.u32 %rd15, %r12;
+    mul.lo.u64 %rd15, %rd15, %rd22;
+    add.u64 %rd20, %rd10, %rd15;   // x_ch
+    add.u64 %rd23, %rd11, %rd15;   // dy_ch
 
+    mov.u32 %r14, %r1;             // p = tid
+GNX_P1:
+    setp.ge.u32 %p1, %r14, %r8;
+    @%p1 bra GNX_NEXT_CH1;
+    cvt.u64.u32 %rd18, %r14;
+    shl.b64 %rd18, %rd18, 2;
+    add.u64 %rd19, %rd20, %rd18;
+    ld.global.f32 %f6, [%rd19];    // x
+    add.u64 %rd19, %rd23, %rd18;
+    ld.global.f32 %f7, [%rd19];    // dy
     sub.f32 %f8, %f6, %f3;
     mul.f32 %f8, %f8, %f4;         // xhat
     mul.f32 %f9, %f7, %f5;         // dy * gamma
     add.f32 %f1, %f1, %f9;
     fma.rn.f32 %f2, %f9, %f8, %f2;
-    add.u64 %rd15, %rd15, 256;
-    bra GNX_SUM;
+    add.u32 %r14, %r14, 256;
+    bra GNX_P1;
+GNX_NEXT_CH1:
+    add.u32 %r12, %r12, 1;
+    bra GNX_CH1;
 
 GNX_RED:
     mov.u64 %rd16, smem_g1;
@@ -408,22 +450,32 @@ GNX_DX_INIT:
 
     ld.param.u64 %rd21, [p_dx];
     add.u64 %rd21, %rd21, %rd9;    // dx_base
-    cvt.u64.u32 %rd15, %r1;
-GNX_DX_LOOP:
-    setp.ge.u64 %p1, %rd15, %rd8;
-    @%p1 bra GNX_DONE;
-    div.u64 %rd16, %rd15, %rd4;
-    add.u64 %rd16, %rd7, %rd16;
+    mov.u32 %r12, 0;               // ci = 0
+GNX_CH2:
+    setp.ge.u32 %p3, %r12, %r10;
+    @%p3 bra GNX_DONE;
+    add.u32 %r13, %r11, %r12;
+    cvt.u64.u32 %rd16, %r13;
     shl.b64 %rd16, %rd16, 2;
     add.u64 %rd17, %rd12, %rd16;
     ld.global.nc.f32 %f5, [%rd17]; // gamma[ch]
 
-    shl.b64 %rd18, %rd15, 2;
-    add.u64 %rd19, %rd10, %rd18;
-    ld.global.f32 %f6, [%rd19];    // x
-    add.u64 %rd19, %rd11, %rd18;
-    ld.global.f32 %f7, [%rd19];    // dy
+    cvt.u64.u32 %rd15, %r12;
+    mul.lo.u64 %rd15, %rd15, %rd22;
+    add.u64 %rd20, %rd10, %rd15;   // x_ch
+    add.u64 %rd23, %rd11, %rd15;   // dy_ch
+    add.u64 %rd16, %rd21, %rd15;   // dx_ch
 
+    mov.u32 %r14, %r1;             // p = tid
+GNX_P2:
+    setp.ge.u32 %p1, %r14, %r8;
+    @%p1 bra GNX_NEXT_CH2;
+    cvt.u64.u32 %rd18, %r14;
+    shl.b64 %rd18, %rd18, 2;
+    add.u64 %rd19, %rd20, %rd18;
+    ld.global.f32 %f6, [%rd19];    // x
+    add.u64 %rd19, %rd23, %rd18;
+    ld.global.f32 %f7, [%rd19];    // dy
     sub.f32 %f8, %f6, %f3;
     mul.f32 %f8, %f8, %f4;         // xhat
     mul.f32 %f13, %f7, %f5;        // dy * gam
@@ -431,16 +483,19 @@ GNX_DX_LOOP:
     mul.f32 %f14, %f8, %f11;       // xhat * s2
     sub.f32 %f13, %f13, %f14;
     mul.f32 %f15, %f4, %f13;       // rstd * (...)
-    add.u64 %rd19, %rd21, %rd18;
+    add.u64 %rd19, %rd16, %rd18;
     st.global.f32 [%rd19], %f15;
-    add.u64 %rd15, %rd15, 256;
-    bra GNX_DX_LOOP;
+    add.u32 %r14, %r14, 256;
+    bra GNX_P2;
+GNX_NEXT_CH2:
+    add.u32 %r12, %r12, 1;
+    bra GNX_CH2;
 GNX_DONE:
     ret;
 }
 
 // ============================================================================
-// 3. GroupNorm2d Backward dgamma/dbeta: grid = C, block = 256
+// 3. GroupNorm2d Backward dgamma/dbeta: grid = C, block = 256 (0 inner div!)
 // ============================================================================
 .visible .entry ochre_gn2d_bwd_gb_f32(
     .param .u64 p_x,
@@ -457,9 +512,9 @@ GNX_DONE:
 {
     .shared .f32 smem_gb1[256];
     .shared .f32 smem_gb2[256];
-    .reg .pred %p<3>;
-    .reg .b32 %r<5>;
-    .reg .b64 %rd<22>;
+    .reg .pred %p<4>;
+    .reg .b32 %r<15>;
+    .reg .b64 %rd<23>;
     .reg .f32 %f<10>;
 
     mov.u32 %r4, %ctaid.x;         // ch
@@ -469,10 +524,13 @@ GNX_DONE:
     ld.param.u64 %rd3, [p_c];
     ld.param.u64 %rd4, [p_g];
     ld.param.u64 %rd5, [p_hw];
+    cvt.u32.u64 %r6, %rd2;         // batch u32
+    cvt.u32.u64 %r7, %rd3;         // c u32
+    cvt.u32.u64 %r8, %rd4;         // g u32
+    cvt.u32.u64 %r9, %rd5;         // hw u32
 
-    div.u64 %rd6, %rd3, %rd4;      // c_per_g
-    div.u64 %rd7, %rd1, %rd6;      // grp = ch / c_per_g
-    mul.lo.u64 %rd8, %rd2, %rd5;   // m = batch * hw
+    div.u32 %r10, %r7, %r8;        // c_per_g
+    div.u32 %r11, %r4, %r10;       // grp = ch / c_per_g
 
     ld.param.u64 %rd9, [p_x];
     ld.param.u64 %rd10, [p_dy];
@@ -481,36 +539,44 @@ GNX_DONE:
 
     mov.f32 %f1, 0f00000000;       // dg
     mov.f32 %f2, 0f00000000;       // db
-    cvt.u64.u32 %rd13, %r1;
-GNGB_SUM:
-    setp.ge.u64 %p1, %rd13, %rd8;
-    @%p1 bra GNGB_RED;
-    div.u64 %rd14, %rd13, %rd5;    // b
-    rem.u64 %rd15, %rd13, %rd5;    // p
-    mul.lo.u64 %rd16, %rd14, %rd4;
-    add.u64 %rd16, %rd16, %rd7;    // bg = b * g + grp
+    mov.u32 %r12, 0;               // b = 0
+GNGB_B_LOOP:
+    setp.ge.u32 %p3, %r12, %r6;
+    @%p3 bra GNGB_RED;
+
+    mad.lo.u32 %r13, %r12, %r8, %r11; // bg = b * g + grp
+    cvt.u64.u32 %rd16, %r13;
     shl.b64 %rd16, %rd16, 2;
     add.u64 %rd17, %rd11, %rd16;
     ld.global.nc.f32 %f3, [%rd17]; // mu
     add.u64 %rd17, %rd12, %rd16;
     ld.global.nc.f32 %f4, [%rd17]; // rstd
 
-    mul.lo.u64 %rd18, %rd14, %rd3;
-    add.u64 %rd18, %rd18, %rd1;
-    mul.lo.u64 %rd18, %rd18, %rd5;
-    add.u64 %rd18, %rd18, %rd15;   // off = (b * c + ch) * hw + p
+    mad.lo.u32 %r13, %r12, %r7, %r4; // b * c + ch
+    mul.wide.u32 %rd18, %r13, %r9;   // (b * c + ch) * hw
     shl.b64 %rd18, %rd18, 2;
-    add.u64 %rd17, %rd9, %rd18;
-    ld.global.f32 %f5, [%rd17];    // x
-    add.u64 %rd17, %rd10, %rd18;
-    ld.global.f32 %f6, [%rd17];    // dy
+    add.u64 %rd21, %rd9, %rd18;      // x_plane
+    add.u64 %rd22, %rd10, %rd18;     // dy_plane
 
+    mov.u32 %r14, %r1;               // p = tid
+GNGB_P_LOOP:
+    setp.ge.u32 %p1, %r14, %r9;
+    @%p1 bra GNGB_NEXT_B;
+    cvt.u64.u32 %rd17, %r14;
+    shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd19, %rd21, %rd17;
+    ld.global.f32 %f5, [%rd19];      // x
+    add.u64 %rd19, %rd22, %rd17;
+    ld.global.f32 %f6, [%rd19];      // dy
     sub.f32 %f7, %f5, %f3;
-    mul.f32 %f7, %f7, %f4;         // xhat
+    mul.f32 %f7, %f7, %f4;           // xhat
     fma.rn.f32 %f1, %f6, %f7, %f1;
     add.f32 %f2, %f2, %f6;
-    add.u64 %rd13, %rd13, 256;
-    bra GNGB_SUM;
+    add.u32 %r14, %r14, 256;
+    bra GNGB_P_LOOP;
+GNGB_NEXT_B:
+    add.u32 %r12, %r12, 1;
+    bra GNGB_B_LOOP;
 
 GNGB_RED:
     mov.u64 %rd16, smem_gb1;
@@ -563,7 +629,7 @@ GNGB_DONE:
 }
 
 // ============================================================================
-// 4. Add spatial bias: y[bc * hw + p] += s_emb[bc]
+// 4. Add spatial bias: y[bc * hw + p] += s_emb[bc] (u32 div)
 // ============================================================================
 .visible .entry ochre_add_spatial_bias_f32(
     .param .u64 p_y,
@@ -573,8 +639,8 @@ GNGB_DONE:
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
-    .reg .b64 %rd<9>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<7>;
     .reg .f32 %f<3>;
 
     mov.u32 %r1, %ctaid.x;
@@ -587,18 +653,20 @@ GNGB_DONE:
     @%p1 bra ASB_DONE;
 
     ld.param.u64 %rd3, [p_hw];
-    div.u64 %rd4, %rd1, %rd3;      // bc
-    shl.b64 %rd5, %rd4, 2;
-    ld.param.u64 %rd6, [p_s_emb];
-    add.u64 %rd6, %rd6, %rd5;
-    ld.global.nc.f32 %f1, [%rd6];
+    cvt.u32.u64 %r4, %rd3;
+    div.u32 %r5, %r1, %r4;         // bc
+    cvt.u64.u32 %rd4, %r5;
+    shl.b64 %rd4, %rd4, 2;
+    ld.param.u64 %rd5, [p_s_emb];
+    add.u64 %rd5, %rd5, %rd4;
+    ld.global.nc.f32 %f1, [%rd5];
 
-    shl.b64 %rd7, %rd1, 2;
-    ld.param.u64 %rd8, [p_y];
-    add.u64 %rd8, %rd8, %rd7;
-    ld.global.f32 %f2, [%rd8];
+    shl.b64 %rd6, %rd1, 2;
+    ld.param.u64 %rd5, [p_y];
+    add.u64 %rd5, %rd5, %rd6;
+    ld.global.f32 %f2, [%rd5];
     add.f32 %f2, %f2, %f1;
-    st.global.f32 [%rd8], %f2;
+    st.global.f32 [%rd5], %f2;
 ASB_DONE:
     ret;
 }
@@ -685,7 +753,7 @@ SSB_DONE:
 }
 
 // ============================================================================
-// 6. Nearest-2x Upsample Forward: [B, C, H, W] -> [B, C, 2H, 2W]
+// 6. Nearest-2x Upsample Forward: [B, C, H, W] -> [B, C, 2H, 2W] (u32 div)
 // ============================================================================
 .visible .entry ochre_upsample2x_fwd_f32(
     .param .u64 p_x,
@@ -696,8 +764,8 @@ SSB_DONE:
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
-    .reg .b64 %rd<16>;
+    .reg .b32 %r<15>;
+    .reg .b64 %rd<6>;
     .reg .f32 %f1;
 
     mov.u32 %r1, %ctaid.x;
@@ -711,29 +779,33 @@ SSB_DONE:
 
     ld.param.u64 %rd3, [p_h];
     ld.param.u64 %rd4, [p_w];
-    shl.b64 %rd5, %rd3, 1;         // oh = 2*h
-    shl.b64 %rd6, %rd4, 1;         // ow = 2*w
-    mul.lo.u64 %rd7, %rd5, %rd6;   // out_plane
-    div.u64 %rd8, %rd1, %rd7;      // bc
-    rem.u64 %rd9, %rd1, %rd7;      // rem
-    div.u64 %rd10, %rd9, %rd6;     // oy
-    rem.u64 %rd11, %rd9, %rd6;     // ox
-    shr.u64 %rd10, %rd10, 1;       // iy
-    shr.u64 %rd11, %rd11, 1;       // ix
+    cvt.u32.u64 %r4, %rd3;         // h
+    cvt.u32.u64 %r5, %rd4;         // w
+    shl.b32 %r6, %r4, 1;           // oh = 2*h
+    shl.b32 %r7, %r5, 1;           // ow = 2*w
+    mul.lo.u32 %r8, %r6, %r7;      // out_plane
+    div.u32 %r9, %r1, %r8;         // bc
+    mul.lo.u32 %r14, %r9, %r8;
+    sub.u32 %r10, %r1, %r14;       // rem
+    div.u32 %r11, %r10, %r7;       // oy
+    mul.lo.u32 %r14, %r11, %r7;
+    sub.u32 %r12, %r10, %r14;      // ox
+    shr.u32 %r11, %r11, 1;         // iy
+    shr.u32 %r12, %r12, 1;         // ix
 
-    mul.lo.u64 %rd12, %rd8, %rd3;
-    add.u64 %rd12, %rd12, %rd10;
-    mul.lo.u64 %rd12, %rd12, %rd4;
-    add.u64 %rd12, %rd12, %rd11;   // in_idx
-    shl.b64 %rd12, %rd12, 2;
-    ld.param.u64 %rd13, [p_x];
-    add.u64 %rd13, %rd13, %rd12;
-    ld.global.f32 %f1, [%rd13];
+    mad.lo.u32 %r13, %r9, %r4, %r11; // bc*h + iy
+    mul.wide.u32 %rd3, %r13, %r5;
+    cvt.u64.u32 %rd4, %r12;
+    add.u64 %rd3, %rd3, %rd4;
+    shl.b64 %rd3, %rd3, 2;
+    ld.param.u64 %rd5, [p_x];
+    add.u64 %rd5, %rd5, %rd3;
+    ld.global.nc.f32 %f1, [%rd5];
 
-    shl.b64 %rd14, %rd1, 2;
-    ld.param.u64 %rd15, [p_out];
-    add.u64 %rd15, %rd15, %rd14;
-    st.global.f32 [%rd15], %f1;
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd5, [p_out];
+    add.u64 %rd5, %rd5, %rd3;
+    st.global.f32 [%rd5], %f1;
 UPF_DONE:
     ret;
 }
@@ -750,8 +822,8 @@ UPF_DONE:
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
-    .reg .b64 %rd<18>;
+    .reg .b32 %r<15>;
+    .reg .b64 %rd<7>;
     .reg .f32 %f<5>;
 
     mov.u32 %r1, %ctaid.x;
@@ -765,45 +837,51 @@ UPF_DONE:
 
     ld.param.u64 %rd3, [p_h];
     ld.param.u64 %rd4, [p_w];
-    mul.lo.u64 %rd5, %rd3, %rd4;   // in_plane
-    div.u64 %rd6, %rd1, %rd5;      // bc
-    rem.u64 %rd7, %rd1, %rd5;      // rem
-    div.u64 %rd8, %rd7, %rd4;      // iy
-    rem.u64 %rd9, %rd7, %rd4;      // ix
+    cvt.u32.u64 %r4, %rd3;         // h
+    cvt.u32.u64 %r5, %rd4;         // w
+    mul.lo.u32 %r6, %r4, %r5;      // in_plane
+    div.u32 %r7, %r1, %r6;         // bc
+    mul.lo.u32 %r14, %r7, %r6;
+    sub.u32 %r8, %r1, %r14;        // rem
+    div.u32 %r9, %r8, %r5;         // iy
+    mul.lo.u32 %r14, %r9, %r5;
+    sub.u32 %r10, %r8, %r14;       // ix
 
-    shl.b64 %rd10, %rd4, 1;        // ow = 2*w
-    shl.b64 %rd11, %rd5, 2;        // out_plane = 4*in_plane
-    mul.lo.u64 %rd12, %rd6, %rd11; // bc * out_plane
-    shl.b64 %rd13, %rd8, 1;        // 2*iy
-    mul.lo.u64 %rd13, %rd13, %rd10;
-    add.u64 %rd12, %rd12, %rd13;
-    shl.b64 %rd14, %rd9, 1;        // 2*ix
-    add.u64 %rd12, %rd12, %rd14;   // r0 = bc*out_plane + (2*iy)*ow + 2*ix
-    add.u64 %rd15, %rd12, %rd10;   // r1 = r0 + ow
+    shl.b32 %r11, %r5, 1;          // ow = 2*w
+    shl.b32 %r12, %r6, 2;          // out_plane = 4*in_plane
+    mul.wide.u32 %rd3, %r7, %r12;  // bc * out_plane
+    shl.b32 %r13, %r9, 1;          // 2*iy
+    mul.lo.u32 %r13, %r13, %r11;
+    shl.b32 %r14, %r10, 1;         // 2*ix
+    add.u32 %r13, %r13, %r14;
+    cvt.u64.u32 %rd4, %r13;
+    add.u64 %rd3, %rd3, %rd4;      // r0
+    cvt.u64.u32 %rd5, %r11;        // ow u64
+    add.u64 %rd4, %rd3, %rd5;      // r1 = r0 + ow
 
-    ld.param.u64 %rd16, [p_dy];
-    shl.b64 %rd12, %rd12, 2;
-    shl.b64 %rd15, %rd15, 2;
-    add.u64 %rd12, %rd16, %rd12;
-    add.u64 %rd15, %rd16, %rd15;
-    ld.global.f32 %f1, [%rd12];
-    ld.global.f32 %f2, [%rd12+4];
-    ld.global.f32 %f3, [%rd15];
-    ld.global.f32 %f4, [%rd15+4];
+    ld.param.u64 %rd6, [p_dy];
+    shl.b64 %rd3, %rd3, 2;
+    shl.b64 %rd4, %rd4, 2;
+    add.u64 %rd3, %rd6, %rd3;
+    add.u64 %rd4, %rd6, %rd4;
+    ld.global.nc.f32 %f1, [%rd3];
+    ld.global.nc.f32 %f2, [%rd3+4];
+    ld.global.nc.f32 %f3, [%rd4];
+    ld.global.nc.f32 %f4, [%rd4+4];
     add.f32 %f1, %f1, %f2;
     add.f32 %f3, %f3, %f4;
     add.f32 %f1, %f1, %f3;
 
-    shl.b64 %rd17, %rd1, 2;
-    ld.param.u64 %rd16, [p_dx];
-    add.u64 %rd16, %rd16, %rd17;
-    st.global.f32 [%rd16], %f1;
+    shl.b64 %rd5, %rd1, 2;
+    ld.param.u64 %rd6, [p_dx];
+    add.u64 %rd6, %rd6, %rd5;
+    st.global.f32 [%rd6], %f1;
 UPB_DONE:
     ret;
 }
 
 // ============================================================================
-// 8. Channel Concat: [B, Ca, HW] + [B, Cb, HW] -> [B, Ca+Cb, HW]
+// 8. Channel Concat: [B, Ca, HW] + [B, Cb, HW] -> [B, Ca+Cb, HW] (u32 div)
 // ============================================================================
 .visible .entry ochre_concat_ch_f32(
     .param .u64 p_a,
@@ -816,8 +894,8 @@ UPB_DONE:
 )
 {
     .reg .pred %p<3>;
-    .reg .b32 %r<4>;
-    .reg .b64 %rd<15>;
+    .reg .b32 %r<13>;
+    .reg .b64 %rd<7>;
     .reg .f32 %f1;
 
     mov.u32 %r1, %ctaid.x;
@@ -832,36 +910,42 @@ UPB_DONE:
     ld.param.u64 %rd3, [p_ca];
     ld.param.u64 %rd4, [p_cb];
     ld.param.u64 %rd5, [p_hw];
-    mul.lo.u64 %rd6, %rd3, %rd5;   // sa
-    mul.lo.u64 %rd7, %rd4, %rd5;   // sb
-    add.u64 %rd8, %rd6, %rd7;      // so
-    div.u64 %rd9, %rd1, %rd8;      // n
-    rem.u64 %rd10, %rd1, %rd8;     // rem
+    cvt.u32.u64 %r4, %rd3;         // ca
+    cvt.u32.u64 %r5, %rd4;         // cb
+    cvt.u32.u64 %r6, %rd5;         // hw
+    mul.lo.u32 %r7, %r4, %r6;      // sa
+    mul.lo.u32 %r8, %r5, %r6;      // sb
+    add.u32 %r9, %r7, %r8;         // so
+    div.u32 %r10, %r1, %r9;        // n
+    mul.lo.u32 %r12, %r10, %r9;
+    sub.u32 %r11, %r1, %r12;       // rem
 
-    setp.ge.u64 %p2, %rd10, %rd6;
+    setp.ge.u32 %p2, %r11, %r7;
     @%p2 bra CAT_B;
-    mul.lo.u64 %rd11, %rd9, %rd6;
-    add.u64 %rd11, %rd11, %rd10;
-    shl.b64 %rd11, %rd11, 2;
-    ld.param.u64 %rd12, [p_a];
-    add.u64 %rd12, %rd12, %rd11;
-    ld.global.f32 %f1, [%rd12];
+    mul.wide.u32 %rd3, %r10, %r7;
+    cvt.u64.u32 %rd4, %r11;
+    add.u64 %rd3, %rd3, %rd4;
+    shl.b64 %rd3, %rd3, 2;
+    ld.param.u64 %rd6, [p_a];
+    add.u64 %rd6, %rd6, %rd3;
+    ld.global.nc.f32 %f1, [%rd6];
     bra CAT_STORE;
 
 CAT_B:
-    sub.u64 %rd13, %rd10, %rd6;
-    mul.lo.u64 %rd11, %rd9, %rd7;
-    add.u64 %rd11, %rd11, %rd13;
-    shl.b64 %rd11, %rd11, 2;
-    ld.param.u64 %rd12, [p_b];
-    add.u64 %rd12, %rd12, %rd11;
-    ld.global.f32 %f1, [%rd12];
+    sub.u32 %r12, %r11, %r7;
+    mul.wide.u32 %rd3, %r10, %r8;
+    cvt.u64.u32 %rd4, %r12;
+    add.u64 %rd3, %rd3, %rd4;
+    shl.b64 %rd3, %rd3, 2;
+    ld.param.u64 %rd6, [p_b];
+    add.u64 %rd6, %rd6, %rd3;
+    ld.global.nc.f32 %f1, [%rd6];
 
 CAT_STORE:
-    shl.b64 %rd14, %rd1, 2;
-    ld.param.u64 %rd12, [p_out];
-    add.u64 %rd12, %rd12, %rd14;
-    st.global.f32 [%rd12], %f1;
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd6, [p_out];
+    add.u64 %rd6, %rd6, %rd3;
+    st.global.f32 [%rd6], %f1;
 CAT_DONE:
     ret;
 }
@@ -880,8 +964,8 @@ CAT_DONE:
 )
 {
     .reg .pred %p<3>;
-    .reg .b32 %r<4>;
-    .reg .b64 %rd<15>;
+    .reg .b32 %r<13>;
+    .reg .b64 %rd<7>;
     .reg .f32 %f1;
 
     mov.u32 %r1, %ctaid.x;
@@ -893,38 +977,44 @@ CAT_DONE:
     setp.ge.u64 %p1, %rd1, %rd2;
     @%p1 bra SPL_DONE;
 
-    shl.b64 %rd14, %rd1, 2;
-    ld.param.u64 %rd12, [p_dcat];
-    add.u64 %rd12, %rd12, %rd14;
-    ld.global.f32 %f1, [%rd12];
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd6, [p_dcat];
+    add.u64 %rd6, %rd6, %rd3;
+    ld.global.nc.f32 %f1, [%rd6];
 
     ld.param.u64 %rd3, [p_ca];
     ld.param.u64 %rd4, [p_cb];
     ld.param.u64 %rd5, [p_hw];
-    mul.lo.u64 %rd6, %rd3, %rd5;   // sa
-    mul.lo.u64 %rd7, %rd4, %rd5;   // sb
-    add.u64 %rd8, %rd6, %rd7;      // so
-    div.u64 %rd9, %rd1, %rd8;      // n
-    rem.u64 %rd10, %rd1, %rd8;     // rem
+    cvt.u32.u64 %r4, %rd3;         // ca
+    cvt.u32.u64 %r5, %rd4;         // cb
+    cvt.u32.u64 %r6, %rd5;         // hw
+    mul.lo.u32 %r7, %r4, %r6;      // sa
+    mul.lo.u32 %r8, %r5, %r6;      // sb
+    add.u32 %r9, %r7, %r8;         // so
+    div.u32 %r10, %r1, %r9;        // n
+    mul.lo.u32 %r12, %r10, %r9;
+    sub.u32 %r11, %r1, %r12;       // rem
 
-    setp.ge.u64 %p2, %rd10, %rd6;
+    setp.ge.u32 %p2, %r11, %r7;
     @%p2 bra SPL_B;
-    mul.lo.u64 %rd11, %rd9, %rd6;
-    add.u64 %rd11, %rd11, %rd10;
-    shl.b64 %rd11, %rd11, 2;
-    ld.param.u64 %rd12, [p_da];
-    add.u64 %rd12, %rd12, %rd11;
-    st.global.f32 [%rd12], %f1;
+    mul.wide.u32 %rd3, %r10, %r7;
+    cvt.u64.u32 %rd4, %r11;
+    add.u64 %rd3, %rd3, %rd4;
+    shl.b64 %rd3, %rd3, 2;
+    ld.param.u64 %rd6, [p_da];
+    add.u64 %rd6, %rd6, %rd3;
+    st.global.f32 [%rd6], %f1;
     ret;
 
 SPL_B:
-    sub.u64 %rd13, %rd10, %rd6;
-    mul.lo.u64 %rd11, %rd9, %rd7;
-    add.u64 %rd11, %rd11, %rd13;
-    shl.b64 %rd11, %rd11, 2;
-    ld.param.u64 %rd12, [p_db];
-    add.u64 %rd12, %rd12, %rd11;
-    st.global.f32 [%rd12], %f1;
+    sub.u32 %r12, %r11, %r7;
+    mul.wide.u32 %rd3, %r10, %r8;
+    cvt.u64.u32 %rd4, %r12;
+    add.u64 %rd3, %rd3, %rd4;
+    shl.b64 %rd3, %rd3, 2;
+    ld.param.u64 %rd6, [p_db];
+    add.u64 %rd6, %rd6, %rd3;
+    st.global.f32 [%rd6], %f1;
 SPL_DONE:
     ret;
 }
@@ -944,8 +1034,8 @@ SPL_DONE:
 )
 {
     .reg .pred %p<5>;
-    .reg .b32 %r<6>;
-    .reg .b64 %rd<18>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<12>;
     .reg .f32 %f<6>;
 
     mov.u32 %r1, %ctaid.x;
@@ -957,91 +1047,99 @@ SPL_DONE:
     ld.param.u64 %rd2, [p_batch];
     ld.param.u64 %rd3, [p_c];
     ld.param.u64 %rd4, [p_s_dim];
-    add.u64 %rd5, %rd3, %rd4;      // stride = c + s_dim
-    mul.lo.u64 %rd6, %rd2, %rd5;   // total
-    setp.ge.u64 %p1, %rd1, %rd6;
+    cvt.u32.u64 %r5, %rd2;         // batch
+    cvt.u32.u64 %r6, %rd3;         // c
+    cvt.u32.u64 %r7, %rd4;         // s_dim
+    add.u32 %r8, %r6, %r7;         // stride = c + s_dim
+    mul.lo.u32 %r9, %r5, %r8;      // total
+    setp.ge.u32 %p1, %r1, %r9;
     @%p1 bra GPF_DONE;
 
-    div.u64 %rd7, %rd1, %rd5;      // b
-    rem.u64 %rd8, %rd1, %rd5;      // k
-    shl.b64 %rd9, %rd3, 1;         // 2*c
-    add.u64 %rd10, %rd9, %rd4;     // g_dim = 2*c + s_dim
-    mul.lo.u64 %rd11, %rd7, %rd10; // b * g_dim
-    ld.param.u64 %rd12, [p_out];
+    div.u32 %r10, %r1, %r8;        // b
+    mul.lo.u32 %r15, %r10, %r8;
+    sub.u32 %r11, %r1, %r15;       // k
+    shl.b32 %r12, %r6, 1;          // 2*c
+    add.u32 %r13, %r12, %r7;       // g_dim = 2*c + s_dim
+    mul.lo.u32 %r14, %r10, %r13;   // b * g_dim
+    ld.param.u64 %rd5, [p_out];
 
-    setp.ge.u64 %p2, %rd8, %rd3;
+    setp.ge.u32 %p2, %r11, %r6;
     @%p2 bra GPF_SCALAR;
 
     // Channel k in 0..c: compute avg + max + argmax over hw
-    ld.param.u64 %rd13, [p_hw];
-    mul.lo.u64 %rd14, %rd7, %rd3;
-    add.u64 %rd14, %rd14, %rd8;    // bc = b * c + k
-    mul.lo.u64 %rd15, %rd14, %rd13;
-    shl.b64 %rd15, %rd15, 2;
-    ld.param.u64 %rd16, [p_x];
-    add.u64 %rd16, %rd16, %rd15;   // &x[bc * hw]
+    ld.param.u64 %rd6, [p_hw];
+    cvt.u32.u64 %r9, %rd6;         // hw u32
+    mad.lo.u32 %r15, %r10, %r6, %r11; // bc = b * c + k
+    mul.wide.u32 %rd7, %r15, %r9;
+    shl.b64 %rd7, %rd7, 2;
+    ld.param.u64 %rd8, [p_x];
+    add.u64 %rd8, %rd8, %rd7;      // &x[bc * hw]
 
-    ld.global.f32 %f1, [%rd16];    // sum = x[0]
+    ld.global.f32 %f1, [%rd8];     // sum = x[0]
     mov.f32 %f2, %f1;              // best_v = x[0]
     mov.u32 %r4, 0;                // best_i = 0
-    mov.u64 %rd17, 1;              // i = 1
+    mov.u32 %r5, 1;                // i = 1
 GPF_LOOP:
-    setp.ge.u64 %p3, %rd17, %rd13;
+    setp.ge.u32 %p3, %r5, %r9;
     @%p3 bra GPF_STORE_POOL;
-    shl.b64 %rd15, %rd17, 2;
-    add.u64 %rd15, %rd16, %rd15;
-    ld.global.f32 %f3, [%rd15];
+    cvt.u64.u32 %rd9, %r5;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd9, %rd8, %rd9;
+    ld.global.f32 %f3, [%rd9];
     add.f32 %f1, %f1, %f3;
     setp.gt.f32 %p4, %f3, %f2;
     @!%p4 bra GPF_NEXT;
     mov.f32 %f2, %f3;
-    cvt.u32.u64 %r4, %rd17;
+    mov.u32 %r4, %r5;
 GPF_NEXT:
-    add.u64 %rd17, %rd17, 1;
+    add.u32 %r5, %r5, 1;
     bra GPF_LOOP;
 
 GPF_STORE_POOL:
-    cvt.rn.f32.u64 %f4, %rd13;
+    cvt.rn.f32.u32 %f4, %r9;
     div.rn.f32 %f5, %f1, %f4;      // avg
-    add.u64 %rd15, %rd11, %rd8;    // b*g_dim + k
-    shl.b64 %rd15, %rd15, 2;
-    add.u64 %rd15, %rd12, %rd15;
-    st.global.f32 [%rd15], %f5;
+    add.u32 %r5, %r14, %r11;       // b*g_dim + k
+    cvt.u64.u32 %rd9, %r5;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd9, %rd5, %rd9;
+    st.global.f32 [%rd9], %f5;
 
-    add.u64 %rd15, %rd11, %rd3;
-    add.u64 %rd15, %rd15, %rd8;    // b*g_dim + c + k
-    shl.b64 %rd15, %rd15, 2;
-    add.u64 %rd15, %rd12, %rd15;
-    st.global.f32 [%rd15], %f2;
+    add.u32 %r5, %r5, %r6;         // b*g_dim + c + k
+    cvt.u64.u32 %rd9, %r5;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd9, %rd5, %rd9;
+    st.global.f32 [%rd9], %f2;
 
-    ld.param.u64 %rd16, [p_argmax];
-    setp.eq.u64 %p3, %rd16, 0;
+    ld.param.u64 %rd10, [p_argmax];
+    setp.eq.u64 %p3, %rd10, 0;
     @%p3 bra GPF_DONE;
-    shl.b64 %rd14, %rd14, 2;       // bc * 4 (u32)
-    add.u64 %rd16, %rd16, %rd14;
-    st.global.u32 [%rd16], %r4;
+    cvt.u64.u32 %rd11, %r15;
+    shl.b64 %rd11, %rd11, 2;       // bc * 4 (u32)
+    add.u64 %rd10, %rd10, %rd11;
+    st.global.u32 [%rd10], %r4;
     ret;
 
 GPF_SCALAR:
-    sub.u64 %rd13, %rd8, %rd3;     // s = k - c
-    mul.lo.u64 %rd14, %rd7, %rd4;
-    add.u64 %rd14, %rd14, %rd13;   // b * s_dim + s
-    shl.b64 %rd14, %rd14, 2;
-    ld.param.u64 %rd15, [p_s_emb];
-    add.u64 %rd15, %rd15, %rd14;
-    ld.global.f32 %f1, [%rd15];
+    sub.u32 %r5, %r11, %r6;        // s = k - c
+    mad.lo.u32 %r15, %r10, %r7, %r5; // b * s_dim + s
+    cvt.u64.u32 %rd9, %r15;
+    shl.b64 %rd9, %rd9, 2;
+    ld.param.u64 %rd10, [p_s_emb];
+    add.u64 %rd10, %rd10, %rd9;
+    ld.global.nc.f32 %f1, [%rd10];
 
-    add.u64 %rd16, %rd11, %rd9;
-    add.u64 %rd16, %rd16, %rd13;   // b*g_dim + 2*c + s
-    shl.b64 %rd16, %rd16, 2;
-    add.u64 %rd16, %rd12, %rd16;
-    st.global.f32 [%rd16], %f1;
+    add.u32 %r15, %r14, %r12;
+    add.u32 %r15, %r15, %r5;       // b*g_dim + 2*c + s
+    cvt.u64.u32 %rd9, %r15;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd9, %rd5, %rd9;
+    st.global.f32 [%rd9], %f1;
 GPF_DONE:
     ret;
 }
 
 // ============================================================================
-// 11a. Global Pool Backward dx: total_x = batch * c * hw
+// 11a. Global Pool Backward dx: total_x = batch * c * hw (u32 div)
 // ============================================================================
 .visible .entry ochre_gpool_bwd_dx_f32(
     .param .u64 p_dg,
@@ -1054,8 +1152,8 @@ GPF_DONE:
 )
 {
     .reg .pred %p<3>;
-    .reg .b32 %r<5>;
-    .reg .b64 %rd<16>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<9>;
     .reg .f32 %f<4>;
 
     mov.u32 %r1, %ctaid.x;
@@ -1070,48 +1168,55 @@ GPF_DONE:
     ld.param.u64 %rd3, [p_c];
     ld.param.u64 %rd4, [p_hw];
     ld.param.u64 %rd5, [p_s_dim];
-    div.u64 %rd6, %rd1, %rd4;      // bc
-    rem.u64 %rd7, %rd1, %rd4;      // p
-    div.u64 %rd8, %rd6, %rd3;      // b
-    rem.u64 %rd9, %rd6, %rd3;      // ch
+    cvt.u32.u64 %r4, %rd3;         // c
+    cvt.u32.u64 %r5, %rd4;         // hw
+    cvt.u32.u64 %r6, %rd5;         // s_dim
 
-    shl.b64 %rd10, %rd3, 1;
-    add.u64 %rd10, %rd10, %rd5;    // g_dim = 2*c + s_dim
-    mul.lo.u64 %rd11, %rd8, %rd10; // b * g_dim
-    add.u64 %rd12, %rd11, %rd9;    // b*g_dim + ch
-    shl.b64 %rd12, %rd12, 2;
-    ld.param.u64 %rd13, [p_dg];
-    add.u64 %rd14, %rd13, %rd12;
-    ld.global.nc.f32 %f1, [%rd14]; // dg_avg
-    cvt.rn.f32.u64 %f2, %rd4;
+    div.u32 %r7, %r1, %r5;         // bc
+    mul.lo.u32 %r15, %r7, %r5;
+    sub.u32 %r8, %r1, %r15;        // p
+    div.u32 %r9, %r7, %r4;         // b
+    mul.lo.u32 %r15, %r9, %r4;
+    sub.u32 %r10, %r7, %r15;       // ch
+
+    shl.b32 %r11, %r4, 1;
+    add.u32 %r11, %r11, %r6;       // g_dim = 2*c + s_dim
+    mul.lo.u32 %r12, %r9, %r11;    // b * g_dim
+    add.u32 %r13, %r12, %r10;      // b*g_dim + ch
+    cvt.u64.u32 %rd6, %r13;
+    shl.b64 %rd6, %rd6, 2;
+    ld.param.u64 %rd7, [p_dg];
+    add.u64 %rd8, %rd7, %rd6;
+    ld.global.nc.f32 %f1, [%rd8];  // dg_avg
+    cvt.rn.f32.u32 %f2, %r5;
     div.rn.f32 %f1, %f1, %f2;      // d_avg / hw
 
-    ld.param.u64 %rd15, [p_argmax];
-    shl.b64 %rd12, %rd6, 2;
-    add.u64 %rd15, %rd15, %rd12;
-    ld.global.nc.u32 %r4, [%rd15];
-    cvt.u64.u32 %rd15, %r4;
-    setp.ne.u64 %p2, %rd7, %rd15;
+    ld.param.u64 %rd8, [p_argmax];
+    cvt.u64.u32 %rd6, %r7;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd8, %rd8, %rd6;
+    ld.global.nc.u32 %r14, [%rd8];
+    setp.ne.u32 %p2, %r8, %r14;
     @%p2 bra GPBX_STORE;
 
-    add.u64 %rd12, %rd11, %rd3;
-    add.u64 %rd12, %rd12, %rd9;    // b*g_dim + c + ch
-    shl.b64 %rd12, %rd12, 2;
-    add.u64 %rd14, %rd13, %rd12;
-    ld.global.nc.f32 %f3, [%rd14]; // dg_max
+    add.u32 %r13, %r13, %r4;       // b*g_dim + c + ch
+    cvt.u64.u32 %rd6, %r13;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd8, %rd7, %rd6;
+    ld.global.nc.f32 %f3, [%rd8];  // dg_max
     add.f32 %f1, %f1, %f3;
 
 GPBX_STORE:
-    shl.b64 %rd12, %rd1, 2;
-    ld.param.u64 %rd14, [p_dx];
-    add.u64 %rd14, %rd14, %rd12;
-    st.global.f32 [%rd14], %f1;
+    shl.b64 %rd6, %rd1, 2;
+    ld.param.u64 %rd8, [p_dx];
+    add.u64 %rd8, %rd8, %rd6;
+    st.global.f32 [%rd8], %f1;
 GPBX_DONE:
     ret;
 }
 
 // ============================================================================
-// 11b. Global Pool Backward ds: total_s = batch * s_dim
+// 11b. Global Pool Backward ds: total_s = batch * s_dim (u32 div)
 // ============================================================================
 .visible .entry ochre_gpool_bwd_ds_f32(
     .param .u64 p_dg,
@@ -1122,8 +1227,8 @@ GPBX_DONE:
 )
 {
     .reg .pred %p<2>;
-    .reg .b32 %r<4>;
-    .reg .b64 %rd<12>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<7>;
     .reg .f32 %f1;
 
     mov.u32 %r1, %ctaid.x;
@@ -1137,22 +1242,25 @@ GPBX_DONE:
 
     ld.param.u64 %rd3, [p_c];
     ld.param.u64 %rd4, [p_s_dim];
-    div.u64 %rd5, %rd1, %rd4;      // b
-    rem.u64 %rd6, %rd1, %rd4;      // s
-    shl.b64 %rd7, %rd3, 1;         // 2*c
-    add.u64 %rd8, %rd7, %rd4;      // g_dim
-    mul.lo.u64 %rd9, %rd5, %rd8;
-    add.u64 %rd9, %rd9, %rd7;
-    add.u64 %rd9, %rd9, %rd6;      // b*g_dim + 2*c + s
-    shl.b64 %rd9, %rd9, 2;
-    ld.param.u64 %rd10, [p_dg];
-    add.u64 %rd10, %rd10, %rd9;
-    ld.global.f32 %f1, [%rd10];
+    cvt.u32.u64 %r4, %rd3;         // c
+    cvt.u32.u64 %r5, %rd4;         // s_dim
+    div.u32 %r6, %r1, %r5;         // b
+    mul.lo.u32 %r11, %r6, %r5;
+    sub.u32 %r7, %r1, %r11;        // s
+    shl.b32 %r8, %r4, 1;           // 2*c
+    add.u32 %r9, %r8, %r5;         // g_dim
+    mad.lo.u32 %r10, %r6, %r9, %r8;
+    add.u32 %r10, %r10, %r7;       // b*g_dim + 2*c + s
+    cvt.u64.u32 %rd5, %r10;
+    shl.b64 %rd5, %rd5, 2;
+    ld.param.u64 %rd6, [p_dg];
+    add.u64 %rd6, %rd6, %rd5;
+    ld.global.nc.f32 %f1, [%rd6];
 
-    shl.b64 %rd11, %rd1, 2;
-    ld.param.u64 %rd10, [p_ds];
-    add.u64 %rd10, %rd10, %rd11;
-    st.global.f32 [%rd10], %f1;
+    shl.b64 %rd5, %rd1, 2;
+    ld.param.u64 %rd6, [p_ds];
+    add.u64 %rd6, %rd6, %rd5;
+    st.global.f32 [%rd6], %f1;
 GPBS_DONE:
     ret;
 }
@@ -3907,5 +4015,9 @@ mod tests {
                 "Missing PTX entry {name} in OCHRE_SPATIAL_PTX"
             );
         }
+        assert!(
+            !OCHRE_SPATIAL_PTX.contains("div.u64") && !OCHRE_SPATIAL_PTX.contains("rem.u64"),
+            "OCHRE_SPATIAL_PTX must not emit slow 64-bit integer divisions"
+        );
     }
 }
