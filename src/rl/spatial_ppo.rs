@@ -33,6 +33,16 @@ pub struct SpatialPpoMetrics {
     pub approx_kl: f32,
 }
 
+/// Summary diagnostics returned by `SpatialPPO::bc_update` (Behavioral Cloning warmstart).
+#[derive(Clone, Debug)]
+pub struct SpatialBcMetrics {
+    pub type_loss: f32,
+    pub xy_loss: f32,
+    pub vf_loss: f32,
+    pub type_acc: f32,
+    pub xy_acc: f32,
+}
+
 /// Numerically stable masked softmax + log-softmax + entropy over a single distribution row.
 fn masked_categorical(logits: &[f32], mask: &[bool]) -> (Vec<f32>, Vec<f32>, f32, bool) {
     let n = logits.len();
@@ -367,8 +377,6 @@ impl SpatialPPO {
         let n_act = self.net.num_actions;
         let n_slots = self.net.num_spatial_slots;
         let hw = self.net.grid_size * self.net.grid_size;
-        let grid_stride = self.net.in_channels * hw;
-        let sc_stride = self.net.scalar_dim;
         if type_masks.len() != total * n_act
             || spatial_masks.len() != total * n_slots * hw
             || act_types.len() != total
@@ -420,7 +428,13 @@ impl SpatialPPO {
         }
 
         // 2) Shuffled minibatch PPO updates
-        let mut indices: Vec<usize> = (0..total).collect();
+        let epoch_orders = self.build_epoch_orders(total, self.n_epochs);
+        let spatial_action_offset = self.spatial_action_offset;
+        let clip_range = self.clip_range;
+        let vf_coef = self.vf_coef;
+        let ent_type_coef = self.ent_type_coef;
+        let ent_xy_coef = self.ent_xy_coef;
+
         let mut pi_sum = 0.0f64;
         let mut vf_sum = 0.0f64;
         let mut et_sum = 0.0f64;
@@ -428,149 +442,330 @@ impl SpatialPPO {
         let mut kl_sum = 0.0f64;
         let mut mb_count = 0usize;
 
-        // Pre-generate shuffled epoch minibatch index order so CPU and CUDA follow identical schedules.
-        let mut epoch_orders: Vec<Vec<usize>> = Vec::with_capacity(self.n_epochs);
-        for _ in 0..self.n_epochs {
+        self.run_minibatch_epochs(
+            grids_u8,
+            scalars,
+            &epoch_orders,
+            |chunk, out, d_type_logits, d_spatial_logits, d_values| {
+                let bsz = chunk.len();
+                let inv_b = 1.0f32 / (bsz as f32);
+                let mut mb_pi = 0.0f64;
+                let mut mb_vf = 0.0f64;
+                let mut mb_et = 0.0f64;
+                let mut mb_ex = 0.0f64;
+                let mut mb_kl = 0.0f64;
+
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let act_t = act_types[idx];
+                    let xy = xy_flats[idx];
+                    let adv = advantages[idx];
+                    let ret = returns[idx];
+                    let old_lp = old_log_probs[idx];
+
+                    let t_logits = &out.type_logits[bi * n_act..(bi + 1) * n_act];
+                    let t_mask = &type_masks[idx * n_act..(idx + 1) * n_act];
+                    let (t_probs, t_logp, ent_t, _) = masked_categorical(t_logits, t_mask);
+
+                    let is_spatial = act_t >= spatial_action_offset;
+                    let (s_probs, s_logp, ent_xy, s_valid, slot) = if is_spatial {
+                        let sl = act_t - spatial_action_offset;
+                        let s_off = (bi * n_slots + sl) * hw;
+                        let m_off = (idx * n_slots + sl) * hw;
+                        let (sp, slp, se, sv) = masked_categorical(
+                            &out.spatial_logits[s_off..s_off + hw],
+                            &spatial_masks[m_off..m_off + hw],
+                        );
+                        (sp, slp, se, sv, sl)
+                    } else {
+                        (Vec::new(), Vec::new(), 0.0, false, 0)
+                    };
+
+                    let new_lp = t_logp[act_t] + if s_valid { s_logp[xy] } else { 0.0 };
+                    let log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0);
+                    let ratio = log_ratio.exp();
+
+                    let unclipped = -adv * ratio;
+                    let clipped_ratio = ratio.clamp(1.0 - clip_range, 1.0 + clip_range);
+                    let clipped = -adv * clipped_ratio;
+                    let pi_loss = unclipped.max(clipped);
+
+                    // Exact subgradient of max(-adv * r, -adv * clamp(r)) w.r.t. log_prob
+                    let use_unclipped = if adv >= 0.0 {
+                        ratio <= 1.0 + clip_range
+                    } else {
+                        ratio >= 1.0 - clip_range
+                    };
+                    let d_logp = if use_unclipped {
+                        (-adv * ratio) * inv_b
+                    } else {
+                        0.0
+                    };
+
+                    // Type head logits gradient (policy + entropy)
+                    let dt_row = &mut d_type_logits[bi * n_act..(bi + 1) * n_act];
+                    let ent_t_scale = -ent_type_coef * inv_b;
+                    for i in 0..n_act {
+                        if !t_mask[i] {
+                            continue;
+                        }
+                        let ind = if i == act_t { 1.0 } else { 0.0 };
+                        let mut g = d_logp * (ind - t_probs[i]);
+                        if t_probs[i] > 1e-30 {
+                            g += ent_t_scale * (-t_probs[i] * (t_logp[i] + ent_t));
+                        }
+                        dt_row[i] = g;
+                    }
+
+                    // Spatial head logits gradient (only for chosen spatial slot when valid)
+                    if s_valid {
+                        let s_off = (bi * n_slots + slot) * hw;
+                        let m_off = (idx * n_slots + slot) * hw;
+                        let ds_row = &mut d_spatial_logits[s_off..s_off + hw];
+                        let s_mask = &spatial_masks[m_off..m_off + hw];
+                        let ent_x_scale = -ent_xy_coef * inv_b;
+                        for i in 0..hw {
+                            if !s_mask[i] {
+                                continue;
+                            }
+                            let ind = if i == xy { 1.0 } else { 0.0 };
+                            let mut g = d_logp * (ind - s_probs[i]);
+                            if s_probs[i] > 1e-30 {
+                                g += ent_x_scale * (-s_probs[i] * (s_logp[i] + ent_xy));
+                            }
+                            ds_row[i] = g;
+                        }
+                    }
+
+                    // Value head gradient: 0.5 * vf_coef * (v - ret)^2 / B
+                    let v_err = out.values[bi] - ret;
+                    d_values[bi] = vf_coef * v_err * inv_b;
+
+                    mb_pi += f64::from(pi_loss);
+                    mb_vf += 0.5 * f64::from(v_err * v_err);
+                    mb_et += f64::from(ent_t);
+                    mb_ex += f64::from(ent_xy);
+                    mb_kl += f64::from((ratio - 1.0) - log_ratio);
+                }
+
+                let denom = bsz as f64;
+                pi_sum += mb_pi / denom;
+                vf_sum += mb_vf / denom;
+                et_sum += mb_et / denom;
+                ex_sum += mb_ex / denom;
+                kl_sum += mb_kl / denom;
+                mb_count += 1;
+            },
+        )?;
+
+        self.total_updates = self.total_updates.saturating_add(1);
+        let denom = mb_count.max(1) as f64;
+        Ok(SpatialPpoMetrics {
+            pi_loss: (pi_sum / denom) as f32,
+            vf_loss: (vf_sum / denom) as f32,
+            ent_type: (et_sum / denom) as f32,
+            ent_xy: (ex_sum / denom) as f32,
+            approx_kl: (kl_sum / denom) as f32,
+        })
+    }
+
+    /// Runs supervised Behavioral Cloning (masked cross-entropy + optional critic MSE) over expert demonstrations
+    /// on CPU or VRAM-resident CUDA (`SpatialUNet` + AdamW) (＾▽＾).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bc_update(
+        &mut self,
+        grids_u8: &[u8],
+        scalars: &[f32],
+        type_masks: &[bool],
+        spatial_masks: &[bool],
+        target_act_types: &[usize],
+        target_xy_flats: &[usize],
+        target_values: Option<&[f32]>,
+        n_epochs: usize,
+        spatial_loss_weight: f32,
+        value_loss_weight: f32,
+    ) -> OchreResult<SpatialBcMetrics> {
+        let total = target_act_types.len();
+        if total == 0 || n_epochs == 0 {
+            return Err(OchreError::InvalidParameter(
+                "SpatialPPO bc_update requires at least 1 sample and n_epochs >= 1 ( >_< )"
+                    .to_string(),
+            ));
+        }
+        self.validate_batch_inputs(grids_u8.len(), scalars.len(), total)?;
+        let n_act = self.net.num_actions;
+        let n_slots = self.net.num_spatial_slots;
+        let hw = self.net.grid_size * self.net.grid_size;
+        if type_masks.len() != total * n_act
+            || spatial_masks.len() != total * n_slots * hw
+            || target_xy_flats.len() != total
+            || target_values.is_some_and(|tv| tv.len() != total)
+        {
+            return Err(OchreError::InvalidParameter(
+                "SpatialPPO bc_update array lengths do not match batch size ( >_< )".to_string(),
+            ));
+        }
+
+        let epoch_orders = self.build_epoch_orders(total, n_epochs);
+        let spatial_action_offset = self.spatial_action_offset;
+        let mut type_loss_sum = 0.0f64;
+        let mut xy_loss_sum = 0.0f64;
+        let mut vf_loss_sum = 0.0f64;
+        let mut type_hits = 0usize;
+        let mut type_total = 0usize;
+        let mut xy_hits = 0usize;
+        let mut xy_total = 0usize;
+
+        self.run_minibatch_epochs(
+            grids_u8,
+            scalars,
+            &epoch_orders,
+            |chunk, out, d_type_logits, d_spatial_logits, d_values| {
+                let bsz = chunk.len();
+                let inv_b = 1.0f32 / (bsz as f32);
+
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let act_t = target_act_types[idx].min(n_act - 1);
+                    let xy = target_xy_flats[idx].min(hw - 1);
+
+                    let t_logits = &out.type_logits[bi * n_act..(bi + 1) * n_act];
+                    let t_mask = &type_masks[idx * n_act..(idx + 1) * n_act];
+                    let (t_probs, t_logp, _, t_valid) = masked_categorical(t_logits, t_mask);
+
+                    if t_valid && t_mask[act_t] {
+                        type_loss_sum += f64::from(-t_logp[act_t]);
+                        let mut best_a = act_t;
+                        let mut best_v = f32::NEG_INFINITY;
+                        for i in 0..n_act {
+                            if t_mask[i] && t_logits[i] > best_v {
+                                best_v = t_logits[i];
+                                best_a = i;
+                            }
+                        }
+                        if best_a == act_t {
+                            type_hits += 1;
+                        }
+                        type_total += 1;
+
+                        let dt_row = &mut d_type_logits[bi * n_act..(bi + 1) * n_act];
+                        for i in 0..n_act {
+                            if !t_mask[i] {
+                                continue;
+                            }
+                            let ind = if i == act_t { 1.0 } else { 0.0 };
+                            dt_row[i] = (t_probs[i] - ind) * inv_b;
+                        }
+                    }
+
+                    if act_t >= spatial_action_offset {
+                        let slot = act_t - spatial_action_offset;
+                        if slot < n_slots {
+                            let s_off = (bi * n_slots + slot) * hw;
+                            let m_off = (idx * n_slots + slot) * hw;
+                            let s_logits = &out.spatial_logits[s_off..s_off + hw];
+                            let s_mask = &spatial_masks[m_off..m_off + hw];
+                            let (s_probs, s_logp, _, s_valid) =
+                                masked_categorical(s_logits, s_mask);
+
+                            if s_valid && s_mask[xy] {
+                                xy_loss_sum += f64::from(-s_logp[xy]);
+                                let mut best_xy = xy;
+                                let mut best_sv = f32::NEG_INFINITY;
+                                for i in 0..hw {
+                                    if s_mask[i] && s_logits[i] > best_sv {
+                                        best_sv = s_logits[i];
+                                        best_xy = i;
+                                    }
+                                }
+                                if best_xy == xy {
+                                    xy_hits += 1;
+                                }
+                                xy_total += 1;
+
+                                let ds_row = &mut d_spatial_logits[s_off..s_off + hw];
+                                let scale = spatial_loss_weight * inv_b;
+                                for i in 0..hw {
+                                    if !s_mask[i] {
+                                        continue;
+                                    }
+                                    let ind = if i == xy { 1.0 } else { 0.0 };
+                                    ds_row[i] = (s_probs[i] - ind) * scale;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(tv) = target_values {
+                        let v_err = out.values[bi] - tv[idx];
+                        d_values[bi] = value_loss_weight * v_err * inv_b;
+                        vf_loss_sum += 0.5 * f64::from(v_err * v_err);
+                    }
+                }
+            },
+        )?;
+
+        self.total_updates = self.total_updates.saturating_add(1);
+        let t_den = type_total.max(1) as f64;
+        let x_den = xy_total.max(1) as f64;
+        let v_den = (total * n_epochs).max(1) as f64;
+        Ok(SpatialBcMetrics {
+            type_loss: (type_loss_sum / t_den) as f32,
+            xy_loss: (xy_loss_sum / x_den) as f32,
+            vf_loss: if target_values.is_some() {
+                (vf_loss_sum / v_den) as f32
+            } else {
+                0.0
+            },
+            type_acc: (type_hits as f64 / t_den) as f32,
+            xy_acc: if xy_total > 0 {
+                (xy_hits as f64 / x_den) as f32
+            } else {
+                0.0
+            },
+        })
+    }
+
+    fn build_epoch_orders(&mut self, total: usize, n_epochs: usize) -> Vec<Vec<usize>> {
+        let mut indices: Vec<usize> = (0..total).collect();
+        let mut epoch_orders = Vec::with_capacity(n_epochs);
+        for _ in 0..n_epochs {
             for i in (1..total).rev() {
                 let j = (self.rng.next_u64() as usize) % (i + 1);
                 indices.swap(i, j);
             }
             epoch_orders.push(indices.clone());
         }
+        epoch_orders
+    }
 
-        let spatial_action_offset = self.spatial_action_offset;
-        let clip_range = self.clip_range;
-        let vf_coef = self.vf_coef;
-        let ent_type_coef = self.ent_type_coef;
-        let ent_xy_coef = self.ent_xy_coef;
+    /// Executes shuffled minibatch forward + custom loss/gradient callback + backward + clipped AdamW
+    /// on VRAM-resident CUDA (when available) or CPU.
+    fn run_minibatch_epochs<F>(
+        &mut self,
+        grids_u8: &[u8],
+        scalars: &[f32],
+        epoch_orders: &[Vec<usize>],
+        mut on_minibatch: F,
+    ) -> OchreResult<()>
+    where
+        F: FnMut(
+            &[usize],
+            &crate::rl::spatial_unet::SpatialUNetOutput,
+            &mut [f32],
+            &mut [f32],
+            &mut [f32],
+        ),
+    {
+        let n_act = self.net.num_actions;
+        let n_slots = self.net.num_spatial_slots;
+        let hw = self.net.grid_size * self.net.grid_size;
+        let grid_stride = self.net.in_channels * hw;
+        let sc_stride = self.net.scalar_dim;
+        let total = epoch_orders.first().map_or(0, Vec::len);
 
-        let compute_ppo_loss_grads = |chunk: &[usize],
-                                      out: &crate::rl::spatial_unet::SpatialUNetOutput,
-                                      d_type_logits: &mut [f32],
-                                      d_spatial_logits: &mut [f32],
-                                      d_values: &mut [f32]|
-         -> (f64, f64, f64, f64, f64) {
-            let bsz = chunk.len();
-            let inv_b = 1.0f32 / (bsz as f32);
-            let mut mb_pi = 0.0f64;
-            let mut mb_vf = 0.0f64;
-            let mut mb_et = 0.0f64;
-            let mut mb_ex = 0.0f64;
-            let mut mb_kl = 0.0f64;
-
-            for (bi, &idx) in chunk.iter().enumerate() {
-                let act_t = act_types[idx];
-                let xy = xy_flats[idx];
-                let adv = advantages[idx];
-                let ret = returns[idx];
-                let old_lp = old_log_probs[idx];
-
-                let t_logits = &out.type_logits[bi * n_act..(bi + 1) * n_act];
-                let t_mask = &type_masks[idx * n_act..(idx + 1) * n_act];
-                let (t_probs, t_logp, ent_t, _) = masked_categorical(t_logits, t_mask);
-
-                let is_spatial = act_t >= spatial_action_offset;
-                let (s_probs, s_logp, ent_xy, s_valid, slot) = if is_spatial {
-                    let sl = act_t - spatial_action_offset;
-                    let s_off = (bi * n_slots + sl) * hw;
-                    let m_off = (idx * n_slots + sl) * hw;
-                    let (sp, slp, se, sv) = masked_categorical(
-                        &out.spatial_logits[s_off..s_off + hw],
-                        &spatial_masks[m_off..m_off + hw],
-                    );
-                    (sp, slp, se, sv, sl)
-                } else {
-                    (Vec::new(), Vec::new(), 0.0, false, 0)
-                };
-
-                let new_lp = t_logp[act_t] + if s_valid { s_logp[xy] } else { 0.0 };
-                let log_ratio = (new_lp - old_lp).clamp(-20.0, 20.0);
-                let ratio = log_ratio.exp();
-
-                let unclipped = -adv * ratio;
-                let clipped_ratio = ratio.clamp(1.0 - clip_range, 1.0 + clip_range);
-                let clipped = -adv * clipped_ratio;
-                let pi_loss = unclipped.max(clipped);
-
-                // Exact subgradient of max(-adv * r, -adv * clamp(r)) w.r.t. log_prob
-                let use_unclipped = if adv >= 0.0 {
-                    ratio <= 1.0 + clip_range
-                } else {
-                    ratio >= 1.0 - clip_range
-                };
-                let d_logp = if use_unclipped {
-                    (-adv * ratio) * inv_b
-                } else {
-                    0.0
-                };
-
-                // Type head logits gradient (policy + entropy)
-                let dt_row = &mut d_type_logits[bi * n_act..(bi + 1) * n_act];
-                let ent_t_scale = -ent_type_coef * inv_b;
-                for i in 0..n_act {
-                    if !t_mask[i] {
-                        continue;
-                    }
-                    let ind = if i == act_t { 1.0 } else { 0.0 };
-                    let mut g = d_logp * (ind - t_probs[i]);
-                    if t_probs[i] > 1e-30 {
-                        g += ent_t_scale * (-t_probs[i] * (t_logp[i] + ent_t));
-                    }
-                    dt_row[i] = g;
-                }
-
-                // Spatial head logits gradient (only for chosen spatial slot when valid)
-                if s_valid {
-                    let s_off = (bi * n_slots + slot) * hw;
-                    let m_off = (idx * n_slots + slot) * hw;
-                    let ds_row = &mut d_spatial_logits[s_off..s_off + hw];
-                    let s_mask = &spatial_masks[m_off..m_off + hw];
-                    let ent_x_scale = -ent_xy_coef * inv_b;
-                    for i in 0..hw {
-                        if !s_mask[i] {
-                            continue;
-                        }
-                        let ind = if i == xy { 1.0 } else { 0.0 };
-                        let mut g = d_logp * (ind - s_probs[i]);
-                        if s_probs[i] > 1e-30 {
-                            g += ent_x_scale * (-s_probs[i] * (s_logp[i] + ent_xy));
-                        }
-                        ds_row[i] = g;
-                    }
-                }
-
-                // Value head gradient: 0.5 * vf_coef * (v - ret)^2 / B
-                let v_err = out.values[bi] - ret;
-                d_values[bi] = vf_coef * v_err * inv_b;
-
-                mb_pi += f64::from(pi_loss);
-                mb_vf += 0.5 * f64::from(v_err * v_err);
-                mb_et += f64::from(ent_t);
-                mb_ex += f64::from(ent_xy);
-                mb_kl += f64::from((ratio - 1.0) - log_ratio);
-            }
-
-            let denom = bsz as f64;
-            (
-                mb_pi / denom,
-                mb_vf / denom,
-                mb_et / denom,
-                mb_ex / denom,
-                mb_kl / denom,
-            )
-        };
-
-        let mut used_cuda_vram = false;
         #[cfg(feature = "cuda-dynamic")]
         if let DeviceType::Gpu(gpu_id) = self.net.device {
             let max_bs = self.batch_size.min(total);
             let (mut opt_step, mut opt_m, mut opt_v) = self.opt.export_state();
-            let mut cuda_pi = 0.0f64;
-            let mut cuda_vf = 0.0f64;
-            let mut cuda_et = 0.0f64;
-            let mut cuda_ex = 0.0f64;
-            let mut cuda_kl = 0.0f64;
-            let mut cuda_mb = 0usize;
             let mut mb_grids = vec![0.0f32; max_bs * grid_stride];
             let mut mb_scalars = vec![0.0f32; max_bs * sc_stride];
 
@@ -588,7 +783,7 @@ impl SpatialPPO {
                 self.max_grad_norm,
                 max_bs,
                 |run_mb| {
-                    for order in &epoch_orders {
+                    for order in epoch_orders {
                         for chunk in order.chunks(self.batch_size) {
                             let bsz = chunk.len();
                             for (bi, &idx) in chunk.iter().enumerate() {
@@ -606,14 +801,7 @@ impl SpatialPPO {
                                 &mb_scalars[..bsz * sc_stride],
                                 bsz,
                                 &mut |out, d_t, d_s, d_v| {
-                                    let (p, v, et, ex, kl) =
-                                        compute_ppo_loss_grads(chunk, out, d_t, d_s, d_v);
-                                    cuda_pi += p;
-                                    cuda_vf += v;
-                                    cuda_et += et;
-                                    cuda_ex += ex;
-                                    cuda_kl += kl;
-                                    cuda_mb += 1;
+                                    on_minibatch(chunk, out, d_t, d_s, d_v);
                                 },
                             )?;
                         }
@@ -623,13 +811,7 @@ impl SpatialPPO {
             ) {
                 Some(Ok(())) => {
                     self.opt.restore_state(opt_step, &opt_m, &opt_v);
-                    pi_sum = cuda_pi;
-                    vf_sum = cuda_vf;
-                    et_sum = cuda_et;
-                    ex_sum = cuda_ex;
-                    kl_sum = cuda_kl;
-                    mb_count = cuda_mb;
-                    used_cuda_vram = true;
+                    return Ok(());
                 }
                 Some(Err(e)) if std::env::var_os("OCHREML_DEBUG").is_some() => {
                     eprintln!("[ochreml] SpatialPPO CUDA train fallback to CPU: {e}");
@@ -638,66 +820,48 @@ impl SpatialPPO {
             }
         }
 
-        if !used_cuda_vram {
-            for order in &epoch_orders {
-                for chunk in order.chunks(self.batch_size) {
-                    let bsz = chunk.len();
-                    let mut mb_grids = vec![0.0f32; bsz * grid_stride];
-                    let mut mb_scalars = vec![0.0f32; bsz * sc_stride];
-                    for (bi, &idx) in chunk.iter().enumerate() {
-                        let src_g = &grids_u8[idx * grid_stride..(idx + 1) * grid_stride];
-                        let dst_g = &mut mb_grids[bi * grid_stride..(bi + 1) * grid_stride];
-                        for (d, &s) in dst_g.iter_mut().zip(src_g.iter()) {
-                            *d = f32::from(s) * (1.0 / 255.0);
-                        }
-                        mb_scalars[bi * sc_stride..(bi + 1) * sc_stride]
-                            .copy_from_slice(&scalars[idx * sc_stride..(idx + 1) * sc_stride]);
+        for order in epoch_orders {
+            for chunk in order.chunks(self.batch_size) {
+                let bsz = chunk.len();
+                let mut mb_grids = vec![0.0f32; bsz * grid_stride];
+                let mut mb_scalars = vec![0.0f32; bsz * sc_stride];
+                for (bi, &idx) in chunk.iter().enumerate() {
+                    let src_g = &grids_u8[idx * grid_stride..(idx + 1) * grid_stride];
+                    let dst_g = &mut mb_grids[bi * grid_stride..(bi + 1) * grid_stride];
+                    for (d, &s) in dst_g.iter_mut().zip(src_g.iter()) {
+                        *d = f32::from(s) * (1.0 / 255.0);
                     }
-
-                    let (out, cache) = self.net.forward_train(&mb_grids, &mb_scalars, bsz)?;
-                    let mut d_type_logits = vec![0.0f32; bsz * n_act];
-                    let mut d_spatial_logits = vec![0.0f32; bsz * n_slots * hw];
-                    let mut d_values = vec![0.0f32; bsz];
-
-                    let (mb_pi, mb_vf, mb_et, mb_ex, mb_kl) = compute_ppo_loss_grads(
-                        chunk,
-                        &out,
-                        &mut d_type_logits,
-                        &mut d_spatial_logits,
-                        &mut d_values,
-                    );
-
-                    let mut grads =
-                        self.net
-                            .backward(&d_type_logits, &d_spatial_logits, &d_values, &cache)?;
-                    if self.max_grad_norm > 0.0 {
-                        let mut g_refs: Vec<&mut [f32]> =
-                            grads.iter_mut().map(|g| g.as_mut_slice()).collect();
-                        clip_grad_norm_(&mut g_refs, self.max_grad_norm);
-                    }
-                    let mut p_refs = self.net.param_slices_mut();
-                    let g_immut: Vec<&[f32]> = grads.iter().map(|g| g.as_slice()).collect();
-                    self.opt.step_slices(&mut p_refs, &g_immut)?;
-
-                    pi_sum += mb_pi;
-                    vf_sum += mb_vf;
-                    et_sum += mb_et;
-                    ex_sum += mb_ex;
-                    kl_sum += mb_kl;
-                    mb_count += 1;
+                    mb_scalars[bi * sc_stride..(bi + 1) * sc_stride]
+                        .copy_from_slice(&scalars[idx * sc_stride..(idx + 1) * sc_stride]);
                 }
+
+                let (out, cache) = self.net.forward_train(&mb_grids, &mb_scalars, bsz)?;
+                let mut d_type_logits = vec![0.0f32; bsz * n_act];
+                let mut d_spatial_logits = vec![0.0f32; bsz * n_slots * hw];
+                let mut d_values = vec![0.0f32; bsz];
+
+                on_minibatch(
+                    chunk,
+                    &out,
+                    &mut d_type_logits,
+                    &mut d_spatial_logits,
+                    &mut d_values,
+                );
+
+                let mut grads =
+                    self.net
+                        .backward(&d_type_logits, &d_spatial_logits, &d_values, &cache)?;
+                if self.max_grad_norm > 0.0 {
+                    let mut g_refs: Vec<&mut [f32]> =
+                        grads.iter_mut().map(|g| g.as_mut_slice()).collect();
+                    clip_grad_norm_(&mut g_refs, self.max_grad_norm);
+                }
+                let mut p_refs = self.net.param_slices_mut();
+                let g_immut: Vec<&[f32]> = grads.iter().map(|g| g.as_slice()).collect();
+                self.opt.step_slices(&mut p_refs, &g_immut)?;
             }
         }
-
-        self.total_updates = self.total_updates.saturating_add(1);
-        let denom = mb_count.max(1) as f64;
-        Ok(SpatialPpoMetrics {
-            pi_loss: (pi_sum / denom) as f32,
-            vf_loss: (vf_sum / denom) as f32,
-            ent_type: (et_sum / denom) as f32,
-            ent_xy: (ex_sum / denom) as f32,
-            approx_kl: (kl_sum / denom) as f32,
-        })
+        Ok(())
     }
 
     fn validate_batch_inputs(
@@ -976,5 +1140,99 @@ mod tests {
         assert_eq!(a1.act_types, a2.act_types);
         assert_eq!(a1.xy_flats, a2.xy_flats);
         assert!((a1.values[0] - a2.values[0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_spatial_ppo_bc_update_reduces_loss_and_learns_expert() {
+        let mut agent = SpatialPPO::new(
+            4,
+            8,
+            6,
+            5,
+            3,
+            8,
+            5e-3,
+            0.0,
+            0.99,
+            0.95,
+            0.2,
+            0.5,
+            0.01,
+            0.001,
+            1.0,
+            2,
+            4,
+            99,
+            DeviceType::Cpu,
+        )
+        .unwrap();
+
+        let n = 8usize;
+        let hw = 64usize;
+        let mut grids_u8 = vec![0u8; n * 4 * hw];
+        let mut scalars = vec![0.0f32; n * 6];
+        let mut target_acts = vec![0usize; n];
+        let mut target_xys = vec![0usize; n];
+        let mut target_vals = vec![0.0f32; n];
+
+        for b in 0..n {
+            let cls = b % 2;
+            let fill = if cls == 0 { 40u8 } else { 220u8 };
+            grids_u8[b * 4 * hw..(b + 1) * 4 * hw].fill(fill);
+            scalars[b * 6] = if cls == 0 { -1.0 } else { 1.0 };
+            target_acts[b] = if cls == 0 { 2 } else { 4 };
+            target_xys[b] = if cls == 0 { 9 } else { 54 };
+            target_vals[b] = if cls == 0 { 1.5 } else { 4.5 };
+        }
+        let type_masks = vec![true; n * 5];
+        let spatial_masks = vec![true; n * 3 * hw];
+
+        let m1 = agent
+            .bc_update(
+                &grids_u8,
+                &scalars,
+                &type_masks,
+                &spatial_masks,
+                &target_acts,
+                &target_xys,
+                Some(&target_vals),
+                2,
+                1.0,
+                0.5,
+            )
+            .unwrap();
+        let m2 = agent
+            .bc_update(
+                &grids_u8,
+                &scalars,
+                &type_masks,
+                &spatial_masks,
+                &target_acts,
+                &target_xys,
+                Some(&target_vals),
+                12,
+                1.0,
+                0.5,
+            )
+            .unwrap();
+
+        assert!(m2.type_loss < m1.type_loss);
+        assert!(m2.xy_loss < m1.xy_loss);
+        assert!(m2.vf_loss < m1.vf_loss);
+
+        // Verify post-BC deterministic accuracy on the expert batch
+        let pred = agent
+            .act_batch(&grids_u8, &scalars, &type_masks, &spatial_masks, n, true)
+            .unwrap();
+        let hits = pred
+            .act_types
+            .iter()
+            .zip(target_acts.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        assert!(
+            hits * 4 >= n * 3,
+            "expected >=75% post-BC type accuracy, got {hits}/{n}"
+        );
     }
 }

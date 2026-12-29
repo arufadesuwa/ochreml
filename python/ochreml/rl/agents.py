@@ -1180,6 +1180,51 @@ class SpatialPPO:
             "kl": float(approx_kl),
         }
 
+    def bc_update(
+        self,
+        grids_u8: Any,
+        scalars: Any,
+        type_masks: Any,
+        spatial_masks: Any,
+        target_act_types: Any,
+        target_xy_flats: Any,
+        target_values: Optional[Any] = None,
+        n_epochs: int = 4,
+        spatial_loss_weight: float = 1.0,
+        value_loss_weight: float = 0.5,
+    ) -> dict[str, float]:
+        """Run supervised Behavioral Cloning (masked CE + optional critic MSE) on CPU/CUDA (＾▽＾)."""
+        at_list = (
+            [int(v) for v in _flatten_seq(target_act_types)]
+            if isinstance(target_act_types, (list, tuple))
+            else [int(v) for v in target_act_types.reshape(-1).tolist()]
+        )
+        xy_list = (
+            [int(v) for v in _flatten_seq(target_xy_flats)]
+            if isinstance(target_xy_flats, (list, tuple))
+            else [int(v) for v in target_xy_flats.reshape(-1).tolist()]
+        )
+        tv_list = None if target_values is None else to_float_list(target_values)
+        t_loss, xy_loss, vf_loss, t_acc, xy_acc = self._inner.bc_update(
+            _to_u8_bytes(grids_u8),
+            to_float_list(scalars),
+            _to_u8_bytes(type_masks),
+            _to_u8_bytes(spatial_masks),
+            at_list,
+            xy_list,
+            tv_list,
+            int(n_epochs),
+            float(spatial_loss_weight),
+            float(value_loss_weight),
+        )
+        return {
+            "type_loss": float(t_loss),
+            "xy_loss": float(xy_loss),
+            "vf_loss": float(vf_loss),
+            "type_acc": float(t_acc),
+            "xy_acc": float(xy_acc),
+        }
+
     def state_dict(self) -> dict[str, List[float]]:
         """Export ordered parameter dictionary keyed by canonical layer names."""
         return {k: list(v) for k, v in self._inner.named_params()}

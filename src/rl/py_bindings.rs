@@ -2596,6 +2596,43 @@ impl PySpatialPPO {
         Ok((m.pi_loss, m.vf_loss, m.ent_type, m.ent_xy, m.approx_kl))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (grids_u8, scalars, type_masks_u8, spatial_masks_u8, target_act_types, target_xy_flats, target_values=None, n_epochs=4, spatial_loss_weight=1.0, value_loss_weight=0.5))]
+    fn bc_update(
+        &mut self,
+        py: Python<'_>,
+        grids_u8: &[u8],
+        scalars: Vec<f32>,
+        type_masks_u8: &[u8],
+        spatial_masks_u8: &[u8],
+        target_act_types: Vec<usize>,
+        target_xy_flats: Vec<usize>,
+        target_values: Option<Vec<f32>>,
+        n_epochs: usize,
+        spatial_loss_weight: f32,
+        value_loss_weight: f32,
+    ) -> PyResult<(f32, f32, f32, f32, f32)> {
+        let grids_owned = grids_u8.to_vec();
+        let t_masks: Vec<bool> = type_masks_u8.iter().map(|&v| v != 0).collect();
+        let s_masks: Vec<bool> = spatial_masks_u8.iter().map(|&v| v != 0).collect();
+        let agent = &mut self.inner;
+        let m = py.detach(|| {
+            agent.bc_update(
+                &grids_owned,
+                &scalars,
+                &t_masks,
+                &s_masks,
+                &target_act_types,
+                &target_xy_flats,
+                target_values.as_deref(),
+                n_epochs,
+                spatial_loss_weight,
+                value_loss_weight,
+            )
+        })?;
+        Ok((m.type_loss, m.xy_loss, m.vf_loss, m.type_acc, m.xy_acc))
+    }
+
     fn named_params(&self) -> Vec<(String, Vec<f32>)> {
         self.inner
             .net
