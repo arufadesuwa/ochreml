@@ -28,6 +28,7 @@ const CUDA_R_16F: i32 = 2;
 const CUDA_R_16BF: i32 = 14;
 const CUBLAS_COMPUTE_32F: i32 = 68;
 const CUBLAS_GEMM_DEFAULT_TENSOR_OP: i32 = 99;
+const CUBLAS_TF32_TENSOR_OP_MATH: i32 = 3;
 
 const DEFAULT_NN_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 const MIN_CUDA_NN_ELEMENTS: usize = 16_384;
@@ -53,6 +54,7 @@ type FnCuCtxSynchronize = unsafe extern "C" fn() -> CuResult;
 
 type FnCublasCreate = unsafe extern "C" fn(*mut CublasHandle) -> CublasStatus;
 type FnCublasDestroy = unsafe extern "C" fn(CublasHandle) -> CublasStatus;
+type FnCublasSetMathMode = unsafe extern "C" fn(CublasHandle, i32) -> CublasStatus;
 type FnCublasSgemm = unsafe extern "C" fn(
     CublasHandle,
     i32,
@@ -385,6 +387,9 @@ struct NnPtxFuncs {
     muon_norm_scale_f32: CuFunction,
     muon_poly_b_f32: CuFunction,
     muon_apply_f32: CuFunction,
+    cross_entropy_grad_block: CuFunction,
+    row_rmsnorm_block: CuFunction,
+    row_rmsnorm_bwd_dx_block: CuFunction,
 }
 
 const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 8192;
@@ -584,6 +589,7 @@ struct CudaNnRuntime {
     _cublas_lib: Library,
     cublas_create: FnCublasCreate,
     cublas_destroy: FnCublasDestroy,
+    cublas_set_math_mode: Option<FnCublasSetMathMode>,
     cublas_sgemm: FnCublasSgemm,
     cublas_sgemm_strided_batched: Option<FnCublasSgemmStridedBatched>,
     cublas_gemm_ex: Option<FnCublasGemmEx>,
@@ -2614,12 +2620,17 @@ RS_DONE:
 {
     .shared .f32 smem_sq[256];
     .reg .pred %p<3>;
-    .reg .b32 %r<5>;
-    .reg .b64 %rd<10>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<11>;
     .reg .f32 %f<4>;
 
     mov.u32 %r1, %tid.x;
-    cvt.u64.u32 %rd1, %r1;
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %nctaid.x;
+    mad.lo.u32 %r6, %r4, 256, %r1;
+    cvt.u64.u32 %rd1, %r6;
+    mul.lo.u32 %r6, %r5, 256;
+    cvt.u64.u32 %rd10, %r6;        // grid stride
     ld.param.u64 %rd2, [p_n];
     ld.param.u64 %rd3, [p_src];
 
@@ -2631,7 +2642,7 @@ RSQ_LOOP:
     add.u64 %rd5, %rd3, %rd4;
     ld.global.f32 %f2, [%rd5];
     fma.rn.f32 %f1, %f2, %f2, %f1;
-    add.u64 %rd1, %rd1, 256;
+    add.u64 %rd1, %rd1, %rd10;
     bra RSQ_LOOP;
 
 RSQ_REDUCE:
@@ -2664,9 +2675,7 @@ RSQ_WRITE:
     setp.ne.u32 %p1, %r1, 0;
     @%p1 bra RSQ_DONE;
     ld.param.u64 %rd9, [p_accum];
-    ld.global.f32 %f3, [%rd9];
-    add.f32 %f3, %f3, %f1;
-    st.global.f32 [%rd9], %f3;
+    atom.global.add.f32 %f3, [%rd9], %f1;
 RSQ_DONE:
     ret;
 }
@@ -10624,6 +10633,456 @@ MPB_DONE:
 MA_DONE:
     ret;
 }
+
+.visible .entry ochre_cross_entropy_grad_block_f32(
+    .param .u64 p_logits,
+    .param .u64 p_targets,
+    .param .u64 p_dlogits,
+    .param .u64 p_losses,
+    .param .u64 p_rows,
+    .param .u64 p_cols,
+    .param .f32 p_ls,
+    .param .u64 p_ignore,
+    .param .u32 p_has_ignore,
+    .param .f32 p_inv_valid
+)
+{
+    .shared .f32 smem_ceb[256];
+    .reg .pred %p<6>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<18>;
+    .reg .f32 %f<18>;
+
+    mov.u32 %r4, %ctaid.x;         // row r
+    mov.u32 %r1, %tid.x;           // tid in 0..255
+    cvt.u64.u32 %rd1, %r4;
+    ld.param.u64 %rd2, [p_rows];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra CEB_DONE;
+
+    ld.param.u64 %rd3, [p_cols];
+    ld.param.u64 %rd4, [p_targets];
+    shl.b64 %rd5, %rd1, 3;
+    add.u64 %rd4, %rd4, %rd5;
+    ld.global.u64 %rd6, [%rd4];    // target t
+
+    ld.param.u64 %rd7, [p_logits];
+    ld.param.u64 %rd8, [p_dlogits];
+    mul.lo.u64 %rd9, %rd1, %rd3;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd7, %rd7, %rd9;      // logits_row
+    add.u64 %rd8, %rd8, %rd9;      // dlogits_row
+
+    ld.param.u64 %rd10, [p_losses];
+    shl.b64 %rd11, %rd1, 2;
+    add.u64 %rd10, %rd10, %rd11;   // &losses[r]
+
+    cvt.u64.u32 %rd14, %r1;        // tid u64
+    mov.u64 %rd15, smem_ceb;
+    shl.b64 %rd16, %rd14, 2;
+    add.u64 %rd16, %rd15, %rd16;   // &smem_ceb[tid]
+
+    ld.param.u32 %r5, [p_has_ignore];
+    setp.eq.u32 %p2, %r5, 0;
+    @%p2 bra CEB_ACTIVE;
+    ld.param.u64 %rd12, [p_ignore];
+    setp.ne.u64 %p3, %rd6, %rd12;
+    @%p3 bra CEB_ACTIVE;
+
+    // Ignored row: coalesced zero dlogits, thread 0 zeroes loss
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd13, %rd14;
+CEB_ZERO:
+    setp.ge.u64 %p4, %rd13, %rd3;
+    @%p4 bra CEB_ZERO_L;
+    shl.b64 %rd11, %rd13, 2;
+    add.u64 %rd12, %rd8, %rd11;
+    st.global.f32 [%rd12], %f1;
+    add.u64 %rd13, %rd13, 256;
+    bra CEB_ZERO;
+CEB_ZERO_L:
+    setp.ne.u32 %p4, %r1, 0;
+    @%p4 bra CEB_DONE;
+    st.global.f32 [%rd10], %f1;
+    bra CEB_DONE;
+
+CEB_ACTIVE:
+    // Pass 1: coalesced row_max
+    mov.f32 %f1, 0fFF800000;       // -inf
+    mov.u64 %rd13, %rd14;
+CEB_MAX:
+    setp.ge.u64 %p4, %rd13, %rd3;
+    @%p4 bra CEB_MAX_RED;
+    shl.b64 %rd11, %rd13, 2;
+    add.u64 %rd12, %rd7, %rd11;
+    ld.global.f32 %f2, [%rd12];
+    max.f32 %f1, %f1, %f2;
+    add.u64 %rd13, %rd13, 256;
+    bra CEB_MAX;
+
+CEB_MAX_RED:
+    st.shared.f32 [%rd16], %f1;
+    bar.sync 0;
+    mov.u32 %r2, 128;
+CEB_MAX_TREE:
+    setp.eq.u32 %p4, %r2, 0;
+    @%p4 bra CEB_MAX_BCAST;
+    setp.ge.u32 %p5, %r1, %r2;
+    @%p5 bra CEB_MAX_SYNC;
+    add.u32 %r3, %r1, %r2;
+    cvt.u64.u32 %rd17, %r3;
+    shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd17, %rd15, %rd17;
+    ld.shared.f32 %f2, [%rd17];
+    max.f32 %f1, %f1, %f2;
+    st.shared.f32 [%rd16], %f1;
+CEB_MAX_SYNC:
+    bar.sync 0;
+    shr.u32 %r2, %r2, 1;
+    bra CEB_MAX_TREE;
+
+CEB_MAX_BCAST:
+    ld.shared.f32 %f1, [%rd15];    // row_max
+    bar.sync 0;
+
+    // Pass 2: coalesced exp & sum_exp
+    mov.f32 %f3, 0f00000000;
+    mov.f32 %f4, 0f3FB8AA3B;       // log2(e)
+    mov.u64 %rd13, %rd14;
+CEB_EXP:
+    setp.ge.u64 %p4, %rd13, %rd3;
+    @%p4 bra CEB_EXP_RED;
+    shl.b64 %rd11, %rd13, 2;
+    add.u64 %rd12, %rd7, %rd11;
+    ld.global.f32 %f2, [%rd12];
+    sub.f32 %f5, %f2, %f1;
+    mul.f32 %f5, %f5, %f4;
+    ex2.approx.f32 %f5, %f5;
+    add.f32 %f3, %f3, %f5;
+    add.u64 %rd12, %rd8, %rd11;
+    st.global.f32 [%rd12], %f5;
+    add.u64 %rd13, %rd13, 256;
+    bra CEB_EXP;
+
+CEB_EXP_RED:
+    st.shared.f32 [%rd16], %f3;
+    bar.sync 0;
+    mov.u32 %r2, 128;
+CEB_EXP_TREE:
+    setp.eq.u32 %p4, %r2, 0;
+    @%p4 bra CEB_EXP_BCAST;
+    setp.ge.u32 %p5, %r1, %r2;
+    @%p5 bra CEB_EXP_SYNC;
+    add.u32 %r3, %r1, %r2;
+    cvt.u64.u32 %rd17, %r3;
+    shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd17, %rd15, %rd17;
+    ld.shared.f32 %f2, [%rd17];
+    add.f32 %f3, %f3, %f2;
+    st.shared.f32 [%rd16], %f3;
+CEB_EXP_SYNC:
+    bar.sync 0;
+    shr.u32 %r2, %r2, 1;
+    bra CEB_EXP_TREE;
+
+CEB_EXP_BCAST:
+    ld.shared.f32 %f3, [%rd15];    // sum_exp
+    bar.sync 0;
+
+    lg2.approx.f32 %f6, %f3;
+    mov.f32 %f7, 0f3F317218;       // ln(2)
+    mul.f32 %f6, %f6, %f7;
+    add.f32 %f6, %f6, %f1;         // log_z
+    rcp.rn.f32 %f16, %f3;          // inv_sum
+
+    ld.param.f32 %f8, [p_ls];
+    cvt.rn.f32.u64 %f9, %rd3;
+    div.rn.f32 %f10, %f8, %f9;     // smooth_base = ls / cols
+    mov.f32 %f11, 0f3F800000;
+    sub.f32 %f11, %f11, %f8;       // 1 - ls
+    ld.param.f32 %f12, [p_inv_valid];
+
+    // Pass 3: coalesced grad & loss (only reads logits when q_j != 0)
+    mov.f32 %f13, 0f00000000;      // local_loss
+    mov.u64 %rd13, %rd14;
+CEB_GRAD:
+    setp.ge.u64 %p4, %rd13, %rd3;
+    @%p4 bra CEB_LOSS_RED;
+    shl.b64 %rd11, %rd13, 2;
+    add.u64 %rd12, %rd8, %rd11;
+    ld.global.f32 %f5, [%rd12];
+    mul.f32 %f5, %f5, %f16;        // prob
+
+    mov.f32 %f14, %f10;
+    setp.ne.u64 %p3, %rd13, %rd6;
+    @%p3 bra CEB_NOT_TGT;
+    add.f32 %f14, %f14, %f11;      // q_j
+CEB_NOT_TGT:
+    setp.eq.f32 %p5, %f14, 0f00000000;
+    @%p5 bra CEB_SKIP_LOSS;
+    add.u64 %rd9, %rd7, %rd11;
+    ld.global.f32 %f2, [%rd9];
+    sub.f32 %f15, %f2, %f6;
+    mul.f32 %f15, %f15, %f14;
+    sub.f32 %f13, %f13, %f15;
+CEB_SKIP_LOSS:
+    sub.f32 %f5, %f5, %f14;
+    mul.f32 %f5, %f5, %f12;
+    st.global.f32 [%rd12], %f5;
+    add.u64 %rd13, %rd13, 256;
+    bra CEB_GRAD;
+
+CEB_LOSS_RED:
+    st.shared.f32 [%rd16], %f13;
+    bar.sync 0;
+    mov.u32 %r2, 128;
+CEB_LOSS_TREE:
+    setp.eq.u32 %p4, %r2, 0;
+    @%p4 bra CEB_WRITE_LOSS;
+    setp.ge.u32 %p5, %r1, %r2;
+    @%p5 bra CEB_LOSS_SYNC;
+    add.u32 %r3, %r1, %r2;
+    cvt.u64.u32 %rd17, %r3;
+    shl.b64 %rd17, %rd17, 2;
+    add.u64 %rd17, %rd15, %rd17;
+    ld.shared.f32 %f2, [%rd17];
+    add.f32 %f13, %f13, %f2;
+    st.shared.f32 [%rd16], %f13;
+CEB_LOSS_SYNC:
+    bar.sync 0;
+    shr.u32 %r2, %r2, 1;
+    bra CEB_LOSS_TREE;
+
+CEB_WRITE_LOSS:
+    setp.ne.u32 %p4, %r1, 0;
+    @%p4 bra CEB_DONE;
+    st.global.f32 [%rd10], %f13;
+CEB_DONE:
+    ret;
+}
+
+.visible .entry ochre_row_rmsnorm_block_f32(
+    .param .u64 p_x,
+    .param .u64 p_gamma,
+    .param .u64 p_out,
+    .param .u64 p_rstd,
+    .param .u64 p_rows,
+    .param .u64 p_cols,
+    .param .u32 p_has_gamma,
+    .param .f32 p_eps
+)
+{
+    .shared .f32 smem_rnb[256];
+    .reg .pred %p<5>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<10>;
+
+    mov.u32 %r4, %ctaid.x;         // row
+    mov.u32 %r1, %tid.x;           // tid in 0..255
+    cvt.u64.u32 %rd1, %r4;
+    ld.param.u64 %rd2, [p_rows];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra RNB_DONE;
+
+    ld.param.u64 %rd3, [p_cols];
+    ld.param.u64 %rd4, [p_x];
+    ld.param.u64 %rd5, [p_out];
+    mul.lo.u64 %rd6, %rd1, %rd3;
+    shl.b64 %rd6, %rd6, 2;
+    add.u64 %rd4, %rd4, %rd6;
+    add.u64 %rd5, %rd5, %rd6;
+
+    cvt.u64.u32 %rd13, %r1;
+    mov.u64 %rd14, smem_rnb;
+    shl.b64 %rd15, %rd13, 2;
+    add.u64 %rd15, %rd14, %rd15;
+
+    mov.f32 %f1, 0f00000000;
+    mov.u64 %rd7, %rd13;
+RNB_SUM:
+    setp.ge.u64 %p2, %rd7, %rd3;
+    @%p2 bra RNB_RED;
+    shl.b64 %rd8, %rd7, 2;
+    add.u64 %rd9, %rd4, %rd8;
+    ld.global.f32 %f2, [%rd9];
+    fma.rn.f32 %f1, %f2, %f2, %f1;
+    add.u64 %rd7, %rd7, 256;
+    bra RNB_SUM;
+
+RNB_RED:
+    st.shared.f32 [%rd15], %f1;
+    bar.sync 0;
+    mov.u32 %r2, 128;
+RNB_TREE:
+    setp.eq.u32 %p2, %r2, 0;
+    @%p2 bra RNB_BCAST;
+    setp.ge.u32 %p3, %r1, %r2;
+    @%p3 bra RNB_SYNC;
+    add.u32 %r3, %r1, %r2;
+    cvt.u64.u32 %rd9, %r3;
+    shl.b64 %rd9, %rd9, 2;
+    add.u64 %rd9, %rd14, %rd9;
+    ld.shared.f32 %f2, [%rd9];
+    add.f32 %f1, %f1, %f2;
+    st.shared.f32 [%rd15], %f1;
+RNB_SYNC:
+    bar.sync 0;
+    shr.u32 %r2, %r2, 1;
+    bra RNB_TREE;
+
+RNB_BCAST:
+    ld.shared.f32 %f1, [%rd14];
+    cvt.rn.f32.u64 %f3, %rd3;
+    div.rn.f32 %f1, %f1, %f3;
+    ld.param.f32 %f4, [p_eps];
+    add.f32 %f1, %f1, %f4;
+    rsqrt.approx.f32 %f5, %f1;     // rstd
+
+    setp.ne.u32 %p2, %r1, 0;
+    @%p2 bra RNB_OUT_INIT;
+    ld.param.u64 %rd10, [p_rstd];
+    shl.b64 %rd11, %rd1, 2;
+    add.u64 %rd10, %rd10, %rd11;
+    st.global.f32 [%rd10], %f5;
+
+RNB_OUT_INIT:
+    ld.param.u64 %rd12, [p_gamma];
+    ld.param.u32 %r5, [p_has_gamma];
+    setp.ne.u32 %p4, %r5, 0;
+    mov.u64 %rd7, %rd13;
+RNB_OUT:
+    setp.ge.u64 %p2, %rd7, %rd3;
+    @%p2 bra RNB_DONE;
+    shl.b64 %rd8, %rd7, 2;
+    add.u64 %rd9, %rd4, %rd8;
+    ld.global.f32 %f2, [%rd9];
+    mul.f32 %f6, %f2, %f5;
+    @!%p4 bra RNB_STORE;
+    add.u64 %rd9, %rd12, %rd8;
+    ld.global.f32 %f7, [%rd9];
+    mul.f32 %f6, %f6, %f7;
+RNB_STORE:
+    add.u64 %rd9, %rd5, %rd8;
+    st.global.f32 [%rd9], %f6;
+    add.u64 %rd7, %rd7, 256;
+    bra RNB_OUT;
+RNB_DONE:
+    ret;
+}
+
+.visible .entry ochre_row_rmsnorm_bwd_dx_block_f32(
+    .param .u64 p_dy,
+    .param .u64 p_x,
+    .param .u64 p_gamma,
+    .param .u64 p_rstd,
+    .param .u64 p_dx,
+    .param .u64 p_rows,
+    .param .u64 p_cols
+)
+{
+    .shared .f32 smem_rnbx[256];
+    .reg .pred %p<4>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<17>;
+    .reg .f32 %f<11>;
+
+    mov.u32 %r4, %ctaid.x;         // row
+    mov.u32 %r1, %tid.x;           // tid in 0..255
+    cvt.u64.u32 %rd1, %r4;
+    ld.param.u64 %rd2, [p_rows];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra RNBXB_DONE;
+
+    ld.param.u64 %rd3, [p_cols];
+    mul.lo.u64 %rd4, %rd1, %rd3;
+    shl.b64 %rd4, %rd4, 2;
+    ld.param.u64 %rd5, [p_dy];
+    ld.param.u64 %rd6, [p_x];
+    ld.param.u64 %rd7, [p_dx];
+    ld.param.u64 %rd8, [p_gamma];
+    add.u64 %rd5, %rd5, %rd4;
+    add.u64 %rd6, %rd6, %rd4;
+    add.u64 %rd7, %rd7, %rd4;
+
+    shl.b64 %rd9, %rd1, 2;
+    ld.param.u64 %rd10, [p_rstd];
+    add.u64 %rd10, %rd10, %rd9;
+    ld.global.f32 %f1, [%rd10];    // rstd
+
+    cvt.u64.u32 %rd14, %r1;
+    mov.u64 %rd15, smem_rnbx;
+    shl.b64 %rd16, %rd14, 2;
+    add.u64 %rd16, %rd15, %rd16;
+
+    mov.f32 %f2, 0f00000000;       // local dot
+    mov.u64 %rd11, %rd14;
+RNBXB_S:
+    setp.ge.u64 %p2, %rd11, %rd3;
+    @%p2 bra RNBXB_RED;
+    shl.b64 %rd12, %rd11, 2;
+    add.u64 %rd13, %rd5, %rd12;
+    ld.global.f32 %f3, [%rd13];
+    add.u64 %rd13, %rd6, %rd12;
+    ld.global.f32 %f4, [%rd13];
+    add.u64 %rd13, %rd8, %rd12;
+    ld.global.f32 %f5, [%rd13];
+    mul.f32 %f6, %f3, %f5;
+    fma.rn.f32 %f2, %f6, %f4, %f2;
+    add.u64 %rd11, %rd11, 256;
+    bra RNBXB_S;
+
+RNBXB_RED:
+    st.shared.f32 [%rd16], %f2;
+    bar.sync 0;
+    mov.u32 %r2, 128;
+RNBXB_TREE:
+    setp.eq.u32 %p2, %r2, 0;
+    @%p2 bra RNBXB_BCAST;
+    setp.ge.u32 %p3, %r1, %r2;
+    @%p3 bra RNBXB_SYNC;
+    add.u32 %r3, %r1, %r2;
+    cvt.u64.u32 %rd13, %r3;
+    shl.b64 %rd13, %rd13, 2;
+    add.u64 %rd13, %rd15, %rd13;
+    ld.shared.f32 %f3, [%rd13];
+    add.f32 %f2, %f2, %f3;
+    st.shared.f32 [%rd16], %f2;
+RNBXB_SYNC:
+    bar.sync 0;
+    shr.u32 %r2, %r2, 1;
+    bra RNBXB_TREE;
+
+RNBXB_BCAST:
+    ld.shared.f32 %f2, [%rd15];    // dot
+    cvt.rn.f32.u64 %f7, %rd3;
+    mul.f32 %f8, %f1, %f1;
+    mul.f32 %f8, %f8, %f1;
+    div.rn.f32 %f8, %f8, %f7;
+    mul.f32 %f8, %f8, %f2;         // coeff = (rstd^3 / cols) * dot
+
+    mov.u64 %rd11, %rd14;
+RNBXB_W:
+    setp.ge.u64 %p2, %rd11, %rd3;
+    @%p2 bra RNBXB_DONE;
+    shl.b64 %rd12, %rd11, 2;
+    add.u64 %rd13, %rd5, %rd12;
+    ld.global.f32 %f3, [%rd13];
+    add.u64 %rd13, %rd6, %rd12;
+    ld.global.f32 %f4, [%rd13];
+    add.u64 %rd13, %rd8, %rd12;
+    ld.global.f32 %f5, [%rd13];
+    mul.f32 %f9, %f3, %f5;
+    mul.f32 %f9, %f9, %f1;
+    mul.f32 %f10, %f4, %f8;
+    sub.f32 %f9, %f9, %f10;
+    add.u64 %rd13, %rd7, %rd12;
+    st.global.f32 [%rd13], %f9;
+    add.u64 %rd11, %rd11, 256;
+    bra RNBXB_W;
+RNBXB_DONE:
+    ret;
+}
 "#;
 
 fn load_cublas_library() -> Option<Library> {
@@ -10653,6 +11112,10 @@ fn init_nn_runtime() -> Option<CudaNnRuntime> {
         let cublas_destroy = *cublas_lib
             .get::<FnCublasDestroy>(b"cublasDestroy_v2\0")
             .ok()?;
+        let cublas_set_math_mode = cublas_lib
+            .get::<FnCublasSetMathMode>(b"cublasSetMathMode\0")
+            .ok()
+            .map(|s| *s);
         let cublas_sgemm = *cublas_lib.get::<FnCublasSgemm>(b"cublasSgemm_v2\0").ok()?;
         let cublas_sgemm_strided_batched = cublas_lib
             .get::<FnCublasSgemmStridedBatched>(b"cublasSgemmStridedBatched\0")
@@ -10770,6 +11233,7 @@ fn init_nn_runtime() -> Option<CudaNnRuntime> {
             _cublas_lib: cublas_lib,
             cublas_create,
             cublas_destroy,
+            cublas_set_math_mode,
             cublas_sgemm,
             cublas_sgemm_strided_batched,
             cublas_gemm_ex,
@@ -10910,6 +11374,9 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         muon_norm_scale_f32: get_fn("ochre_muon_norm_scale_f32")?,
         muon_poly_b_f32: get_fn("ochre_muon_poly_b_f32")?,
         muon_apply_f32: get_fn("ochre_muon_apply_f32")?,
+        cross_entropy_grad_block: get_fn("ochre_cross_entropy_grad_block_f32")?,
+        row_rmsnorm_block: get_fn("ochre_row_rmsnorm_block_f32")?,
+        row_rmsnorm_bwd_dx_block: get_fn("ochre_row_rmsnorm_bwd_dx_block_f32")?,
     })
 }
 
@@ -10937,6 +11404,11 @@ fn get_nn_ctx_mutex(
         let blas_rc = unsafe { (rt.cublas_create)(&mut handle) };
         if blas_rc != CUBLAS_STATUS_SUCCESS || handle.is_null() {
             return None;
+        }
+        // Enable TF32 Tensor Core acceleration for cublasSgemm / cublasSgemmStridedBatched on Ampere/Hopper
+        if let Some(set_math_mode) = rt.cublas_set_math_mode {
+            // SAFETY: Valid cuBLAS handle on bound context; pre-Ampere GPUs safely ignore TF32 mode.
+            let _ = unsafe { set_math_mode(handle, CUBLAS_TF32_TENSOR_OP_MATH) };
         }
         let ptx = load_ptx_funcs(rt);
         crate::backends::cuda_rnn_ptx::preload_for_ctx(
@@ -13474,7 +13946,17 @@ impl<'a> CudaVramSession<'a> {
             (&mut has_ign as *mut u32).cast(),
             (&mut inv_valid as *mut f32).cast(),
         ];
-        launch_1d_async(self.rt, ptx.cross_entropy_grad, rows, 128, &mut params)?;
+        if cols >= 128 {
+            launch_grid_async(
+                self.rt,
+                ptx.cross_entropy_grad_block,
+                rows as u32,
+                256,
+                &mut params,
+            )?;
+        } else {
+            launch_1d_async(self.rt, ptx.cross_entropy_grad, rows, 128, &mut params)?;
+        }
         self.reduce_sum_add_f32(d_losses, d_epoch_loss, rows, 1.0)
     }
 
@@ -13684,7 +14166,8 @@ impl<'a> CudaVramSession<'a> {
             (&mut d_accum as *mut CuDevicePtr).cast(),
             (&mut n_u64 as *mut u64).cast(),
         ];
-        launch_grid_async(self.rt, func, 1, 256, &mut params)
+        let grid = n.div_ceil(1024).clamp(1, 256) as u32;
+        launch_grid_async(self.rt, func, grid, 256, &mut params)
     }
 
     /// Scales `d_grad[0..n]` in-place by `max_norm / (sqrt(d_norm_sq[0]) + 1e-6)` if norm > max_norm.
@@ -14732,7 +15215,7 @@ impl<'a> CudaVramSession<'a> {
         cols: usize,
         mut eps: f32,
     ) -> OchreResult<()> {
-        let func = self.ptx()?.row_rmsnorm;
+        let ptx = self.ptx()?;
         let mut rows_u64 = rows as u64;
         let mut cols_u64 = cols as u64;
         let mut hg = 1u32;
@@ -14746,7 +15229,11 @@ impl<'a> CudaVramSession<'a> {
             (&mut hg as *mut u32).cast(),
             (&mut eps as *mut f32).cast(),
         ];
-        launch_1d_async(self.rt, func, rows, 128, &mut params)
+        if cols >= 128 {
+            launch_grid_async(self.rt, ptx.row_rmsnorm_block, rows as u32, 256, &mut params)
+        } else {
+            launch_1d_async(self.rt, ptx.row_rmsnorm, rows, 128, &mut params)
+        }
     }
 
     /// Device-resident RMSNorm backward.
@@ -14776,7 +15263,17 @@ impl<'a> CudaVramSession<'a> {
                 (&mut rows_u64 as *mut u64).cast(),
                 (&mut cols_u64 as *mut u64).cast(),
             ];
-            launch_1d_async(self.rt, ptx.row_rmsnorm_bwd_dx_f32, rows, 128, &mut params)?;
+            if cols >= 128 {
+                launch_grid_async(
+                    self.rt,
+                    ptx.row_rmsnorm_bwd_dx_block,
+                    rows as u32,
+                    256,
+                    &mut params,
+                )?;
+            } else {
+                launch_1d_async(self.rt, ptx.row_rmsnorm_bwd_dx_f32, rows, 128, &mut params)?;
+            }
         }
         let mut params: [*mut c_void; 6] = [
             (&mut d_dy as *mut CuDevicePtr).cast(),
@@ -15070,72 +15567,86 @@ impl<'a> CudaVramSession<'a> {
             return Ok(());
         }
         let scale = 1.0f32 / (head_dim as f32).sqrt();
-        if q_len.saturating_mul(kv_len) <= 512 * 512 {
-            let b_kv = batch * num_kv_heads;
-            let g = num_heads / num_kv_heads;
-            let m_q = g * q_len;
-            let stride_q = m_q * head_dim;
-            let stride_kv = kv_len * head_dim;
-            let stride_s = m_q * kv_len;
-            let d_s = self.alloc_f32(b_kv * stride_s)?;
-
-            self.sgemm_strided_batched_dev(
-                m_q,
-                kv_len,
-                head_dim,
-                d_q,
-                stride_q,
-                d_k,
-                stride_kv,
-                d_s.ptr(),
-                stride_s,
-                b_kv,
-                false,
-                true,
-                scale,
-                0.0,
-            )?;
-
+        let b_kv = batch * num_kv_heads;
+        let g = num_heads / num_kv_heads;
+        let m_q = g * q_len;
+        let stride_q = m_q * head_dim;
+        let stride_kv = kv_len * head_dim;
+        let stride_s = m_q * kv_len;
+        const SDPA_FWD_SCRATCH_MAX_BYTES: usize = 512 * 1024 * 1024;
+        let slice_bytes = stride_s.saturating_mul(4);
+        if slice_bytes > 0 && slice_bytes <= SDPA_FWD_SCRATCH_MAX_BYTES {
+            let chunk_b = (SDPA_FWD_SCRATCH_MAX_BYTES / slice_bytes).clamp(1, b_kv);
+            let d_s = self.alloc_f32(chunk_b * stride_s)?;
             let softmax_fn = self.ptx()?.sdpa_causal_softmax_f32;
-            let mut d_s_ptr = d_s.ptr();
-            let mut tr_u64 = total_q_rows as u64;
-            let mut ql_u64 = q_len as u64;
-            let mut kvl_u64 = kv_len as u64;
-            let mut causal_u32 = u32::from(causal);
-            let mut kvo_u64 = kv_offset as u64;
-            let mut sm_params: [*mut c_void; 7] = [
-                (&mut d_s_ptr as *mut CuDevicePtr).cast(),
-                (&mut d_lse as *mut CuDevicePtr).cast(),
-                (&mut tr_u64 as *mut u64).cast(),
-                (&mut ql_u64 as *mut u64).cast(),
-                (&mut kvl_u64 as *mut u64).cast(),
-                (&mut causal_u32 as *mut u32).cast(),
-                (&mut kvo_u64 as *mut u64).cast(),
-            ];
-            launch_grid_async(
-                self.rt,
-                softmax_fn,
-                total_q_rows as u32,
-                128,
-                &mut sm_params,
-            )?;
+            let mut b0 = 0usize;
+            while b0 < b_kv {
+                let cb = (b_kv - b0).min(chunk_b);
+                let q_off = d_q + (b0 * stride_q * 4) as u64;
+                let k_off = d_k + (b0 * stride_kv * 4) as u64;
+                let v_off = d_v + (b0 * stride_kv * 4) as u64;
+                let out_off = d_out + (b0 * stride_q * 4) as u64;
+                let mut lse_off = d_lse + (b0 * m_q * 4) as u64;
 
-            return self.sgemm_strided_batched_dev(
-                m_q,
-                head_dim,
-                kv_len,
-                d_s.ptr(),
-                stride_s,
-                d_v,
-                stride_kv,
-                d_out,
-                stride_q,
-                b_kv,
-                false,
-                false,
-                1.0,
-                0.0,
-            );
+                self.sgemm_strided_batched_dev(
+                    m_q,
+                    kv_len,
+                    head_dim,
+                    q_off,
+                    stride_q,
+                    k_off,
+                    stride_kv,
+                    d_s.ptr(),
+                    stride_s,
+                    cb,
+                    false,
+                    true,
+                    scale,
+                    0.0,
+                )?;
+
+                let mut d_s_ptr = d_s.ptr();
+                let mut tr_u64 = (cb * m_q) as u64;
+                let mut ql_u64 = q_len as u64;
+                let mut kvl_u64 = kv_len as u64;
+                let mut causal_u32 = u32::from(causal);
+                let mut kvo_u64 = kv_offset as u64;
+                let mut sm_params: [*mut c_void; 7] = [
+                    (&mut d_s_ptr as *mut CuDevicePtr).cast(),
+                    (&mut lse_off as *mut CuDevicePtr).cast(),
+                    (&mut tr_u64 as *mut u64).cast(),
+                    (&mut ql_u64 as *mut u64).cast(),
+                    (&mut kvl_u64 as *mut u64).cast(),
+                    (&mut causal_u32 as *mut u32).cast(),
+                    (&mut kvo_u64 as *mut u64).cast(),
+                ];
+                launch_grid_async(
+                    self.rt,
+                    softmax_fn,
+                    (cb * m_q) as u32,
+                    128,
+                    &mut sm_params,
+                )?;
+
+                self.sgemm_strided_batched_dev(
+                    m_q,
+                    head_dim,
+                    kv_len,
+                    d_s.ptr(),
+                    stride_s,
+                    v_off,
+                    stride_kv,
+                    out_off,
+                    stride_q,
+                    cb,
+                    false,
+                    false,
+                    1.0,
+                    0.0,
+                )?;
+                b0 += cb;
+            }
+            return Ok(());
         }
 
         let func = self.ptx()?.flash_sdpa_fwd_f32;
@@ -15209,122 +15720,140 @@ impl<'a> CudaVramSession<'a> {
         }
         let total_q_rows = batch * num_heads * q_len;
         let mut scale = 1.0f32 / (head_dim as f32).sqrt();
-        if q_len.saturating_mul(kv_len) <= 512 * 512 {
-            let b_kv = batch * num_kv_heads;
-            let g = num_heads / num_kv_heads;
-            let m_q = g * q_len;
-            let stride_q = m_q * head_dim;
-            let stride_kv = kv_len * head_dim;
-            let stride_s = m_q * kv_len;
-            let d_s = self.alloc_f32(b_kv * stride_s)?;
-            let d_dp = self.alloc_f32(b_kv * stride_s)?;
-
-            self.sgemm_strided_batched_dev(
-                m_q,
-                kv_len,
-                head_dim,
-                d_q,
-                stride_q,
-                d_k,
-                stride_kv,
-                d_s.ptr(),
-                stride_s,
-                b_kv,
-                false,
-                true,
-                scale,
-                0.0,
-            )?;
-            self.sgemm_strided_batched_dev(
-                m_q,
-                kv_len,
-                head_dim,
-                d_do,
-                stride_q,
-                d_v,
-                stride_kv,
-                d_dp.ptr(),
-                stride_s,
-                b_kv,
-                false,
-                true,
-                1.0,
-                0.0,
-            )?;
-
+        let b_kv = batch * num_kv_heads;
+        let g = num_heads / num_kv_heads;
+        let m_q = g * q_len;
+        let stride_q = m_q * head_dim;
+        let stride_kv = kv_len * head_dim;
+        let stride_s = m_q * kv_len;
+        const SDPA_BWD_SCRATCH_MAX_BYTES: usize = 512 * 1024 * 1024;
+        let pair_slice_bytes = stride_s.saturating_mul(8);
+        if pair_slice_bytes > 0 && pair_slice_bytes <= SDPA_BWD_SCRATCH_MAX_BYTES {
+            let chunk_b = (SDPA_BWD_SCRATCH_MAX_BYTES / pair_slice_bytes).clamp(1, b_kv);
+            let d_s = self.alloc_f32(chunk_b * stride_s)?;
+            let d_dp = self.alloc_f32(chunk_b * stride_s)?;
             let ds_fn = self.ptx()?.sdpa_bwd_ds_f32;
-            let mut d_s_ptr = d_s.ptr();
-            let mut d_dp_ptr = d_dp.ptr();
-            let mut tr_u64 = total_q_rows as u64;
-            let mut ql_u64 = q_len as u64;
-            let mut kvl_u64 = kv_len as u64;
-            let mut hd_u64 = head_dim as u64;
-            let mut causal_u32 = u32::from(causal);
-            let mut kvo_u64 = kv_offset as u64;
-            let mut ds_params: [*mut c_void; 12] = [
-                (&mut d_do as *mut CuDevicePtr).cast(),
-                (&mut d_out as *mut CuDevicePtr).cast(),
-                (&mut d_s_ptr as *mut CuDevicePtr).cast(),
-                (&mut d_dp_ptr as *mut CuDevicePtr).cast(),
-                (&mut d_lse as *mut CuDevicePtr).cast(),
-                (&mut tr_u64 as *mut u64).cast(),
-                (&mut ql_u64 as *mut u64).cast(),
-                (&mut kvl_u64 as *mut u64).cast(),
-                (&mut hd_u64 as *mut u64).cast(),
-                (&mut causal_u32 as *mut u32).cast(),
-                (&mut kvo_u64 as *mut u64).cast(),
-                (&mut scale as *mut f32).cast(),
-            ];
-            launch_grid_async(self.rt, ds_fn, total_q_rows as u32, 128, &mut ds_params)?;
+            let mut b0 = 0usize;
+            while b0 < b_kv {
+                let cb = (b_kv - b0).min(chunk_b);
+                let mut do_off = d_do + (b0 * stride_q * 4) as u64;
+                let mut out_off = d_out + (b0 * stride_q * 4) as u64;
+                let q_off = d_q + (b0 * stride_q * 4) as u64;
+                let dq_off = d_dq + (b0 * stride_q * 4) as u64;
+                let k_off = d_k + (b0 * stride_kv * 4) as u64;
+                let v_off = d_v + (b0 * stride_kv * 4) as u64;
+                let dk_off = d_dk + (b0 * stride_kv * 4) as u64;
+                let dv_off = d_dv + (b0 * stride_kv * 4) as u64;
+                let mut lse_off = d_lse + (b0 * m_q * 4) as u64;
 
-            self.sgemm_strided_batched_dev(
-                kv_len,
-                head_dim,
-                m_q,
-                d_s.ptr(),
-                stride_s,
-                d_do,
-                stride_q,
-                d_dv,
-                stride_kv,
-                b_kv,
-                true,
-                false,
-                1.0,
-                0.0,
-            )?;
-            self.sgemm_strided_batched_dev(
-                m_q,
-                head_dim,
-                kv_len,
-                d_dp.ptr(),
-                stride_s,
-                d_k,
-                stride_kv,
-                d_dq,
-                stride_q,
-                b_kv,
-                false,
-                false,
-                1.0,
-                0.0,
-            )?;
-            return self.sgemm_strided_batched_dev(
-                kv_len,
-                head_dim,
-                m_q,
-                d_dp.ptr(),
-                stride_s,
-                d_q,
-                stride_q,
-                d_dk,
-                stride_kv,
-                b_kv,
-                true,
-                false,
-                1.0,
-                0.0,
-            );
+                self.sgemm_strided_batched_dev(
+                    m_q,
+                    kv_len,
+                    head_dim,
+                    q_off,
+                    stride_q,
+                    k_off,
+                    stride_kv,
+                    d_s.ptr(),
+                    stride_s,
+                    cb,
+                    false,
+                    true,
+                    scale,
+                    0.0,
+                )?;
+                self.sgemm_strided_batched_dev(
+                    m_q,
+                    kv_len,
+                    head_dim,
+                    do_off,
+                    stride_q,
+                    v_off,
+                    stride_kv,
+                    d_dp.ptr(),
+                    stride_s,
+                    cb,
+                    false,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+
+                let mut d_s_ptr = d_s.ptr();
+                let mut d_dp_ptr = d_dp.ptr();
+                let mut tr_u64 = (cb * m_q) as u64;
+                let mut ql_u64 = q_len as u64;
+                let mut kvl_u64 = kv_len as u64;
+                let mut hd_u64 = head_dim as u64;
+                let mut causal_u32 = u32::from(causal);
+                let mut kvo_u64 = kv_offset as u64;
+                let mut ds_params: [*mut c_void; 12] = [
+                    (&mut do_off as *mut CuDevicePtr).cast(),
+                    (&mut out_off as *mut CuDevicePtr).cast(),
+                    (&mut d_s_ptr as *mut CuDevicePtr).cast(),
+                    (&mut d_dp_ptr as *mut CuDevicePtr).cast(),
+                    (&mut lse_off as *mut CuDevicePtr).cast(),
+                    (&mut tr_u64 as *mut u64).cast(),
+                    (&mut ql_u64 as *mut u64).cast(),
+                    (&mut kvl_u64 as *mut u64).cast(),
+                    (&mut hd_u64 as *mut u64).cast(),
+                    (&mut causal_u32 as *mut u32).cast(),
+                    (&mut kvo_u64 as *mut u64).cast(),
+                    (&mut scale as *mut f32).cast(),
+                ];
+                launch_grid_async(self.rt, ds_fn, (cb * m_q) as u32, 128, &mut ds_params)?;
+
+                self.sgemm_strided_batched_dev(
+                    kv_len,
+                    head_dim,
+                    m_q,
+                    d_s.ptr(),
+                    stride_s,
+                    do_off,
+                    stride_q,
+                    dv_off,
+                    stride_kv,
+                    cb,
+                    true,
+                    false,
+                    1.0,
+                    0.0,
+                )?;
+                self.sgemm_strided_batched_dev(
+                    m_q,
+                    head_dim,
+                    kv_len,
+                    d_dp.ptr(),
+                    stride_s,
+                    k_off,
+                    stride_kv,
+                    dq_off,
+                    stride_q,
+                    cb,
+                    false,
+                    false,
+                    1.0,
+                    0.0,
+                )?;
+                self.sgemm_strided_batched_dev(
+                    kv_len,
+                    head_dim,
+                    m_q,
+                    d_dp.ptr(),
+                    stride_s,
+                    q_off,
+                    stride_q,
+                    dk_off,
+                    stride_kv,
+                    cb,
+                    true,
+                    false,
+                    1.0,
+                    0.0,
+                )?;
+                b0 += cb;
+            }
+            return Ok(());
         }
 
         let ptx = self.ptx()?;
