@@ -1701,6 +1701,15 @@ pub struct TrainStepsOptions {
     /// When `true`, uses blockwise 8-bit `AdamW8bit` optimizer state (~4× lower VRAM/RAM,
     /// allowing 7B from-scratch pretraining on 1× A100 80 GB / G4 96 GB).
     pub optimizer_8bit: bool,
+    /// When `true`, uses GPU-resident `Muon` (Newton-Schulz orthogonalized momentum) for 2D hidden
+    /// linear weights and `AdamW` fallback for 1D norms, `tok_embeddings`, and `lm_head` (＾▽＾).
+    pub use_muon: bool,
+    /// Learning rate for 2D hidden weights when `use_muon == true` (scaled by the same schedule as `lr`).
+    pub muon_lr: f32,
+    /// Momentum factor for Muon (default `0.95`).
+    pub muon_momentum: f32,
+    /// Quintic Newton-Schulz iterations per Muon step (default `5`).
+    pub muon_ns_steps: usize,
     /// ZeRO optimizer/gradient sharding stage for multi-GPU DDP (`0` = standard DDP,
     /// `2` = ZeRO-2 reduce-scatter gradients + sharded optimizer state + all-gather weights).
     pub zero_stage: u8,
@@ -1720,6 +1729,10 @@ impl Default for TrainStepsOptions {
             chunk_tokens: 64,
             use_loss_scaler: false,
             optimizer_8bit: false,
+            use_muon: false,
+            muon_lr: 0.02,
+            muon_momentum: 0.95,
+            muon_ns_steps: 5,
             zero_stage: 0,
         }
     }
@@ -4478,18 +4491,20 @@ impl TrainableCausalWeights {
             let params_host = self.parameters();
             let n_params = params_host.len();
             let mut param_lens = Vec::with_capacity(n_params);
+            let mut param_shapes = Vec::with_capacity(n_params);
             let mut d_params = Vec::with_capacity(n_params);
             let mut d_grads = Vec::with_capacity(n_params);
             for p in params_host {
                 let len = p.data.len();
                 param_lens.push(len);
+                param_shapes.push(p.shape.clone());
                 d_params.push(sess.upload_f32(&p.data)?);
                 d_grads.push(sess.alloc_zeros_f32(len)?);
             }
-            let mut opt_state = match opt_cache.take_cuda(gpu_id, opts.optimizer_8bit, &param_lens)
-            {
+            let use_8bit = opts.optimizer_8bit && !opts.use_muon;
+            let mut opt_state = match opt_cache.take_cuda(gpu_id, use_8bit, &param_lens) {
                 Some(state) => state,
-                None => CudaOptState::alloc(sess, gpu_id, opts.optimizer_8bit, &param_lens)?,
+                None => CudaOptState::alloc(sess, gpu_id, use_8bit, &param_lens)?,
             };
 
             let mut d_layer_x_in = Vec::with_capacity(num_layers);
@@ -5356,7 +5371,62 @@ impl TrainableCausalWeights {
                 }
 
                 opt_step += 1;
-                if opts.optimizer_8bit {
+                if opts.use_muon {
+                    let muon_step_lr = if opts.lr > 0.0 {
+                        opts.muon_lr * (step_lr / opts.lr)
+                    } else {
+                        opts.muon_lr
+                    };
+                    for i in 0..n_params {
+                        let is_hidden_2d =
+                            param_shapes[i].len() == 2 && i != 0 && i != lm_head_w_idx;
+                        if is_hidden_2d {
+                            sess.muon_step_dev_f32(
+                                d_params[i].ptr(),
+                                d_grads[i].ptr(),
+                                opt_state.m[i].ptr(),
+                                param_shapes[i][0],
+                                param_shapes[i][1],
+                                muon_step_lr,
+                                opts.muon_momentum,
+                                true,
+                                opts.muon_ns_steps,
+                                opts.weight_decay,
+                                dtype,
+                            )?;
+                        } else if opts.optimizer_8bit {
+                            sess.adamw8bit_step_dev_f32(
+                                d_params[i].ptr(),
+                                d_grads[i].ptr(),
+                                opt_state.m[i].ptr(),
+                                opt_state.v[i].ptr(),
+                                opt_state.m_sc[i].ptr(),
+                                opt_state.v_sc[i].ptr(),
+                                param_lens[i],
+                                step_lr,
+                                0.9,
+                                0.999,
+                                1e-8,
+                                opts.weight_decay,
+                                opt_step,
+                            )?;
+                        } else {
+                            sess.adamw_step_dev_f32(
+                                d_params[i].ptr(),
+                                d_grads[i].ptr(),
+                                opt_state.m[i].ptr(),
+                                opt_state.v[i].ptr(),
+                                param_lens[i],
+                                step_lr,
+                                0.9,
+                                0.999,
+                                1e-8,
+                                opts.weight_decay,
+                                opt_step,
+                            )?;
+                        }
+                    }
+                } else if opts.optimizer_8bit {
                     for i in 0..n_params {
                         sess.adamw8bit_step_dev_f32(
                             d_params[i].ptr(),

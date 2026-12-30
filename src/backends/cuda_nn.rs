@@ -381,6 +381,10 @@ struct NnPtxFuncs {
     routed_linear_bwd_dw_f32: CuFunction,
     routed_linear_bwd_db_f32: CuFunction,
     bce_with_logits_grad_f32: CuFunction,
+    muon_momentum_f32: CuFunction,
+    muon_norm_scale_f32: CuFunction,
+    muon_poly_b_f32: CuFunction,
+    muon_apply_f32: CuFunction,
 }
 
 const VRAM_WEIGHT_CACHE_MAX_ENTRIES: usize = 8192;
@@ -10453,6 +10457,173 @@ A8_ST_V:
 A8_EXIT:
     ret;
 }
+
+.visible .entry ochre_muon_momentum_f32(
+    .param .u64 p_grad,
+    .param .u64 p_buf,
+    .param .u64 p_out,
+    .param .u64 p_n,
+    .param .f32 p_mom,
+    .param .u32 p_nesterov
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<7>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra MM_DONE;
+
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd4, [p_grad];
+    ld.param.u64 %rd5, [p_buf];
+    ld.param.u64 %rd6, [p_out];
+    add.u64 %rd4, %rd4, %rd3;
+    add.u64 %rd5, %rd5, %rd3;
+    add.u64 %rd6, %rd6, %rd3;
+
+    ld.global.f32 %f1, [%rd4];     // g
+    ld.global.f32 %f2, [%rd5];     // buf
+    ld.param.f32 %f3, [p_mom];
+    fma.rn.f32 %f4, %f2, %f3, %f1; // v = buf * mom + g
+    st.global.f32 [%rd5], %f4;
+
+    ld.param.u32 %r4, [p_nesterov];
+    setp.ne.u32 %p2, %r4, 0;
+    mov.f32 %f5, %f4;
+    @%p2 fma.rn.f32 %f5, %f4, %f3, %f1; // g + mom * v
+    st.global.f32 [%rd6], %f5;
+MM_DONE:
+    ret;
+}
+
+.visible .entry ochre_muon_norm_scale_f32(
+    .param .u64 p_x,
+    .param .u64 p_norm_sq,
+    .param .u64 p_n
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra MNS_DONE;
+
+    ld.param.u64 %rd3, [p_norm_sq];
+    ld.global.f32 %f1, [%rd3];
+    setp.gt.f32 %p2, %f1, 0f00000000;
+    mov.f32 %f4, 0f00000000;
+    @!%p2 bra MNS_APPLY;
+    sqrt.rn.f32 %f2, %f1;
+    add.f32 %f3, %f2, 0f33D6BF95;  // + 1e-7
+    rcp.rn.f32 %f4, %f3;
+MNS_APPLY:
+    ld.param.u64 %rd4, [p_x];
+    shl.b64 %rd5, %rd1, 2;
+    add.u64 %rd4, %rd4, %rd5;
+    ld.global.f32 %f5, [%rd4];
+    mul.f32 %f5, %f5, %f4;
+    st.global.f32 [%rd4], %f5;
+MNS_DONE:
+    ret;
+}
+
+.visible .entry ochre_muon_poly_b_f32(
+    .param .u64 p_gram,
+    .param .u64 p_gram2,
+    .param .u64 p_b,
+    .param .u64 p_n,
+    .param .f32 p_coef_b,
+    .param .f32 p_coef_c
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<7>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra MPB_DONE;
+
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd4, [p_gram];
+    ld.param.u64 %rd5, [p_gram2];
+    ld.param.u64 %rd6, [p_b];
+    add.u64 %rd4, %rd4, %rd3;
+    add.u64 %rd5, %rd5, %rd3;
+    add.u64 %rd6, %rd6, %rd3;
+
+    ld.global.f32 %f1, [%rd4];
+    ld.global.f32 %f2, [%rd5];
+    ld.param.f32 %f3, [p_coef_b];
+    ld.param.f32 %f4, [p_coef_c];
+    mul.f32 %f5, %f1, %f3;
+    fma.rn.f32 %f5, %f2, %f4, %f5;
+    st.global.f32 [%rd6], %f5;
+MPB_DONE:
+    ret;
+}
+
+.visible .entry ochre_muon_apply_f32(
+    .param .u64 p_param,
+    .param .u64 p_orth,
+    .param .u64 p_n,
+    .param .f32 p_decay,
+    .param .f32 p_step_scale
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<6>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    cvt.u64.u32 %rd1, %r1;
+    ld.param.u64 %rd2, [p_n];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra MA_DONE;
+
+    shl.b64 %rd3, %rd1, 2;
+    ld.param.u64 %rd4, [p_param];
+    ld.param.u64 %rd5, [p_orth];
+    add.u64 %rd4, %rd4, %rd3;
+    add.u64 %rd5, %rd5, %rd3;
+
+    ld.global.f32 %f1, [%rd4];
+    ld.global.f32 %f2, [%rd5];
+    ld.param.f32 %f3, [p_decay];
+    ld.param.f32 %f4, [p_step_scale];
+    mul.f32 %f5, %f1, %f3;
+    neg.f32 %f4, %f4;
+    fma.rn.f32 %f5, %f2, %f4, %f5;
+    st.global.f32 [%rd4], %f5;
+MA_DONE:
+    ret;
+}
 "#;
 
 fn load_cublas_library() -> Option<Library> {
@@ -10735,6 +10906,10 @@ fn load_ptx_funcs(rt: &CudaNnRuntime) -> Option<NnPtxFuncs> {
         routed_linear_bwd_dw_f32: get_fn("ochre_routed_linear_bwd_dw_f32")?,
         routed_linear_bwd_db_f32: get_fn("ochre_routed_linear_bwd_db_f32")?,
         bce_with_logits_grad_f32: get_fn("ochre_bce_with_logits_grad_f32")?,
+        muon_momentum_f32: get_fn("ochre_muon_momentum_f32")?,
+        muon_norm_scale_f32: get_fn("ochre_muon_norm_scale_f32")?,
+        muon_poly_b_f32: get_fn("ochre_muon_poly_b_f32")?,
+        muon_apply_f32: get_fn("ochre_muon_apply_f32")?,
     })
 }
 
@@ -13564,6 +13739,172 @@ impl<'a> CudaVramSession<'a> {
             (&mut weight_decay as *mut f32).cast(),
             (&mut inv_bc1 as *mut f32).cast(),
             (&mut inv_bc2 as *mut f32).cast(),
+        ];
+        launch_1d_async(self.rt, func, n, 256, &mut params)
+    }
+
+    /// Device-resident Muon (MomentUm Orthogonalized by Newton-schulz) step for a 2D `[rows, cols]` weight matrix.
+    /// Runs momentum/Nesterov, Frobenius normalization, quintic Newton-Schulz via cuBLAS (BF16 Tensor Cores when
+    /// `dtype == DType::BF16`), and decoupled weight decay entirely in VRAM without host syncs (*≧ω≦*).
+    #[allow(clippy::too_many_arguments)]
+    pub fn muon_step_dev_f32(
+        &mut self,
+        mut d_param: CuDevicePtr,
+        mut d_grad: CuDevicePtr,
+        mut d_buf: CuDevicePtr,
+        rows: usize,
+        cols: usize,
+        lr: f32,
+        mut momentum: f32,
+        nesterov: bool,
+        ns_steps: usize,
+        weight_decay: f32,
+        dtype: DType,
+    ) -> OchreResult<()> {
+        let n = rows.saturating_mul(cols);
+        if n == 0 {
+            return Ok(());
+        }
+        let d_g_in = self.alloc_f32(n)?;
+        let d_norm_sq = self.alloc_zeros_f32(1)?;
+
+        // 1. Update momentum buffer & compute Nesterov/momentum gradient in-place on GPU
+        {
+            let func = self.ptx()?.muon_momentum_f32;
+            let mut d_out_ptr = d_g_in.ptr();
+            let mut n_u64 = n as u64;
+            let mut nest_u32 = u32::from(nesterov);
+            let mut params: [*mut c_void; 6] = [
+                (&mut d_grad as *mut CuDevicePtr).cast(),
+                (&mut d_buf as *mut CuDevicePtr).cast(),
+                (&mut d_out_ptr as *mut CuDevicePtr).cast(),
+                (&mut n_u64 as *mut u64).cast(),
+                (&mut momentum as *mut f32).cast(),
+                (&mut nest_u32 as *mut u32).cast(),
+            ];
+            launch_1d_async(self.rt, func, n, 256, &mut params)?;
+        }
+
+        // 2. Frobenius normalization on GPU: X = g_in / (||g_in||_F + 1e-7)
+        self.reduce_sum_sq_add_f32(d_g_in.ptr(), d_norm_sq.ptr(), n)?;
+        {
+            let func = self.ptx()?.muon_norm_scale_f32;
+            let mut d_x_ptr = d_g_in.ptr();
+            let mut d_nsq_ptr = d_norm_sq.ptr();
+            let mut n_u64 = n as u64;
+            let mut params: [*mut c_void; 3] = [
+                (&mut d_x_ptr as *mut CuDevicePtr).cast(),
+                (&mut d_nsq_ptr as *mut CuDevicePtr).cast(),
+                (&mut n_u64 as *mut u64).cast(),
+            ];
+            launch_1d_async(self.rt, func, n, 256, &mut params)?;
+        }
+
+        // 3. Transpose tall matrices so X @ X^T stays min(rows, cols) x min(rows, cols)
+        let transposed = rows > cols;
+        let (m, k_dim) = if transposed {
+            (cols, rows)
+        } else {
+            (rows, cols)
+        };
+        let mut d_x = if transposed {
+            let d_xt = self.alloc_f32(n)?;
+            self.transpose_2d_f32(d_g_in.ptr(), d_xt.ptr(), rows, cols)?;
+            d_xt
+        } else {
+            d_g_in
+        };
+
+        // 4. Quintic Newton-Schulz iterations via cuBLAS (BF16 Tensor Cores on Ampere/Hopper)
+        const NS_A: f32 = 3.4445;
+        const NS_B: f32 = -4.7750;
+        const NS_C: f32 = 2.0315;
+        let mm = m * m;
+        let d_gram = self.alloc_f32(mm)?;
+        let d_gram2 = self.alloc_f32(mm)?;
+        let d_b = self.alloc_f32(mm)?;
+        let mut d_x_next = self.alloc_f32(n)?;
+
+        for _ in 0..ns_steps.max(1) {
+            self.sgemm_dev(
+                m,
+                m,
+                k_dim,
+                d_x.ptr(),
+                d_x.ptr(),
+                d_gram.ptr(),
+                false,
+                true,
+                1.0,
+                0.0,
+                dtype,
+            )?;
+            self.sgemm_dev(
+                m,
+                m,
+                m,
+                d_gram.ptr(),
+                d_gram.ptr(),
+                d_gram2.ptr(),
+                false,
+                false,
+                1.0,
+                0.0,
+                dtype,
+            )?;
+            {
+                let func = self.ptx()?.muon_poly_b_f32;
+                let mut g_ptr = d_gram.ptr();
+                let mut g2_ptr = d_gram2.ptr();
+                let mut b_ptr = d_b.ptr();
+                let mut mm_u64 = mm as u64;
+                let mut coef_b = NS_B;
+                let mut coef_c = NS_C;
+                let mut params: [*mut c_void; 6] = [
+                    (&mut g_ptr as *mut CuDevicePtr).cast(),
+                    (&mut g2_ptr as *mut CuDevicePtr).cast(),
+                    (&mut b_ptr as *mut CuDevicePtr).cast(),
+                    (&mut mm_u64 as *mut u64).cast(),
+                    (&mut coef_b as *mut f32).cast(),
+                    (&mut coef_c as *mut f32).cast(),
+                ];
+                launch_1d_async(self.rt, func, mm, 256, &mut params)?;
+            }
+            self.copy_f32(d_x.ptr(), d_x_next.ptr(), n)?;
+            self.sgemm_dev(
+                m,
+                k_dim,
+                m,
+                d_b.ptr(),
+                d_x.ptr(),
+                d_x_next.ptr(),
+                false,
+                false,
+                1.0,
+                NS_A,
+                dtype,
+            )?;
+            std::mem::swap(&mut d_x, &mut d_x_next);
+        }
+
+        // 5. Transpose back if needed and apply decoupled weight decay + RMS-scaled Muon step
+        let mut d_orth_ptr = if transposed {
+            self.transpose_2d_f32(d_x.ptr(), d_x_next.ptr(), cols, rows)?;
+            d_x_next.ptr()
+        } else {
+            d_x.ptr()
+        };
+        let rms_scale = ((rows as f32) / (cols as f32)).max(1.0).sqrt();
+        let mut decay = 1.0 - lr * weight_decay;
+        let mut step_scale = lr * rms_scale;
+        let mut n_u64 = n as u64;
+        let func = self.ptx()?.muon_apply_f32;
+        let mut params: [*mut c_void; 5] = [
+            (&mut d_param as *mut CuDevicePtr).cast(),
+            (&mut d_orth_ptr as *mut CuDevicePtr).cast(),
+            (&mut n_u64 as *mut u64).cast(),
+            (&mut decay as *mut f32).cast(),
+            (&mut step_scale as *mut f32).cast(),
         ];
         launch_1d_async(self.rt, func, n, 256, &mut params)
     }

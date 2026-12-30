@@ -3953,7 +3953,7 @@ impl PyCausalLM {
         Ok(PyTensor::from_tensor(out))
     }
 
-    #[pyo3(signature = (input_ids, targets, batch = None, seq_len = None, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false, optimizer_8bit = false, zero_stage = 0))]
+    #[pyo3(signature = (input_ids, targets, batch = None, seq_len = None, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false, optimizer_8bit = false, use_muon = false, muon_lr = 0.02, muon_momentum = 0.95, muon_ns_steps = 5, zero_stage = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn train_steps(
         &self,
@@ -3973,6 +3973,10 @@ impl PyCausalLM {
         chunk_tokens: usize,
         use_loss_scaler: bool,
         optimizer_8bit: bool,
+        use_muon: bool,
+        muon_lr: f32,
+        muon_momentum: f32,
+        muon_ns_steps: usize,
         zero_stage: u8,
     ) -> PyResult<Vec<f32>> {
         let (ids, b, s) = ingest_token_ids_with_shape(py, input_ids, batch, seq_len)?;
@@ -3989,6 +3993,10 @@ impl PyCausalLM {
             chunk_tokens,
             use_loss_scaler,
             optimizer_8bit,
+            use_muon,
+            muon_lr,
+            muon_momentum,
+            muon_ns_steps,
             zero_stage,
         };
         let inner = &self.inner;
@@ -4001,7 +4009,7 @@ impl PyCausalLM {
         Ok(losses)
     }
 
-    #[pyo3(signature = (dataset, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false, optimizer_8bit = false, zero_stage = 0))]
+    #[pyo3(signature = (dataset, steps = 1, lr = 1e-3, weight_decay = 0.0, grad_clip = None, checkpoint = false, grad_accum_steps = 1, warmup_steps = 0, min_lr = None, chunk_tokens = 64, use_loss_scaler = false, optimizer_8bit = false, use_muon = false, muon_lr = 0.02, muon_momentum = 0.95, muon_ns_steps = 5, zero_stage = 0))]
     #[allow(clippy::too_many_arguments)]
     pub fn train_dataset(
         &self,
@@ -4018,6 +4026,10 @@ impl PyCausalLM {
         chunk_tokens: usize,
         use_loss_scaler: bool,
         optimizer_8bit: bool,
+        use_muon: bool,
+        muon_lr: f32,
+        muon_momentum: f32,
+        muon_ns_steps: usize,
         zero_stage: u8,
     ) -> PyResult<Vec<f32>> {
         let opts = TrainStepsOptions {
@@ -4032,6 +4044,10 @@ impl PyCausalLM {
             chunk_tokens,
             use_loss_scaler,
             optimizer_8bit,
+            use_muon,
+            muon_lr,
+            muon_momentum,
+            muon_ns_steps,
             zero_stage,
         };
         let inner = &self.inner;

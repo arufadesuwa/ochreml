@@ -1069,9 +1069,13 @@ class CausalLM(Module):
         chunk_tokens: int = 64,
         use_loss_scaler: bool = False,
         optimizer_8bit: bool = False,
+        use_muon: bool = False,
+        muon_lr: float = 0.02,
+        muon_momentum: float = 0.95,
+        muon_ns_steps: int = 5,
         zero_stage: int = 0,
     ) -> List[float]:
-        """Run zero-GIL multi-step AdamW / 8-bit AdamW + Chunked CrossEntropy training in Rust (＾▽＾)."""
+        """Run zero-GIL multi-step AdamW / 8-bit AdamW / Muon + Chunked CrossEntropy training in Rust (＾▽＾)."""
         losses = list(
             self._rust.train_steps(
                 input_ids,
@@ -1089,6 +1093,10 @@ class CausalLM(Module):
                 chunk_tokens=int(chunk_tokens),
                 use_loss_scaler=bool(use_loss_scaler),
                 optimizer_8bit=bool(optimizer_8bit),
+                use_muon=bool(use_muon),
+                muon_lr=float(muon_lr),
+                muon_momentum=float(muon_momentum),
+                muon_ns_steps=int(muon_ns_steps),
                 zero_stage=int(zero_stage),
             )
         )
@@ -1109,12 +1117,16 @@ class CausalLM(Module):
         chunk_tokens: int = 64,
         use_loss_scaler: bool = False,
         optimizer_8bit: bool = False,
+        use_muon: bool = False,
+        muon_lr: float = 0.02,
+        muon_momentum: float = 0.95,
+        muon_ns_steps: int = 5,
         zero_stage: int = 0,
     ) -> List[float]:
-        """Run persistent zero-GIL multi-step AdamW / 8-bit AdamW training over a streaming `TokenDataset` (*≧ω≦*).
+        """Run persistent zero-GIL multi-step AdamW / 8-bit AdamW / Muon training over a streaming `TokenDataset` (*≧ω≦*).
 
-        On CUDA GPUs, model weights and AdamW (or blockwise 8-bit AdamW) momentum states remain
-        resident in VRAM across all `steps` batches without per-step host<->GPU weight round-trips.
+        On CUDA GPUs, model weights and optimizer states (AdamW, 8-bit AdamW, or GPU-resident Muon)
+        remain resident in VRAM across all `steps` batches without per-step host<->GPU weight round-trips.
         """
         losses = list(
             self._rust.train_dataset(
@@ -1130,6 +1142,10 @@ class CausalLM(Module):
                 chunk_tokens=int(chunk_tokens),
                 use_loss_scaler=bool(use_loss_scaler),
                 optimizer_8bit=bool(optimizer_8bit),
+                use_muon=bool(use_muon),
+                muon_lr=float(muon_lr),
+                muon_momentum=float(muon_momentum),
+                muon_ns_steps=int(muon_ns_steps),
                 zero_stage=int(zero_stage),
             )
         )
