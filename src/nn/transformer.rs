@@ -4501,6 +4501,15 @@ impl TrainableCausalWeights {
                 d_params.push(sess.upload_f32(&p.data)?);
                 d_grads.push(sess.alloc_zeros_f32(len)?);
             }
+            let use_bf16_weight_cache = dtype == DType::BF16 && sess.bf16_gemm_ex_ok();
+            let mut d_params_bf16: Vec<Option<CudaDeviceBuf>> = Vec::with_capacity(n_params);
+            for i in 0..n_params {
+                if use_bf16_weight_cache && param_shapes[i].len() == 2 && param_lens[i] > 0 {
+                    d_params_bf16.push(Some(sess.alloc_bytes(param_lens[i] * 2)?));
+                } else {
+                    d_params_bf16.push(None);
+                }
+            }
             let use_8bit = opts.optimizer_8bit && !opts.use_muon;
             let mut opt_state = match opt_cache.take_cuda(gpu_id, use_8bit, &param_lens) {
                 Some(state) => state,
@@ -4605,6 +4614,49 @@ impl TrainableCausalWeights {
                 );
                 let an_eps = self.layers[l].attn_norm.eps;
                 let fn_eps = self.layers[l].ffn_norm.eps;
+                let sgemm_w = |sess: &mut cuda_nn::CudaVramSession<'_>,
+                               m: usize,
+                               n: usize,
+                               k: usize,
+                               d_a: u64,
+                               w_idx: usize,
+                               d_c: u64,
+                               trans_b: bool|
+                 -> OchreResult<()> {
+                    if dtype == DType::BF16
+                        && sess.bf16_gemm_ex_ok()
+                        && let Some(ref b16) = d_params_bf16[w_idx]
+                        && sess
+                            .sgemm_a_f32_b_bf16_dev(
+                                m,
+                                n,
+                                k,
+                                d_a,
+                                b16.ptr(),
+                                d_c,
+                                false,
+                                trans_b,
+                                1.0,
+                                0.0,
+                            )
+                            .is_ok()
+                    {
+                        return Ok(());
+                    }
+                    sess.sgemm_dev(
+                        m,
+                        n,
+                        k,
+                        d_a,
+                        d_params[w_idx].ptr(),
+                        d_c,
+                        false,
+                        trans_b,
+                        1.0,
+                        0.0,
+                        dtype,
+                    )
+                };
 
                 sess.rmsnorm_fwd_dev(
                     x_in_ptr,
@@ -4615,45 +4667,9 @@ impl TrainableCausalWeights {
                     d_model,
                     an_eps,
                 )?;
-                sess.sgemm_dev(
-                    rows,
-                    d_model,
-                    d_model,
-                    act.xn1.ptr(),
-                    d_params[wq_idx].ptr(),
-                    d_q_bshd_tmp.ptr(),
-                    false,
-                    true,
-                    1.0,
-                    0.0,
-                    dtype,
-                )?;
-                sess.sgemm_dev(
-                    rows,
-                    kv_dim,
-                    d_model,
-                    act.xn1.ptr(),
-                    d_params[wk_idx].ptr(),
-                    d_k_bshd_tmp.ptr(),
-                    false,
-                    true,
-                    1.0,
-                    0.0,
-                    dtype,
-                )?;
-                sess.sgemm_dev(
-                    rows,
-                    kv_dim,
-                    d_model,
-                    act.xn1.ptr(),
-                    d_params[wv_idx].ptr(),
-                    d_v_bshd_tmp.ptr(),
-                    false,
-                    true,
-                    1.0,
-                    0.0,
-                    dtype,
-                )?;
+                sgemm_w(sess, rows, d_model, d_model, act.xn1.ptr(), wq_idx, d_q_bshd_tmp.ptr(), true)?;
+                sgemm_w(sess, rows, kv_dim, d_model, act.xn1.ptr(), wk_idx, d_k_bshd_tmp.ptr(), true)?;
+                sgemm_w(sess, rows, kv_dim, d_model, act.xn1.ptr(), wv_idx, d_v_bshd_tmp.ptr(), true)?;
                 sess.bshd_to_bhsd_dev(
                     d_q_bshd_tmp.ptr(),
                     act.q_bhsd.ptr(),
@@ -4725,19 +4741,7 @@ impl TrainableCausalWeights {
                     seq_len,
                     head_dim,
                 )?;
-                sess.sgemm_dev(
-                    rows,
-                    d_model,
-                    d_model,
-                    act.attn_merged.ptr(),
-                    d_params[wo_idx].ptr(),
-                    act.h_mid.ptr(),
-                    false,
-                    true,
-                    1.0,
-                    0.0,
-                    dtype,
-                )?;
+                sgemm_w(sess, rows, d_model, d_model, act.attn_merged.ptr(), wo_idx, act.h_mid.ptr(), true)?;
                 sess.add_inplace_dev_f32(act.h_mid.ptr(), x_in_ptr, rows * d_model)?;
 
                 sess.rmsnorm_fwd_dev(
@@ -4749,51 +4753,15 @@ impl TrainableCausalWeights {
                     d_model,
                     fn_eps,
                 )?;
-                sess.sgemm_dev(
-                    rows,
-                    hidden_dim,
-                    d_model,
-                    act.xn2.ptr(),
-                    d_params[wg_idx].ptr(),
-                    act.gate.ptr(),
-                    false,
-                    true,
-                    1.0,
-                    0.0,
-                    dtype,
-                )?;
-                sess.sgemm_dev(
-                    rows,
-                    hidden_dim,
-                    d_model,
-                    act.xn2.ptr(),
-                    d_params[wu_idx].ptr(),
-                    act.up.ptr(),
-                    false,
-                    true,
-                    1.0,
-                    0.0,
-                    dtype,
-                )?;
+                sgemm_w(sess, rows, hidden_dim, d_model, act.xn2.ptr(), wg_idx, act.gate.ptr(), true)?;
+                sgemm_w(sess, rows, hidden_dim, d_model, act.xn2.ptr(), wu_idx, act.up.ptr(), true)?;
                 sess.swiglu_fwd(
                     act.gate.ptr(),
                     act.up.ptr(),
                     act.swiglu_out.ptr(),
                     rows * hidden_dim,
                 )?;
-                sess.sgemm_dev(
-                    rows,
-                    d_model,
-                    hidden_dim,
-                    act.swiglu_out.ptr(),
-                    d_params[wd_idx].ptr(),
-                    x_out_ptr,
-                    false,
-                    true,
-                    1.0,
-                    0.0,
-                    dtype,
-                )?;
+                sgemm_w(sess, rows, d_model, hidden_dim, act.swiglu_out.ptr(), wd_idx, x_out_ptr, true)?;
                 sess.add_inplace_dev_f32(x_out_ptr, act.h_mid.ptr(), rows * d_model)
             };
 
@@ -4801,6 +4769,14 @@ impl TrainableCausalWeights {
                 let step_lr =
                     compute_step_lr(opts.lr, opts.min_lr, opts.warmup_steps, opts.steps, step)?;
                 let micro_scale = loss_scaler.current_scale() / (opts.grad_accum_steps as f32);
+
+                if dtype == DType::BF16 && sess.bf16_gemm_ex_ok() {
+                    for i in 0..n_params {
+                        if let Some(ref b16) = d_params_bf16[i] {
+                            sess.f32_to_bf16_dev(d_params[i].ptr(), b16.ptr(), param_lens[i])?;
+                        }
+                    }
+                }
 
                 for (dg, &len) in d_grads.iter().zip(param_lens.iter()) {
                     sess.fill_f32(dg.ptr(), 0.0, len)?;
@@ -4897,11 +4873,13 @@ impl TrainableCausalWeights {
                         self.final_norm.eps,
                     )?;
 
-                    let head_w_ptr = if config.tie_word_embeddings {
-                        d_params[0].ptr()
+                    let head_w_idx = if config.tie_word_embeddings {
+                        0
                     } else {
-                        d_params[lm_head_w_idx].ptr()
+                        lm_head_w_idx
                     };
+                    let head_w_ptr = d_params[head_w_idx].ptr();
+                    let head_w_b16 = d_params_bf16[head_w_idx].as_ref().map(|b| b.ptr());
                     let dw_ptr = if config.tie_word_embeddings {
                         d_grads[0].ptr()
                     } else {
@@ -4916,19 +4894,37 @@ impl TrainableCausalWeights {
                         let tgt_c_ptr = d_micro_targets.ptr_offset_u64(start);
                         let chunk_grad_alpha = micro_scale * (c as f32) / (rows as f32);
 
-                        sess.sgemm_dev(
-                            c,
-                            vocab_size,
-                            d_model,
-                            hidden_c_ptr,
-                            head_w_ptr,
-                            d_logits_chunk.ptr(),
-                            false,
-                            true,
-                            1.0,
-                            0.0,
-                            dtype,
-                        )?;
+                        if dtype == DType::BF16
+                            && sess.bf16_gemm_ex_ok()
+                            && let Some(b16_ptr) = head_w_b16
+                        {
+                            sess.sgemm_a_f32_b_bf16_dev(
+                                c,
+                                vocab_size,
+                                d_model,
+                                hidden_c_ptr,
+                                b16_ptr,
+                                d_logits_chunk.ptr(),
+                                false,
+                                true,
+                                1.0,
+                                0.0,
+                            )?;
+                        } else {
+                            sess.sgemm_dev(
+                                c,
+                                vocab_size,
+                                d_model,
+                                hidden_c_ptr,
+                                head_w_ptr,
+                                d_logits_chunk.ptr(),
+                                false,
+                                true,
+                                1.0,
+                                0.0,
+                                dtype,
+                            )?;
+                        }
                         sess.cross_entropy_grad_dev_f32(
                             d_logits_chunk.ptr(),
                             tgt_c_ptr,
@@ -4938,19 +4934,37 @@ impl TrainableCausalWeights {
                             c,
                             vocab_size,
                         )?;
-                        sess.sgemm_dev(
-                            c,
-                            d_model,
-                            vocab_size,
-                            d_dlogits_chunk.ptr(),
-                            head_w_ptr,
-                            dnorm_c_ptr,
-                            false,
-                            false,
-                            chunk_grad_alpha,
-                            0.0,
-                            dtype,
-                        )?;
+                        if dtype == DType::BF16
+                            && sess.bf16_gemm_ex_ok()
+                            && let Some(b16_ptr) = head_w_b16
+                        {
+                            sess.sgemm_a_f32_b_bf16_dev(
+                                c,
+                                d_model,
+                                vocab_size,
+                                d_dlogits_chunk.ptr(),
+                                b16_ptr,
+                                dnorm_c_ptr,
+                                false,
+                                false,
+                                chunk_grad_alpha,
+                                0.0,
+                            )?;
+                        } else {
+                            sess.sgemm_dev(
+                                c,
+                                d_model,
+                                vocab_size,
+                                d_dlogits_chunk.ptr(),
+                                head_w_ptr,
+                                dnorm_c_ptr,
+                                false,
+                                false,
+                                chunk_grad_alpha,
+                                0.0,
+                                dtype,
+                            )?;
+                        }
                         sess.sgemm_dev(
                             vocab_size,
                             d_model,
@@ -5024,6 +5038,50 @@ impl TrainableCausalWeights {
                             base + 8,
                         );
 
+                        let sgemm_bwd_w = |sess: &mut cuda_nn::CudaVramSession<'_>,
+                                           m: usize,
+                                           n: usize,
+                                           k: usize,
+                                           d_a: u64,
+                                           w_idx: usize,
+                                           d_c: u64,
+                                           beta: f32|
+                         -> OchreResult<()> {
+                            if dtype == DType::BF16
+                                && sess.bf16_gemm_ex_ok()
+                                && let Some(ref b16) = d_params_bf16[w_idx]
+                                && sess
+                                    .sgemm_a_f32_b_bf16_dev(
+                                        m,
+                                        n,
+                                        k,
+                                        d_a,
+                                        b16.ptr(),
+                                        d_c,
+                                        false,
+                                        false,
+                                        1.0,
+                                        beta,
+                                    )
+                                    .is_ok()
+                            {
+                                return Ok(());
+                            }
+                            sess.sgemm_dev(
+                                m,
+                                n,
+                                k,
+                                d_a,
+                                d_params[w_idx].ptr(),
+                                d_c,
+                                false,
+                                false,
+                                1.0,
+                                beta,
+                                dtype,
+                            )
+                        };
+
                         sess.sgemm_dev(
                             d_model,
                             hidden_dim,
@@ -5037,19 +5095,7 @@ impl TrainableCausalWeights {
                             1.0,
                             dtype,
                         )?;
-                        sess.sgemm_dev(
-                            rows,
-                            hidden_dim,
-                            d_model,
-                            d_h.ptr(),
-                            d_params[wd_idx].ptr(),
-                            d_swiglu_out.ptr(),
-                            false,
-                            false,
-                            1.0,
-                            0.0,
-                            dtype,
-                        )?;
+                        sgemm_bwd_w(sess, rows, hidden_dim, d_model, d_h.ptr(), wd_idx, d_swiglu_out.ptr(), 0.0)?;
                         sess.swiglu_bwd(
                             d_swiglu_out.ptr(),
                             act.gate.ptr(),
@@ -5084,32 +5130,8 @@ impl TrainableCausalWeights {
                             1.0,
                             dtype,
                         )?;
-                        sess.sgemm_dev(
-                            rows,
-                            d_model,
-                            hidden_dim,
-                            d_dgate.ptr(),
-                            d_params[wg_idx].ptr(),
-                            d_norm_tmp.ptr(),
-                            false,
-                            false,
-                            1.0,
-                            0.0,
-                            dtype,
-                        )?;
-                        sess.sgemm_dev(
-                            rows,
-                            d_model,
-                            hidden_dim,
-                            d_dup.ptr(),
-                            d_params[wu_idx].ptr(),
-                            d_norm_tmp.ptr(),
-                            false,
-                            false,
-                            1.0,
-                            1.0,
-                            dtype,
-                        )?;
+                        sgemm_bwd_w(sess, rows, d_model, hidden_dim, d_dgate.ptr(), wg_idx, d_norm_tmp.ptr(), 0.0)?;
+                        sgemm_bwd_w(sess, rows, d_model, hidden_dim, d_dup.ptr(), wu_idx, d_norm_tmp.ptr(), 1.0)?;
 
                         let f_dg_ptr = d_dg_tmp
                             .as_ref()
@@ -5143,19 +5165,7 @@ impl TrainableCausalWeights {
                             1.0,
                             dtype,
                         )?;
-                        sess.sgemm_dev(
-                            rows,
-                            d_model,
-                            d_model,
-                            d_h.ptr(),
-                            d_params[wo_idx].ptr(),
-                            d_attn_merged.ptr(),
-                            false,
-                            false,
-                            1.0,
-                            0.0,
-                            dtype,
-                        )?;
+                        sgemm_bwd_w(sess, rows, d_model, d_model, d_h.ptr(), wo_idx, d_attn_merged.ptr(), 0.0)?;
                         sess.bshd_to_bhsd_dev(
                             d_attn_merged.ptr(),
                             d_attn_bhsd.ptr(),
@@ -5272,45 +5282,9 @@ impl TrainableCausalWeights {
                             1.0,
                             dtype,
                         )?;
-                        sess.sgemm_dev(
-                            rows,
-                            d_model,
-                            d_model,
-                            d_q_bshd_tmp.ptr(),
-                            d_params[wq_idx].ptr(),
-                            d_norm_tmp.ptr(),
-                            false,
-                            false,
-                            1.0,
-                            0.0,
-                            dtype,
-                        )?;
-                        sess.sgemm_dev(
-                            rows,
-                            d_model,
-                            kv_dim,
-                            d_k_bshd_tmp.ptr(),
-                            d_params[wk_idx].ptr(),
-                            d_norm_tmp.ptr(),
-                            false,
-                            false,
-                            1.0,
-                            1.0,
-                            dtype,
-                        )?;
-                        sess.sgemm_dev(
-                            rows,
-                            d_model,
-                            kv_dim,
-                            d_v_bshd_tmp.ptr(),
-                            d_params[wv_idx].ptr(),
-                            d_norm_tmp.ptr(),
-                            false,
-                            false,
-                            1.0,
-                            1.0,
-                            dtype,
-                        )?;
+                        sgemm_bwd_w(sess, rows, d_model, d_model, d_q_bshd_tmp.ptr(), wq_idx, d_norm_tmp.ptr(), 0.0)?;
+                        sgemm_bwd_w(sess, rows, d_model, kv_dim, d_k_bshd_tmp.ptr(), wk_idx, d_norm_tmp.ptr(), 1.0)?;
+                        sgemm_bwd_w(sess, rows, d_model, kv_dim, d_v_bshd_tmp.ptr(), wv_idx, d_norm_tmp.ptr(), 1.0)?;
 
                         let a_dg_ptr = d_dg_tmp
                             .as_ref()
